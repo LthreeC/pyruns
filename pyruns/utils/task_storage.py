@@ -1,5 +1,6 @@
 """Resolve the common and device-specific task stores within one workspace."""
 
+import errno
 import os
 import re
 import subprocess
@@ -62,6 +63,29 @@ def new_task_root(tasks_dir: str, storage: str) -> str:
         raise ValueError("task_storage must be shared or local")
     roots = visible_task_roots(tasks_dir)
     return roots[-1] if storage == "local" else roots[0]
+
+
+def publish_task_directory(source: str, destination: str, *, identity: tuple[int, int]) -> None:
+    """Rename a complete task. The filesystem refuses to replace a nonempty task."""
+    try:
+        os.lstat(destination)
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), destination)
+    try:
+        os.rename(source, destination)
+    except OSError as exc:
+        try:
+            current = os.lstat(destination)
+        except FileNotFoundError:
+            current = None
+        # An NFS server can finish a rename but return an error on retry.
+        if current is not None and (current.st_dev, current.st_ino) == identity:
+            return
+        if current is not None or exc.errno == errno.ENOTEMPTY:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), destination) from exc
+        raise
 
 
 def task_storage_scope(task_dir: str) -> str:

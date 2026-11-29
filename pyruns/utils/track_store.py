@@ -1,9 +1,7 @@
 """Durable append storage for large task curves.
 
-Callers serialize writes and generation changes with ``task_info_lock``.
-JSON metadata selects a committed generation; preparing a new generation never
-changes the old one. Only unreferenced generations may be pruned after the
-metadata file has been atomically replaced.
+JSON metadata selects a committed generation. Each replacement prepares a
+new generation and retires its predecessor only after metadata commits.
 """
 
 from __future__ import annotations
@@ -126,20 +124,24 @@ def _connect(task_dir: str, *, create: bool = False, readonly: bool = False):
         if version == 0 and create:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None:
-                    raise ValueError("Track storage path contains an unrelated database")
-                connection.execute("""CREATE TABLE generations (
-                    generation TEXT PRIMARY KEY, snapshot TEXT NOT NULL
-                )""")
-                connection.execute("""CREATE TABLE points (
-                    sequence INTEGER PRIMARY KEY,
-                    generation TEXT NOT NULL,
-                    operation TEXT NOT NULL UNIQUE,
-                    run_index INTEGER NOT NULL,
-                    payload TEXT NOT NULL
-                )""")
-                connection.execute("CREATE INDEX points_generation ON points(generation, sequence)")
-                connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    if connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None:
+                        raise ValueError("Track storage path contains an unrelated database")
+                    connection.execute("""CREATE TABLE generations (
+                        generation TEXT PRIMARY KEY, snapshot TEXT NOT NULL
+                    )""")
+                    connection.execute("""CREATE TABLE points (
+                        sequence INTEGER PRIMARY KEY,
+                        generation TEXT NOT NULL,
+                        operation TEXT NOT NULL UNIQUE,
+                        run_index INTEGER NOT NULL,
+                        payload TEXT NOT NULL
+                    )""")
+                    connection.execute("CREATE INDEX points_generation ON points(generation, sequence)")
+                    connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+                elif version != _SCHEMA_VERSION:
+                    raise ValueError(f"Unsupported track database version: {version}")
         elif version != _SCHEMA_VERSION:
             raise ValueError(f"Unsupported track database version: {version}")
         yield connection
@@ -172,6 +174,14 @@ def prune_generations(task_dir: str, descriptor: dict[str, Any]) -> None:
             raise ValueError("Referenced track generation is missing")
         connection.execute("DELETE FROM points WHERE generation<>?", (generation,))
         connection.execute("DELETE FROM generations WHERE generation<>?", (generation,))
+
+
+def discard_generation(task_dir: str, descriptor: dict[str, Any]) -> None:
+    """Remove an exact retired generation, leaving concurrent drafts alone."""
+    generation = _generation(descriptor)
+    with _connect(task_dir) as connection, connection:
+        connection.execute("DELETE FROM points WHERE generation=?", (generation,))
+        connection.execute("DELETE FROM generations WHERE generation=?", (generation,))
 
 
 def _read_transaction(connection: sqlite3.Connection, read: Callable[[], _ReadResult]) -> _ReadResult:
@@ -259,7 +269,7 @@ def read_tracks(task_dir: str, descriptor: dict[str, Any], *, slots: int) -> lis
 
 
 def append_point(task_dir: str, descriptor: dict[str, Any], run_index: int, payload: str) -> None:
-    """Append once, retrying a transaction without releasing the task lock."""
+    """Append one point to the selected generation."""
     append_points(task_dir, descriptor, run_index, (payload,))
 
 
@@ -272,8 +282,9 @@ def append_points(task_dir: str, descriptor: dict[str, Any], run_index: int, pay
     for attempt in range(5):
         try:
             with _connect(task_dir) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
                 if connection.execute("SELECT 1 FROM generations WHERE generation=?", (generation,)).fetchone() is None:
-                    raise ValueError("Referenced track generation is missing")
+                    raise MissingTrackGeneration("Referenced track generation is missing")
                 connection.executemany(
                     "INSERT OR IGNORE INTO points(generation,operation,run_index,payload) VALUES (?,?,?,?)",
                     rows,

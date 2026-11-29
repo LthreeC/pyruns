@@ -2353,7 +2353,7 @@ def test_task_manager_cancel_task_fails_closed_when_task_info_is_busy(tmp_path, 
     assert killed == []
 
 
-def test_task_manager_cancel_task_uses_short_task_info_lock(tmp_path, monkeypatch):
+def test_task_manager_cancel_task_bounds_state_retries(tmp_path, monkeypatch):
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
     task_dir = tasks_dir / "runner"
@@ -2377,7 +2377,7 @@ def test_task_manager_cancel_task_uses_short_task_info_lock(tmp_path, monkeypatc
     with patch("pyruns.core.task_manager.update_task_metadata", side_effect=record_timeout):
         assert manager.cancel_task("runner") is False
 
-    assert timeout_values == [task_manager_module._STOP_TASK_INFO_LOCK_TIMEOUT_SEC]
+    assert timeout_values == [task_manager_module._STOP_TASK_STATE_TIMEOUT_SEC]
 
 
 def test_task_manager_cancel_task_does_not_finalize_or_kill_a_reused_pid(tmp_path, monkeypatch):
@@ -4238,12 +4238,6 @@ def test_task_manager_reorder_serializes_concurrent_batches(tmp_path, monkeypatc
         lazy_scan=False,
         owns_task_lifecycle=False,
     )
-    manager_b = TaskManager(
-        tasks_dir=str(tasks_dir),
-        lazy_scan=False,
-        owns_task_lifecycle=False,
-    )
-
     real_update_task_info = update_task_info
     first_updates = threading.Barrier(2)
     calls: list[int] = []
@@ -4270,7 +4264,7 @@ def test_task_manager_reorder_serializes_concurrent_batches(tmp_path, monkeypatc
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = [
             pool.submit(manager_a.reorder_tasks, forward),
-            pool.submit(manager_b.reorder_tasks, reverse),
+            pool.submit(manager_a.reorder_tasks, reverse),
         ]
         outcomes = [result.result(timeout=5) for result in results]
 
@@ -4318,7 +4312,8 @@ def test_task_manager_delete_active_task_preserves_folder_when_trash_move_fails(
         lambda pid, expected_create_time=None: killed.append(pid) or True,
     )
     monkeypatch.setattr("pyruns.core.task_manager.get_now_str", lambda: "2026-03-20_00-00-02")
-    monkeypatch.setattr("pyruns.core.task_manager.os.rename", lambda src, dst: (_ for _ in ()).throw(OSError("move failed")))
+    monkeypatch.setattr("pyruns.core.task_manager.publish_task_directory",
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError("move failed")))
     monkeypatch.setattr("pyruns.core.task_manager.time.sleep", lambda delay: None)
 
     manager = _make_task_manager(tasks_dir)
@@ -5754,38 +5749,6 @@ def test_task_manager_retries_failed_completion_when_storage_recovers(tmp_path, 
 
     assert load_task_info(task["dir"])["status"] == "failed"
     assert manager.get_task("alpha")["status"] == "failed"
-    assert manager.get_task("alpha")["_load_error"] == ""
-
-
-def test_task_manager_worker_completion_does_not_wait_for_a_long_metadata_lock(tmp_path):
-    tasks_dir = tmp_path / "tasks"
-    task = TaskGenerator(root_dir=str(tasks_dir)).create_task("alpha", {"value": 1})
-    manager = _make_task_manager(tasks_dir, owns_task_lifecycle=False)
-    manager.owns_task_lifecycle = True
-    assert manager._sync_status_to_disk("alpha", "running", run_index=1)
-    future = Future()
-    future.set_exception(RuntimeError("worker failed"))
-    finished = threading.Event()
-
-    def complete_worker():
-        manager._on_task_done(
-            future,
-            "alpha",
-            expected_runner_id=manager.runner_id,
-            expected_run_index=1,
-        )
-        finished.set()
-
-    with task_manager_module.task_info_lock(task["dir"]):
-        callback = threading.Thread(target=complete_worker)
-        callback.start()
-        finished_while_locked = finished.wait(timeout=2.0)
-    callback.join(timeout=5)
-
-    assert finished_while_locked is True
-    assert "alpha" not in manager._batch_running_ids
-    manager.refresh_from_disk()
-    assert load_task_info(task["dir"])["status"] == "failed"
     assert manager.get_task("alpha")["_load_error"] == ""
 
 

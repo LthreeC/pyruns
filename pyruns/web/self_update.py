@@ -24,6 +24,7 @@ from packaging.version import InvalidVersion, Version
 from pyruns.update_coordination import (
     UPDATE_HEARTBEAT_SECONDS,
     CoordinationStore,
+    EnvironmentActivityLease,
     UpdateCoordinationError,
     UpdateInProgressError,
     _coordination_write_is_denied,
@@ -34,7 +35,7 @@ from pyruns.update_release import (
     current_release_root,
     discard_unpublished_release,
     module_command,
-    publish_release,
+    publish_isolated_release,
     selected_release,
 )
 from pyruns.utils.process_utils import hidden_subprocess_kwargs
@@ -46,13 +47,12 @@ UI_UPDATE_RESULT_ENV = "PYRUNS_UI_UPDATE_RESULT"
 PYPI_PROJECT_JSON_URL = "https://pypi.org/pypi/pyruns/json"
 PYPI_CHECK_TIMEOUT_SECONDS = 5.0
 PYPI_MAX_RESPONSE_BYTES = 1_048_576
-UPDATE_PARTICIPANT_WAIT_SECONDS = 60.0
-UPDATE_STATUS_REPORT_SECONDS = 5.0
 INSTALLED_VERSION_CHECK_SECONDS = 5.0
 SCHEDULED_OPERATION_RETRY_SECONDS = 10.0
 SHARED_PROBE_WAIT_SECONDS = 1.0
 SHARED_COORDINATION_PENDING = "Shared Pyruns update coordination has not responded yet."
 PIP_UPGRADE_TIMEOUT_SECONDS = 300.0
+UPDATE_STATUS_REPORT_SECONDS = 5.0
 COORDINATED_UPDATE_WAIT_SECONDS = 420.0
 LOCAL_RELEASE_WAIT_SECONDS = 60.0
 INSTALLED_VERSION_QUERY_TIMEOUT_SECONDS = 15.0
@@ -97,12 +97,10 @@ class UiUpdateCoordinator:
         state_dir: str | None = None,
         shared: bool = False,
         current_version: str = "",
-        isolated_upgrades: bool = False,
     ) -> None:
         self._shutdown_callback = shutdown_callback
         self._lock = threading.RLock()
         self._instance_lock = threading.Lock()
-        self._shared_probe_lock = threading.Lock()
         self._shared_probe_at: float | None = None
         self._requested = False
         self._shutdown_triggered = False
@@ -112,9 +110,6 @@ class UiUpdateCoordinator:
         self._target_version = ""
         self._request_id = ""
         self._operation = "upgrade"
-        self._isolated_upgrades = isolated_upgrades
-        self._isolated = False
-        self._role = "owner"
         self._scheduled_operation: dict[str, str] | None = None
         self._next_scheduled_check = 0.0
         self._instance_id = secrets.token_hex(16)
@@ -130,7 +125,7 @@ class UiUpdateCoordinator:
 
     @property
     def supported(self) -> bool:
-        return not self.coordination_issue
+        return True
 
     @property
     def coordination_issue(self) -> str:
@@ -248,7 +243,7 @@ class UiUpdateCoordinator:
             ) from exc
 
     def _serving_counts(self) -> tuple[int, int]:
-        if self._isolated_upgrades and getattr(self._runtime, "detached_task_runs", False):
+        if getattr(self._runtime, "detached_task_runs", False):
             return 0, 0
         try:
             active = max(0, int(self._runtime.active_task_count()))
@@ -313,13 +308,7 @@ class UiUpdateCoordinator:
             self._scheduled_operation = None
             self._request_id = str(request.get("request_id", "") or "")
             self._operation = str(request.get("operation", "upgrade") or "upgrade")
-            self._isolated = CoordinationStore.request_is_isolated(request)
             self._target_version = str(request.get("target_version", "") or "")
-            self._role = (
-                "owner"
-                if str(request.get("owner_instance_id", "") or "") == self._instance_id
-                else "follower"
-            )
 
     def attach(self, runtime: Any, *, background: bool = False) -> None:
         """Register a production UI and begin watching shared update state."""
@@ -329,8 +318,7 @@ class UiUpdateCoordinator:
             return
         self._background_attach = background
         if background:
-            # LOCK_NB only bounds contention after the filesystem has replied.
-            # A remote lock RPC must not delay startup or block monitoring.
+            # Keep reads of legacy requests off the server startup path.
             self._coordination_error = SHARED_COORDINATION_PENDING
             if self._current_version:
                 self._version_monitor = threading.Thread(
@@ -344,50 +332,37 @@ class UiUpdateCoordinator:
         if not self._coordination_degraded:
             self._start_monitor()
 
-    @contextmanager
-    def _locked_store(self, *, observe: bool = False) -> Iterator[CoordinationStore]:
-        store = self._store
-        assert store is not None
-        if observe:
-            self._shared_probe_lock.acquire()
-            self._shared_probe_at = time.monotonic()
-        elif not self._shared_probe_lock.acquire(timeout=SHARED_PROBE_WAIT_SECONDS):
-            raise UpdateCoordinationError(SHARED_COORDINATION_PENDING)
+    def _observe_request(self) -> dict[str, Any] | None:
+        if self._store is None:
+            return None
+        self._shared_probe_at = time.monotonic()
         try:
-            if observe:
-                # request.json is atomically replaced. Browsing and heartbeats
-                # need only its published contents, even on shared storage.
-                yield store
-            else:
-                with store.locked():
-                    yield store
+            return self._store.read_request()
         finally:
-            if observe:
-                self._shared_probe_at = None
-            self._shared_probe_lock.release()
+            self._shared_probe_at = None
 
     def _register_shared_instance(self, store: CoordinationStore) -> None:
         try:
             active_count, restart_active_count = self._serving_counts()
-            with self._locked_store(observe=True):
-                if self._stop.is_set():
-                    return
-                # Publish our private record first so an installer racing this
-                # read sees us, or we see its already-published request.
-                self._write_instance(phase="serving", active_count=active_count, restart_active_count=restart_active_count)
-                request = store.active_request_locked(recover=False)
-                if store.request_is_isolated(request):
-                    request = None
-                if request is not None:
-                    self._write_instance(
-                        phase="draining", active_count=active_count, restart_active_count=restart_active_count,
-                        request_id=str(request.get("request_id") or ""),
-                    )
+            if self._stop.is_set():
+                return
+            # Publish our own record before reading an older in-place gate.
+            self._write_instance(phase="serving", active_count=active_count, restart_active_count=restart_active_count)
+            request = self._observe_request()
+            if store.request_is_isolated(request) or not store.request_is_active(request) or (
+                request is not None and store.request_is_stale(request)
+            ):
+                request = None
+            if request is not None:
+                self._write_instance(
+                    phase="draining", active_count=active_count, restart_active_count=restart_active_count,
+                    request_id=str(request.get("request_id") or ""),
+                )
         except (OSError, UpdateCoordinationError, ValueError) as exc:
             self._coordination_error = str(exc) or "Shared Pyruns update coordination is unavailable."
             if isinstance(exc, OSError) and _coordination_write_is_denied(exc):
                 try:
-                    request = store.read_request_locked(
+                    request = store.read_request(
                         strict=True,
                         allow_missing=True,
                     )
@@ -425,66 +400,18 @@ class UiUpdateCoordinator:
 
     @contextmanager
     def task_start_guard(self, *, create_only: bool = False) -> Iterator[None]:
-        """Guard local shutdown and serialize launches with the shared update gate."""
-
+        """Prevent local submissions during shutdown and older in-place updates."""
         with self._lock:
             if self._requested:
-                raise UpdateInProgressError(
-                    "Pyruns is updating; new tasks are disabled until every UI restarts."
-                )
-            if create_only or self._store is None or self._coordination_degraded:
-                yield
-                return
-            if self._isolated_upgrades:
+                raise UpdateInProgressError("Pyruns is updating; new tasks are disabled until every UI restarts.")
+            if not create_only and self._store is not None and not self._coordination_degraded:
                 try:
                     self._store.check_task_admission(allow_missing=True)
                 except (OSError, UpdateCoordinationError, ValueError) as exc:
                     raise UpdateInProgressError(
-                        "Could not coordinate this task start with the shared Pyruns installation."
+                        "Could not check for an older Pyruns installation update."
                     ) from exc
-                # The detached runner records its activity and checks again
-                # before claiming tasks.
-                yield
-                return
-            if self.coordination_issue:
-                raise UpdateInProgressError(
-                    "Could not coordinate this task start with the shared Pyruns installation."
-                )
-            lock_context = self._locked_store()
-            lock_acquired = False
-            try:
-                lock_context.__enter__()
-                lock_acquired = True
-                request = self._store.active_request_locked(recover=True)
-                if request is not None and not self._store.request_is_isolated(request):
-                    raise UpdateInProgressError(
-                        "Pyruns is updating; new tasks are disabled until every UI restarts."
-                    )
-            except UpdateInProgressError:
-                if lock_acquired:
-                    lock_context.__exit__(*sys.exc_info())
-                raise
-            except (OSError, UpdateCoordinationError, ValueError) as exc:
-                if lock_acquired:
-                    lock_context.__exit__(*sys.exc_info())
-                raise UpdateInProgressError(
-                    "Could not coordinate this task start with the shared Pyruns installation."
-                ) from exc
-            try:
-                yield
-            finally:
-                if lock_acquired and sys.exc_info()[0] is None:
-                    try:
-                        active_count, restart_active_count = self._serving_counts()
-                        self._write_instance(
-                            phase="serving",
-                            active_count=active_count,
-                            restart_active_count=restart_active_count,
-                        )
-                    except (OSError, ValueError):
-                        pass
-                if lock_acquired:
-                    lock_context.__exit__(*sys.exc_info())
+            yield
 
     def prepare(self, runtime: Any, *, target_version: str = "", defer_if_busy: bool = False) -> bool:
         """Coordinate an installation upgrade and UI relaunch."""
@@ -508,11 +435,10 @@ class UiUpdateCoordinator:
     def prepare_restart(self, runtime: Any, *, defer_if_busy: bool = False) -> bool:
         """Restart this UI with the version now visible on disk."""
 
-        target_version = "" if self._isolated_upgrades else self.refresh_installed_version(force=True)
         return self._prepare_operation(
             runtime,
             operation="restart",
-            target_version=target_version,
+            target_version="",
             defer_if_busy=defer_if_busy,
         )
 
@@ -550,105 +476,44 @@ class UiUpdateCoordinator:
                 return False
 
     def _admit_operation(self, operation: str, target_version: str) -> bool:
-        """Check and publish the gate while the coordinator lock is held."""
+        """Check whether this interface can hand off the requested operation."""
 
         if self._requested:
-            return self._strict_active_count(restart_only=self._operation == "restart" or self._isolated) == 0
-        restart_only = operation == "restart"
-        if restart_only and (self._store is None or self._isolated_upgrades):
-            # Restarting this interface needs only the local task-start guard.
-            self._prepare_local_restart(target_version)
+            return self._strict_active_count(restart_only=True) == 0
+        if operation == "restart":
+            self._prepare_local_operation(operation, target_version)
             return True
-        if self.coordination_issue:
-            raise UpdateCheckError(
-                "Shared update coordination is unavailable for this installation."
-            )
-        isolated = self._isolated_upgrades and not restart_only
-        if self._store is None:
-            active_count = self._strict_active_count(restart_only=restart_only)
-            if active_count:
-                raise ActiveTasksError(active_count)
-            if self._stop.is_set():
-                raise UpdateCheckError("This Pyruns interface is already shutting down.")
-            self._requested = True
-            self._scheduled_operation = None
-            self._operation = operation
-            self._target_version = target_version
-            self._role = "owner"
-            return True
-        try:
-            with self._locked_store():
-                request = self._store.current_request_locked()
-                existing = request if self._store.request_is_active(request) else None
-                if isolated and (
-                    existing is None or self._store.request_is_isolated(existing)
-                ):
-                    installed = self.refresh_installed_version(force=True)
-                    if _reaches_upgrade_target(installed, self._current_version, target_version):
-                        self._prepare_local_restart(installed)
-                        return True
-                if existing is not None:
-                    self._join_request(existing)
-                    active_count = self._strict_active_count(
-                        restart_only=self._operation == "restart" or self._isolated,
-                    )
-                    self._write_instance(phase="draining", active_count=active_count, request_id=self._request_id)
-                    return active_count == 0
+        return self._admit_isolated_upgrade(target_version)
 
-                if isolated:
-                    result = request.get("result") if request and request.get("stage") == "completed" else None
-                    if isinstance(result, dict) and result.get("ok") is True:
-                        installed = str(result.get("installed_version") or "")
-                        if _reaches_upgrade_target(installed, self._current_version, target_version):
-                            # NFS may expose completion before the package itself.
-                            self._prepare_local_restart(installed)
-                            return True
-
-                instances = [] if isolated else self._store.live_records_locked("instances")
-                count_key = "restart_active_count" if restart_only else "active_count"
-                active_count = sum(
-                    max(0, int(item.get(count_key, item.get("active_count", 0)) or 0))
-                    for item in instances
-                    if str(item.get("id", "") or "") != self._instance_id
-                )
-                if not restart_only and not isolated:
-                    active_count += len(self._store.live_records_locked("activities"))
-                if active_count:
-                    raise ActiveTasksError(active_count)
-                active_count = self._strict_active_count(restart_only=restart_only or isolated)
-                if active_count:
-                    raise ActiveTasksError(active_count)
-                if self._stop.is_set():
-                    raise UpdateCheckError("This Pyruns interface is already shutting down.")
-
-                request_id = secrets.token_hex(16)
-                request = process_record(
-                    record_id=self._instance_id,
-                    kind="ui-restart" if restart_only else "ui-update",
-                )
-                request.update(
-                    {
-                        "request_id": request_id,
-                        "owner_instance_id": self._instance_id,
-                        "operation": operation,
-                        "stage": "draining",
-                        "previous_version": self._current_version,
-                        "target_version": target_version,
-                        "requested_at": time.time(),
-                    }
-                )
-                if isolated:
-                    # Older hosts only recognize draining and updating. The
-                    # flag allows current hosts to keep detached work running.
-                    request["isolated"] = True
-                self._store.write_request_locked(request)
+    def _admit_isolated_upgrade(self, target_version: str) -> bool:
+        # Old versions may still be updating the base install in place. Treat
+        # their gate as read-only and let the existing updater finish.
+        request = None
+        if self._store is not None:
+            try:
+                request = self._store.read_request(allow_missing=True)
+            except (OSError, UpdateCoordinationError) as exc:
+                raise UpdateCheckError(str(exc)) from exc
+            if (
+                request is not None and self._store.request_is_active(request)
+                and not self._store.request_is_isolated(request)
+                and not self._store.request_is_stale(request)
+            ):
                 self._join_request(request)
-                self._write_instance(phase="draining", active_count=0, request_id=request_id)
+                return self._strict_active_count(restart_only=False) == 0
+
+        installed = self.refresh_installed_version(force=True)
+        if _reaches_upgrade_target(installed, self._current_version, target_version):
+            self._prepare_local_restart(installed)
+            return True
+        result = request.get("result") if request and request.get("stage") == "completed" else None
+        if isinstance(result, dict) and result.get("ok") is True:
+            installed = str(result.get("installed_version") or "")
+            if _reaches_upgrade_target(installed, self._current_version, target_version):
+                self._prepare_local_restart(installed)
                 return True
-        except (OSError, UpdateCoordinationError, TypeError, ValueError) as exc:
-            raise UpdateCheckError(
-                f"Could not coordinate an idle {operation} across this Pyruns installation."
-            ) from exc
+        self._prepare_local_operation("upgrade", target_version)
+        return True
 
     def _retry_scheduled_operation(self, serving_counts: tuple[int, int] | None = None) -> None:
         with self._lock:
@@ -661,26 +526,10 @@ class UiUpdateCoordinator:
                 return
             operation = pending["operation"]
             target_version = pending["target_version"]
-            local_restart = operation == "restart" and self._isolated_upgrades
-            if self._coordination_error and not local_restart:
-                return
             self._next_scheduled_check = now + SCHEDULED_OPERATION_RETRY_SECONDS
+            if serving_counts is not None and serving_counts[1] > 0:
+                return
             try:
-                if not local_restart:
-                    installed = self.refresh_installed_version(force=True)
-                    if operation == "restart" and installed != target_version:
-                        raise UpdateCheckError("The installed Pyruns version changed while the restart was waiting.")
-                    if operation == "upgrade" and target_version and installed and installed != self._current_version:
-                        installed_version = Version(installed)
-                        confirmed_version = Version(target_version)
-                        if installed_version > confirmed_version:
-                            raise UpdateCheckError("A newer Pyruns version was installed while the update was waiting.")
-                        if installed_version == confirmed_version:
-                            operation = "restart"
-                if serving_counts is not None:
-                    active, restart_active = serving_counts
-                    if (restart_active if operation == "restart" else active) > 0:
-                        return
                 ready = self._admit_operation(operation, target_version)
             except ActiveTasksError:
                 return
@@ -710,7 +559,7 @@ class UiUpdateCoordinator:
         return selected_release(fallback)[0]
 
     def _drain_once(self) -> None:
-        active_count = self._strict_active_count(restart_only=self._operation == "restart" or self._isolated)
+        active_count = self._strict_active_count(restart_only=self._operation == "restart")
         self._write_instance(
             phase="draining",
             active_count=active_count,
@@ -718,22 +567,6 @@ class UiUpdateCoordinator:
         )
         if active_count == 0:
             self.trigger_shutdown()
-
-    def _heartbeat_request_if_owner(self) -> None:
-        if self._store is None or self._role != "owner" or not self._request_id:
-            return
-        with self._store.locked():
-            request = self._store.read_request_locked()
-            if (
-                request is not None
-                and str(request.get("request_id", "") or "") == self._request_id
-                and request.get("owner_instance_id") == self._instance_id
-                and self._store.request_is_active(request)
-            ):
-                self._store.update_request_locked(
-                    self._request_id,
-                    heartbeat_at=time.time(),
-                )
 
     def _join_completed_restart(self, request: dict[str, Any] | None, installed: str) -> bool:
         if request is None or request.get("stage") != "completed" or not request.get("request_id"):
@@ -746,12 +579,14 @@ class UiUpdateCoordinator:
         # Reload this UI using the previous handoff without republishing the
         # update gate or requesting another installation.
         self._join_request(request)
-        self._role = "follower"
         self._operation = "restart"
         self._target_version = installed
         return True
 
     def _prepare_local_restart(self, target_version: str) -> None:
+        self._prepare_local_operation("restart", target_version)
+
+    def _prepare_local_operation(self, operation: str, target_version: str) -> None:
         active_count = self._strict_active_count(restart_only=True)
         if active_count:
             raise ActiveTasksError(active_count)
@@ -759,11 +594,9 @@ class UiUpdateCoordinator:
             raise UpdateCheckError("This Pyruns interface is already shutting down.")
         self._requested = True
         self._scheduled_operation = None
-        self._operation = "restart"
+        self._operation = operation
         self._target_version = target_version
-        self._role = "owner"
         self._request_id = ""
-        self._isolated = False
 
     def _restart_after_shared_completion(self, installed: str) -> bool:
         """Join a successful shared update this UI missed while it was serving."""
@@ -779,14 +612,9 @@ class UiUpdateCoordinator:
             ):
                 return False
             self._next_shared_restart_check = now + SCHEDULED_OPERATION_RETRY_SECONDS
-        published = False
-        request = None
-        if self._isolated_upgrades:
-            version, release = selected_release(self._current_version)
-            published = release is not None and version == installed
-        if not published:
-            with self._locked_store(observe=True) as store:
-                request = store.read_request_locked()
+        version, release = selected_release(self._current_version)
+        published = release is not None and version == installed
+        request = None if published else self._observe_request()
         with self._lock:
             scheduled = self._scheduled_operation
             if self._requested or self._stop.is_set() or (scheduled is not None and not scheduled.get("error")):
@@ -806,37 +634,23 @@ class UiUpdateCoordinator:
             self._retry_scheduled_operation()
             return
         with self._lock:
-            if self._isolated_upgrades and (self._scheduled_operation or {}).get("operation") == "restart":
+            if (self._scheduled_operation or {}).get("operation") == "restart":
                 self._retry_scheduled_operation()
             if self._stop.is_set() or (self._requested and not self._request_id):
                 return
             observed = (self._requested, self._request_id)
-        # Keep the in-process lock available to system info and local restart
-        # even if the remote filesystem does not return from a lock request.
-        with self._locked_store(observe=True) as store:
-            if self._stop.is_set():
-                return
-            current = store.read_request_locked()
+        store = self._store
+        current = self._observe_request()
         if current is not None and store.request_is_stale(current):
-            # An interface already participating in a stale operation must
-            # confirm recovery under the writer lock before admitting work.
-            if observed[0] and observed[1] == current.get("request_id"):
-                with self._locked_store() as store:
-                    current = store.current_request_locked()
-            else:
-                current = None
+            current = self._observe_request() if observed[0] and observed[1] == current.get("request_id") else None
+            if current is not None and store.request_is_stale(current):
+                current = store.expired_request_snapshot(current)
         with self._lock:
             # The snapshot cannot overwrite an operation accepted during I/O.
             if self._stop.is_set() or observed != (self._requested, self._request_id):
                 return
             request = current if self._store.request_is_active(current) else None
-            if (
-                request is not None
-                and self._store.request_is_isolated(request)
-                and request.get("owner_instance_id") != self._instance_id
-                and not self._requested
-            ):
-                # Other interfaces stay online until they can see the new files.
+            if store.request_is_isolated(request):
                 request = None
             if request is not None:
                 self._join_request(request)
@@ -847,7 +661,6 @@ class UiUpdateCoordinator:
                     self._request_id = ""
                     self._target_version = ""
         if request is not None:
-            self._heartbeat_request_if_owner()
             self._drain_once()
             return
 
@@ -868,10 +681,15 @@ class UiUpdateCoordinator:
         self._retry_scheduled_operation(serving_counts)
 
     def _version_monitor_loop(self) -> None:
-        # Readers can see an already-published release even if the shared lock stalls.
+        # Loading a complete release does not depend on the legacy request probe.
         while not self._stop.is_set():
             try:
-                self.refresh_installed_version()
+                installed = self.refresh_installed_version()
+                if _reaches_upgrade_target(installed, self._current_version, ""):
+                    version, release = selected_release(self._current_version)
+                    if release is not None and version == installed:
+                        if self._restart_after_shared_completion(installed):
+                            self.trigger_shutdown()
             except (OSError, RuntimeError, TypeError, ValueError):
                 pass
             if self._stop.wait(INSTALLED_VERSION_CHECK_SECONDS):
@@ -899,12 +717,11 @@ class UiUpdateCoordinator:
 
         if self._request_id:
             self._stop_monitor()
-            self._heartbeat_request_if_owner()
             self._write_instance(phase="handoff", active_count=0, request_id=self._request_id)
         else:
             self.close()
         return {
-            "role": self._role,
+            "role": "follower" if self._request_id else "owner",
             "operation": self._operation,
             "request_id": self._request_id,
             "instance_id": self._instance_id,
@@ -928,26 +745,10 @@ class UiUpdateCoordinator:
 
         self._stop_monitor()
 
-    def close(self, *, failed_handoff: bool = False) -> None:
-        """Remove this process lease and recover a failed owner handoff."""
-
+    def close(self) -> None:
         self._stop_monitor()
-        if self._store is None or (self._background_attach and not self._request_id):
-            return
-        try:
-            if failed_handoff and self._role == "owner" and self._request_id:
-                with self._store.locked():
-                    request = self._store.read_request_locked()
-                    if (
-                        request is not None
-                        and str(request.get("request_id", "") or "") == self._request_id
-                        and request.get("owner_instance_id") == self._instance_id
-                        and self._store.request_is_active(request)
-                    ):
-                        self._store.recover_stale_request_locked(request)
-        except (OSError, UpdateCoordinationError, ValueError):
-            pass
-        self._remove_instance()
+        if not self._background_attach or self._request_id:
+            self._remove_instance()
 
     def _remove_instance(self) -> None:
         if self._store is not None:
@@ -1349,198 +1150,6 @@ def _coordinated_instance_payload(
     return payload
 
 
-def _renew_update_owner_locked(
-    store: CoordinationStore,
-    request: dict[str, Any] | None,
-    *,
-    request_id: str,
-    instance_id: str,
-    stage: str,
-) -> dict[str, Any] | None:
-    if (
-        request is None
-        or request.get("request_id") != request_id
-        or request.get("owner_instance_id") != instance_id
-    ):
-        return None
-    owner = process_record(record_id=instance_id, kind="ui-update")
-    changes = {
-        "stage": stage,
-        "heartbeat_at": owner["heartbeat_at"],
-        "host": owner["host"],
-        "runner_device": owner.get("runner_device"),
-        "pid": owner["pid"],
-        "process_create_time": owner["process_create_time"],
-    }
-    if store.request_is_isolated(request):
-        changes["isolated"] = True
-    if store.request_is_active(request):
-        renewed = {**request, **changes}
-        store.write_request_locked(renewed)
-        return renewed
-    return store.resume_recovered_request_locked(request_id, instance_id, **changes)
-
-
-def _heartbeat_coordinated_process(
-    store: CoordinationStore,
-    *,
-    request_id: str,
-    instance_id: str,
-    phase: str,
-    version: str,
-    stage: str | None = None,
-) -> bool:
-    with store.locked():
-        request = store.read_request_locked()
-        if request is None or str(request.get("request_id", "") or "") != request_id:
-            return False
-        if stage is not None and _renew_update_owner_locked(
-            store, request, request_id=request_id, instance_id=instance_id, stage=stage,
-        ) is None:
-            return False
-        store.write_record(
-            "instances",
-            instance_id,
-            _coordinated_instance_payload(
-                instance_id=instance_id,
-                request_id=request_id,
-                phase=phase,
-                version=version,
-            ),
-        )
-    return True
-
-
-def _wait_for_update_participants(
-    store: CoordinationStore,
-    *,
-    request_id: str,
-    instance_id: str,
-    previous_version: str,
-    restart_only: bool = False,
-) -> bool:
-    """Verify ownership and wait for other users of an in-place installation."""
-
-    deadline = time.monotonic() + UPDATE_PARTICIPANT_WAIT_SECONDS
-    next_report = 0.0
-    stopped_phases = {"handoff", "waiting"} if restart_only else {"waiting"}
-    while True:
-        with store.locked():
-            request = store.read_request_locked()
-            if request is None or str(request.get("request_id", "") or "") != request_id:
-                raise UpdateCoordinationError("The shared Pyruns update request disappeared.")
-            isolated = not restart_only and store.request_is_isolated(request)
-            if _renew_update_owner_locked(
-                store, request, request_id=request_id, instance_id=instance_id, stage="draining",
-            ) is None:
-                raise UpdateCoordinationError(
-                    "The shared Pyruns update request is no longer active."
-                )
-            store.write_record(
-                "instances",
-                instance_id,
-                _coordinated_instance_payload(
-                    instance_id=instance_id,
-                    request_id=request_id,
-                    phase="updater",
-                    version=previous_version,
-                ),
-            )
-            instances = [] if isolated else store.live_records_locked("instances")
-            activities = [] if restart_only or isolated else store.live_records_locked("activities")
-            blockers = [
-                item
-                for item in instances
-                if str(item.get("id", "") or "") != instance_id
-                and not (
-                    str(item.get("request_id", "") or "") == request_id
-                    and str(item.get("phase", "") or "") in stopped_phases
-                )
-            ]
-        if not blockers and not activities:
-            return isolated
-        now = time.monotonic()
-        blocked = [*blockers, *activities]
-        details = ", ".join(
-            f"{item.get('kind', 'process')}@{item.get('host', 'unknown')} "
-            f"pid={item.get('pid', '?')} phase={item.get('phase', 'active')}"
-            for item in blocked[:8]
-        )
-        if len(blocked) > 8:
-            details = f"{details}, and {len(blocked) - 8} more"
-        if now >= next_report:
-            print(
-                f"[pyruns] Waiting for {len(blocked)} shared Pyruns process"
-                f"{'es' if len(blocked) != 1 else ''}: {details}",
-                flush=True,
-            )
-            next_report = now + UPDATE_STATUS_REPORT_SECONDS
-        if now >= deadline:
-            raise UpdateCoordinationError(
-                f"Timed out after {UPDATE_PARTICIPANT_WAIT_SECONDS:g} seconds waiting for "
-                f"shared Pyruns processes to stop: {details}"
-            )
-        time.sleep(min(0.2, max(0.0, deadline - now)))
-
-
-class _CoordinationHeartbeat:
-    def __init__(
-        self,
-        store: CoordinationStore,
-        *,
-        request_id: str,
-        instance_id: str,
-        previous_version: str,
-        stage: str,
-    ) -> None:
-        self.store = store
-        self.request_id = request_id
-        self.instance_id = instance_id
-        self.previous_version = previous_version
-        self.stage = stage
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(
-            target=self._run,
-            name="pyruns-update-heartbeat",
-            daemon=True,
-        )
-
-    def _run(self) -> None:
-        while not self.stop_event.wait(UPDATE_HEARTBEAT_SECONDS):
-            try:
-                if not _heartbeat_coordinated_process(
-                    self.store,
-                    request_id=self.request_id,
-                    instance_id=self.instance_id,
-                    phase="updater",
-                    version=self.previous_version,
-                    stage=self.stage,
-                ):
-                    return
-            except (OSError, UpdateCoordinationError, ValueError):
-                continue
-
-    def __enter__(self) -> "_CoordinationHeartbeat":
-        active = _heartbeat_coordinated_process(
-            self.store,
-            request_id=self.request_id,
-            instance_id=self.instance_id,
-            phase="updater",
-            version=self.previous_version,
-            stage=self.stage,
-        )
-        if not active:
-            raise UpdateCoordinationError(
-                "The shared Pyruns update request is no longer active."
-            )
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_args: Any) -> None:
-        self.stop_event.set()
-        self.thread.join(timeout=2.0)
-
-
 def _visible_upgrade_result(
     previous_version: str, target_version: str, *, published_only: bool = False,
 ) -> dict[str, Any] | None:
@@ -1563,93 +1172,22 @@ def _visible_upgrade_result(
     }
 
 
-def run_coordinated_update(
-    *,
-    state_dir: str,
-    request_id: str,
-    instance_id: str,
-    previous_version: str,
-    restart_only: bool = False,
-    installed_version: str = "",
-    target_version: str = "",
-) -> dict[str, Any]:
-    """Drain shared users, run pip once, and publish the result atomically."""
-
-    store = CoordinationStore(state_dir)
-    isolated = _wait_for_update_participants(
-        store,
-        request_id=request_id,
-        instance_id=instance_id,
-        previous_version=previous_version,
-        restart_only=restart_only,
-    )
-    staging = None
-    published = False
-    result: dict[str, Any]
+def run_isolated_update(previous_version: str, *, target_version: str = "") -> dict[str, Any]:
+    """Install into a private directory and publish without any shared request."""
+    available = _visible_upgrade_result(previous_version, target_version or previous_version)
+    if available is not None:
+        return available
+    staging = create_release_directory()
     try:
-        with _CoordinationHeartbeat(
-            store,
-            request_id=request_id,
-            instance_id=instance_id,
-            previous_version=previous_version,
-            stage="updating",
-        ):
-            available = None if restart_only else _visible_upgrade_result(previous_version, target_version)
-            if restart_only:
-                result = {
-                    "ok": True,
-                    "previous_version": str(previous_version),
-                    "installed_version": str(installed_version or previous_version),
-                    "exit_code": 0,
-                }
-            elif available is not None:
-                result = available
-                print(f"[pyruns] Pyruns {result['installed_version']} is already available on disk.", flush=True)
-            else:
-                if isolated:
-                    staging = create_release_directory()
-                result = run_pip_upgrade(
-                    previous_version,
-                    target_version=target_version,
-                    **({"install_root": staging} if staging is not None else {}),
-                )
-
-            release_deadline = time.monotonic() + LOCAL_RELEASE_WAIT_SECONDS
-            while True:
-                with store.locked():
-                    request = _renew_update_owner_locked(
-                        store, store.read_request_locked(),
-                        request_id=request_id, instance_id=instance_id, stage="updating",
-                    )
-                    visible = None
-                    if staging is not None and result["ok"]:
-                        visible = _visible_upgrade_result(previous_version, result["installed_version"], published_only=True)
-                        if visible is not None:
-                            result = visible
-                        elif request is not None:
-                            publish_release(staging, result["installed_version"])
-                            published = True
-                    elif request is None and available is None:
-                        raise UpdateCoordinationError("Could not publish the Pyruns update result.")
-                    if request is not None:
-                        completed_at = time.time()
-                        store.write_request_locked({
-                            **request, "stage": "completed", "heartbeat_at": completed_at,
-                            "completed_at": completed_at, "result": result,
-                        })
-                if request is not None or visible is not None or available is not None:
-                    break
-                # A single stale NFS read need not invalidate a staged release.
-                # Retry without the lock and publish only once ownership is verified.
-                remaining = release_deadline - time.monotonic()
-                if remaining <= 0:
-                    raise UpdateCoordinationError("The staged upgrade no longer owns its request.")
-                time.sleep(min(UPDATE_HEARTBEAT_SECONDS, remaining))
+        result = run_pip_upgrade(previous_version, target_version=target_version, install_root=staging)
+        if result["ok"]:
+            available = _visible_upgrade_result(previous_version, result["installed_version"])
+            if available is not None:
+                return available
+            publish_isolated_release(staging, result["installed_version"])
+        return result
     finally:
-        if staging is not None and not published:
-            discard_unpublished_release(staging)
-    store.remove_record("instances", instance_id)
-    return result
+        discard_unpublished_release(staging)
 
 
 def wait_for_coordinated_update(
@@ -1670,14 +1208,16 @@ def wait_for_coordinated_update(
     while True:
         request = None
         try:
-            _heartbeat_coordinated_process(
-                store,
-                request_id=request_id,
-                instance_id=instance_id,
-                phase="waiting",
-                version=previous_version,
-            )
-            request = store.read_request()
+            # Followers only observe request.json and publish their own record.
+            # Do not wait on the publisher's guard before checking the release.
+            request = store.read_request(allow_missing=True)
+            if request is not None and request.get("request_id") == request_id:
+                store.write_record(
+                    "instances", instance_id, _coordinated_instance_payload(
+                        instance_id=instance_id, request_id=request_id,
+                        phase="waiting", version=previous_version,
+                    ),
+                )
         except (OSError, UpdateCoordinationError, ValueError):
             pass
         if request is not None and request.get("request_id") != request_id:
@@ -1693,6 +1233,16 @@ def wait_for_coordinated_update(
             if visible is not None:
                 result = visible
                 break
+        if request is not None and store.request_is_isolated(request) and store.request_is_stale(request):
+            # Confirm the observation without repairing the writer's record.
+            try:
+                request = store.read_request(allow_missing=True)
+            except (OSError, UpdateCoordinationError, ValueError):
+                request = None
+            if request is not None and request.get("request_id") != request_id:
+                request = None
+            if request is not None and store.request_is_isolated(request) and store.request_is_stale(request):
+                request = store.expired_request_snapshot(request)
         if request is not None and request.get("stage") == "completed":
             raw_result = request.get("result")
             if isinstance(raw_result, dict) and isinstance(raw_result.get("ok"), bool):
@@ -1771,7 +1321,9 @@ def relaunch_ui(*, port: int, token: str, result: dict[str, Any]) -> None:
 
     expected = str(result.get("installed_version") or "")
     visible, release = selected_release(expected or str(result.get("previous_version") or ""))
-    if result.get("operation") == "restart" and not expected:
+    if (result.get("operation") == "restart" and not expected) or (
+        result.get("ok") and expected and _reaches_upgrade_target(visible, expected, "")
+    ):
         result = {**result, "installed_version": visible}
     command = module_command(
         "pyruns.web.app",
@@ -1799,33 +1351,6 @@ def _coordination_failure_result(previous_version: str, error: str = "") -> dict
     return result
 
 
-def _finish_failed_coordination(
-    *,
-    state_dir: str,
-    request_id: str,
-    instance_id: str,
-    result: dict[str, Any],
-    error: str,
-) -> None:
-    store = CoordinationStore(state_dir)
-    try:
-        with store.locked():
-            request = store.read_request_locked()
-            if (
-                request is not None and request.get("request_id") == request_id
-                and request.get("owner_instance_id") == instance_id
-                and store.request_is_active(request)
-            ):
-                completed_at = time.time()
-                store.write_request_locked({
-                    **request, "stage": "completed", "heartbeat_at": completed_at,
-                    "completed_at": completed_at, "result": result, "error": error,
-                })
-        store.remove_record("instances", instance_id)
-    except (OSError, UpdateCoordinationError, ValueError):
-        pass
-
-
 def restart_ui_after_handoff(
     *,
     port: int,
@@ -1835,7 +1360,6 @@ def restart_ui_after_handoff(
     instance_id: str,
     state_dir: str,
     installed_version: str,
-    owner: bool,
 ) -> None:
     """Finish a restart in loaded code, then launch the on-disk version."""
 
@@ -1872,40 +1396,14 @@ def restart_ui_after_handoff(
         relaunch_ui(port=port, token=token, result=result)
         return
 
-    print(
-        "[pyruns] Coordinating the shared Pyruns interface restart."
-        if owner
-        else "[pyruns] Waiting for the shared Pyruns interface restart.",
-        flush=True,
-    )
+    print("[pyruns] Waiting for the older shared Pyruns update to finish.", flush=True)
     try:
-        if owner:
-            result = run_coordinated_update(
-                state_dir=state_dir,
-                request_id=request_id,
-                instance_id=instance_id,
-                previous_version=previous_version,
-                restart_only=True,
-                installed_version=installed_version,
-            )
-        else:
-            result = wait_for_coordinated_update(
-                state_dir=state_dir,
-                request_id=request_id,
-                instance_id=instance_id,
-                previous_version=previous_version,
-                target_version=installed_version,
-            )
-    except Exception as exc:
-        print(f"[pyruns] Restart coordination failed: {exc}", file=sys.stderr, flush=True)
-        result = _coordination_failure_result(previous_version, str(exc))
-        _finish_failed_coordination(
-            state_dir=state_dir,
-            request_id=request_id,
-            instance_id=instance_id,
-            result=result,
-            error=str(exc),
+        result = wait_for_coordinated_update(
+            state_dir=state_dir, request_id=request_id, instance_id=instance_id,
+            previous_version=previous_version, target_version=installed_version,
         )
+    except Exception as exc:
+        result = _coordination_failure_result(previous_version, str(exc))
     relaunch_ui(port=port, token=token, result=result)
 
 
@@ -1940,25 +1438,11 @@ def main(args: list[str] | None = None) -> int:
             raise UpdateCoordinationError(
                 "A shared update waiter requires request, instance, and state identifiers."
             )
-        if coordinated:
-            if options.wait:
-                result = wait_for_coordinated_update(
-                    state_dir=options.state_dir,
-                    request_id=options.request_id,
-                    instance_id=options.instance_id,
-                    previous_version=options.previous_version,
-                    target_version=options.target_version,
-                )
-            else:
-                result = run_coordinated_update(
-                    state_dir=options.state_dir,
-                    request_id=options.request_id,
-                    instance_id=options.instance_id,
-                    previous_version=options.previous_version,
-                    restart_only=bool(options.restart_only),
-                    installed_version=str(options.installed_version or ""),
-                    target_version=str(options.target_version or ""),
-                )
+        if options.wait:
+            result = wait_for_coordinated_update(
+                state_dir=options.state_dir, request_id=options.request_id, instance_id=options.instance_id,
+                previous_version=options.previous_version, target_version=options.target_version,
+            )
         elif options.restart_only:
             result = {
                 "ok": True,
@@ -1969,23 +1453,18 @@ def main(args: list[str] | None = None) -> int:
                 "exit_code": 0,
             }
         else:
-            result = run_pip_upgrade(
-                options.previous_version,
-                target_version=str(options.target_version or ""),
-            )
+            # Register for older versions that still upgrade the base package
+            # in place. Modern installations can stage concurrently.
+            with EnvironmentActivityLease("isolated-updater", state_dir=options.state_dir or None):
+                result = run_isolated_update(
+                    options.previous_version,
+                    target_version=str(options.target_version or ""),
+                )
     except Exception as exc:
         result = _visible_upgrade_result(options.previous_version, options.target_version, published_only=True)
         if result is None:
             print(f"[pyruns] Update coordination failed: {exc}", file=sys.stderr, flush=True)
             result = _coordination_failure_result(options.previous_version, str(exc))
-            if options.request_id and options.instance_id and options.state_dir:
-                _finish_failed_coordination(
-                    state_dir=options.state_dir,
-                    request_id=options.request_id,
-                    instance_id=options.instance_id,
-                    result=result,
-                    error=str(exc),
-                )
     relaunch_ui(port=options.port, token=token, result=result)
     return 1
 

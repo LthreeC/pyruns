@@ -4,15 +4,10 @@ Workspace settings loader/saver for Pyruns.
 Settings are persisted to ``_pyruns_settings.yaml`` under the workspace root.
 """
 
-import json
 import math
 import os
 import re
-import secrets
-import socket
-import tempfile
 import threading
-import time
 from collections.abc import Mapping
 from typing import Any, Dict
 from weakref import WeakValueDictionary
@@ -20,11 +15,9 @@ from weakref import WeakValueDictionary
 import yaml
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from pyruns.utils.process_utils import get_process_create_time
 from pyruns.utils.info_io import validate_workspace_file
-from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
-from pyruns.utils.lock_owner import mark_json_lock_released, parse_json_lock_owner
-from pyruns.utils.native_lock import LOCK_PROTOCOL, NativeFileGuard, compatible_lock_protocol
+from pyruns.utils.file_io import atomic_create_bytes, read_bounded_bytes, regular_file_opener
+from pyruns.utils.revision_file import RevisionFile
 
 from pyruns._config import (
     SETTINGS_FILENAME,
@@ -136,11 +129,6 @@ _cached: Dict[str, Any] = {}
 # The active with-contexts retain their locks; old workspace paths can retire.
 _SETTINGS_FILE_LOCKS: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
 _SETTINGS_FILE_LOCKS_GUARD = threading.Lock()
-_SETTINGS_LOCK_TIMEOUT_SEC = 5.0
-_SETTINGS_LOCK_POLL_SEC = 0.05
-_SETTINGS_LOCK_OWNER_HOST = socket.gethostname().lower()
-_SETTINGS_LOCK_RELEASE_ATTEMPTS = 15
-_SETTINGS_LOCK_RELEASE_RETRY_DELAY_SEC = 0.02
 
 
 def _thread_lock_for(path: str) -> threading.RLock:
@@ -153,217 +141,8 @@ def _thread_lock_for(path: str) -> threading.RLock:
         return lock
 
 
-def _settings_lock_snapshot(
-    path: str, *, raise_error: bool = False,
-) -> tuple[tuple[int, int, int, int], bytes] | None:
-    try:
-        with open(path, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            content = handle.read(4096)
-    except OSError:
-        if raise_error:
-            raise
-        return None
-    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size), content
-
-
-def _settings_lock_owner_bytes() -> bytes:
-    owner = {
-        "pid": os.getpid(),
-        "process_create_time": get_process_create_time(os.getpid()),
-        "host": _SETTINGS_LOCK_OWNER_HOST,
-        "token": secrets.token_hex(16),
-        "lock_protocol": LOCK_PROTOCOL,
-    }
-    return json.dumps(owner, separators=(",", ":"), sort_keys=True).encode("utf-8")
-
-
-def _settings_lock_owner(content: bytes) -> Dict[str, Any] | None:
-    return parse_json_lock_owner(content)
-
-
-def _settings_lock_is_stale(
-    snapshot: tuple[tuple[int, int, int, int], bytes],
-    *,
-    native_guard: bool = False,
-) -> bool:
-    # Only a guard from the same locking domain proves the previous writer
-    # has stopped. Windows and WSL can lock the same inode independently.
-    owner = _settings_lock_owner(snapshot[1])
-    return bool(native_guard and owner and compatible_lock_protocol(
-        str(owner.get("lock_protocol", "")), str(owner.get("host", "")),
-    ))
-
-
-def _quarantine_settings_lock(
-    lock_path: str,
-    expected: tuple[tuple[int, int, int, int], bytes],
-) -> bool:
-    if _settings_lock_snapshot(lock_path) != expected:
-        return False
-    quarantine_path = (
-        f"{lock_path}.stale-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(8)}"
-    )
-    try:
-        os.replace(lock_path, quarantine_path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-
-    if _settings_lock_snapshot(quarantine_path) != expected:
-        try:
-            if not os.path.exists(lock_path):
-                os.replace(quarantine_path, lock_path)
-        except OSError:
-            pass
-        return False
-    try:
-        os.remove(quarantine_path)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        try:
-            if not os.path.exists(lock_path):
-                os.replace(quarantine_path, lock_path)
-        except OSError:
-            pass
-        return False
-    return True
-
-
-def _remove_stale_settings_lock(lock_path: str, *, native_guard: bool = False) -> bool:
-    snapshot = _settings_lock_snapshot(lock_path)
-    return bool(
-        snapshot is not None
-        and _settings_lock_is_stale(snapshot, native_guard=native_guard)
-        and _quarantine_settings_lock(lock_path, snapshot)
-    )
-
-
-def _release_settings_lock(lock_path: str, owner: bytes) -> None:
-    """Retry sharing errors without treating an unreadable lock as absent."""
-    for attempt in range(_SETTINGS_LOCK_RELEASE_ATTEMPTS):
-        try:
-            snapshot = _settings_lock_snapshot(lock_path, raise_error=True)
-            if snapshot is None or snapshot[1] != owner:
-                return
-            if _quarantine_settings_lock(lock_path, snapshot):
-                return
-            if _settings_lock_snapshot(lock_path, raise_error=True) == snapshot:
-                os.remove(lock_path)
-            return
-        except PermissionError:
-            if attempt < _SETTINGS_LOCK_RELEASE_ATTEMPTS - 1:
-                time.sleep(_SETTINGS_LOCK_RELEASE_RETRY_DELAY_SEC * (attempt + 1))
-        except OSError:
-            return
-
-
-def _close_settings_lock(fd: int, lock_path: str, owner: bytes, guard: NativeFileGuard) -> None:
-    try:
-        try:
-            owner = mark_json_lock_released(fd, owner)
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            _release_settings_lock(lock_path, owner)
-    finally:
-        guard.close()
-
-
-def _open_settings_lock(
-    path: str,
-    timeout_sec: float = _SETTINGS_LOCK_TIMEOUT_SEC,
-) -> tuple[int, str, bytes, NativeFileGuard]:
-    lock_path = f"{path}.lock"
-    lock_dir = os.path.dirname(path) or "."
-    validate_workspace_file(lock_path, lock_dir, label="Settings lock file")
-    deadline = time.monotonic() + max(0.0, timeout_sec)
-    guard = NativeFileGuard(f"{lock_path}.guard", lock_dir, label="Settings lock guard", timeout_sec=timeout_sec)
-    guard.acquire()
-    try:
-        return _create_settings_lock(lock_path, lock_dir, deadline, guard)
-    except BaseException:
-        guard.close()
-        raise
-
-
-def _create_settings_lock(
-    lock_path: str, lock_dir: str, deadline: float, guard: NativeFileGuard,
-) -> tuple[int, str, bytes, NativeFileGuard]:
-    while True:
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError as exc:
-            validate_workspace_file(lock_path, lock_dir, label="Settings lock file")
-            if _remove_stale_settings_lock(lock_path, native_guard=True):
-                continue
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Settings are locked by another process: {lock_path}. "
-                    "An older or different runtime may own this lock. Let it finish; "
-                    "for an abandoned lock, recover from its original runtime or remove "
-                    "only this .lock file after confirming all writers have stopped. Keep the .guard file."
-                ) from exc
-            time.sleep(min(_SETTINGS_LOCK_POLL_SEC, max(0.0, deadline - time.monotonic())))
-            continue
-
-        try:
-            owner = _settings_lock_owner_bytes()
-            written = os.write(fd, owner)
-            if written != len(owner):
-                raise OSError("Could not write the complete settings lock owner")
-            os.fsync(fd)
-            return fd, lock_path, owner, guard
-        except BaseException:
-            identity = None
-            try:
-                info = os.fstat(fd)
-                identity = info.st_dev, info.st_ino
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            snapshot = _settings_lock_snapshot(lock_path)
-            if snapshot is not None and snapshot[0][:2] == identity:
-                _quarantine_settings_lock(lock_path, snapshot)
-            raise
-
-
-def _write_settings_lock(fd: int, text: str) -> None:
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-
 def _atomic_create_text_file(path: str, text: str) -> bool:
-    """Publish a complete new file without replacing an existing target."""
-
-    directory = os.path.dirname(path) or "."
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(path)}.",
-        suffix=".tmp",
-        dir=directory,
-        text=True,
-    )
-    try:
-        _write_settings_lock(fd, text)
-        try:
-            os.link(tmp_path, path)
-        except FileExistsError:
-            return False
-        return True
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    return atomic_create_bytes(path, text.encode("utf-8"))
 
 
 def _parse_settings_mapping(
@@ -395,25 +174,34 @@ def _parse_settings_mapping(
     return data
 
 
-def _read_settings_text(path: str) -> str:
-    """Read a bounded UTF-8 settings document for every settings operation."""
+def _settings_document(path: str) -> RevisionFile:
+    return RevisionFile(path, MAX_CONFIG_FILE_BYTES, empty_document=b"{}\n")
 
-    try:
-        with open(path, "rb", opener=regular_file_opener) as handle:
-            raw = read_bounded_bytes(handle, MAX_CONFIG_FILE_BYTES + 1)
-    except FileNotFoundError:
-        raise
-    except OSError as exc:
-        raise ValueError(f"Could not read settings file '{path}': {exc}") from exc
-    if len(raw) > MAX_CONFIG_FILE_BYTES:
+
+def _decode_settings(data: bytes, path: str) -> str:
+    if len(data) > MAX_CONFIG_FILE_BYTES:
         raise ValueError(
             f"Could not read settings file '{path}': file is too large "
             f"(max {MAX_CONFIG_FILE_BYTES} bytes)"
         )
     try:
-        return raw.decode("utf-8-sig")
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Could not read settings file '{path}': {exc}") from exc
+
+
+def _read_settings_text(path: str) -> str:
+    """Read a bounded UTF-8 settings document."""
+    try:
+        raw = _settings_document(path).read_pending()
+        if raw is None:
+            with open(path, "rb", opener=regular_file_opener) as handle:
+                raw = read_bounded_bytes(handle, MAX_CONFIG_FILE_BYTES + 1)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"Could not read settings file '{path}': {exc}") from exc
+    return _decode_settings(raw, path)
 
 
 def setting_numbers_are_finite(value: Any) -> bool:
@@ -585,9 +373,9 @@ def _same_setting(left: Any, right: Any) -> bool:
     return left == right
 
 
-def _replace_settings(
+def _render_settings_edit(
     path: str, text: str, loaded: Dict[str, Any], updates: Dict[str, Any], remove: str | None,
-) -> None:
+) -> bytes:
     known = {key: value for key, value in loaded.items() if key in SETTINGS_DEFAULTS}
     edited = ""
     if known and len(known) == len(loaded):
@@ -608,17 +396,7 @@ def _replace_settings(
     if remove is not None:
         known.pop(remove)
     known.update(updates)
-    rendered = _render_settings_mapping(known, edited, path)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=os.path.dirname(path) or ".")
-    try:
-        _write_settings_lock(fd, rendered)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    return _render_settings_mapping(known, edited, path).encode("utf-8")
 
 
 def settings_write_lock(root_dir: str) -> threading.RLock:
@@ -650,14 +428,14 @@ def _edit_settings(
             if not os.path.isdir(directory):
                 os.makedirs(directory, exist_ok=True)
             validate_workspace_file(path, directory, label="Settings file")
-            lock = _open_settings_lock(path)
-            try:
-                # Another process may have committed a different key (or this edit).
-                text, current = _read_settings_document(path)
+            def change(raw: bytes | None) -> bytes | None:
+                text = _decode_settings(raw, path) if raw is not None else ""
+                current = _parse_settings_mapping(text, path, allow_empty_sequence=True) if raw is not None else {}
                 if needs_write(current):
-                    _replace_settings(path, text, current, updates, remove)
-            finally:
-                _close_settings_lock(*lock)
+                    return _render_settings_edit(path, text, current, updates, remove)
+                return None
+
+            _settings_document(path).edit(change)
         if update_cache:
             _cached.update(updates)
             if remove is not None:

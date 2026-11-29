@@ -14,7 +14,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time
 from functools import partial
@@ -51,7 +51,7 @@ from pyruns.core.report import build_export_csv, build_export_json
 from pyruns.core.run_inputs import compare_run_inputs, load_run_input
 from pyruns.core.system_metrics import SystemMonitor
 from pyruns.core.task_generator import TaskGenerator
-from pyruns.core.task_manager import TaskManager
+from pyruns.core.task_manager import TaskManager, active_task_run_index
 from pyruns.launcher import (
     bootstrap_shell_workspace,
     bootstrap_workspace,
@@ -71,7 +71,6 @@ from pyruns.utils.info_io import (
     read_run_attempt_id,
     resolve_log_path,
     run_history_status,
-    task_info_lock,
     task_attempt_matches,
     validate_task_directory,
     validate_task_log_path,
@@ -89,7 +88,9 @@ from pyruns.utils.process_utils import (
 )
 from pyruns.utils.runner_device import runner_location
 from pyruns.utils.run_result import recover_run_result
-from pyruns.utils.task_storage import discover_device_roots, new_task_root, task_source, task_storage_scope, visible_task_roots
+from pyruns.utils.task_storage import (
+    discover_device_roots, new_task_root, publish_task_directory, task_source, task_storage_scope, visible_task_roots,
+)
 from pyruns.utils.settings import (
     SETTINGS_DEFAULTS,
     _settings_path,
@@ -473,6 +474,18 @@ def _latest_run_index(task: dict[str, Any], info: dict[str, Any] | None = None) 
     return len(source.get("start_times", []) or [])
 
 
+def _history_matches_current_attempt(info: dict[str, Any], run_index: int) -> bool:
+    """A rerun that ends in the queue leaves the previous run's history intact."""
+    attempt_id = str(info.get("_attempt_id") or "")
+    if attempt_id:
+        return read_run_attempt_id(info, run_index) == attempt_id
+    # Older records have no attempt IDs. An explicit, different terminal status
+    # still identifies a previous run without guessing from its exit code.
+    statuses = info.get("run_statuses") or []
+    recorded = str(statuses[run_index - 1] or "").lower() if 0 < run_index <= len(statuses) else ""
+    return recorded not in _FINAL_STATUSES or recorded == str(info.get("status") or "").lower()
+
+
 def _validate_selected_run(task: dict[str, Any], run_index: int, info: dict[str, Any]) -> None:
     total = TaskManager._effective_run_slot_count(info)
     if not 1 <= run_index <= total:
@@ -614,8 +627,15 @@ def _task_record(
     payload_path = os.path.join(task_dir, config_file) if config_file else ""
     latest_log_reference = _resolve_log_reference(task, info=info)
     latest_log = latest_log_reference.path
-    pids = info.get("pids", task.get("pids", [])) or []
-    latest_pid = next((pid for pid in reversed(pids) if pid), None)
+    history = info or task
+    pids = history.get("pids") or []
+    pid = None
+    if (
+        status not in {"pending", "queued"}
+        and 0 < run_index <= len(pids)
+        and _history_matches_current_attempt(history, run_index)
+    ):
+        pid = pids[run_index - 1] or None
     gpu_wait_rule = TaskManager._active_gpu_wait_rule(info)
 
     record: dict[str, Any] = {
@@ -629,7 +649,7 @@ def _task_record(
         "pinned": bool(info.get("pinned", task.get("pinned", False))),
         "created_at": info.get("created_at", task.get("created_at", "")),
         "run_index": run_index,
-        "pid": latest_pid,
+        "pid": pid,
         "directory": _normalized_path(task_dir),
         "payload": _normalized_path(payload_path) if payload_path else None,
         "latest_log": _normalized_path(latest_log) if latest_log and os.path.isfile(latest_log) else None,
@@ -895,10 +915,7 @@ def _capture_task_run_identity(task: dict[str, Any]) -> _TaskRunIdentity:
     )
     runner_id = str(info.get("runner_id", "") or "")
     attempt_id = str(info.get("_attempt_id", "") or "") or None
-    unstarted_terminal = (
-        status in _FINAL_STATUSES and attempt_id is not None
-        and read_run_attempt_id(info, run_index) != attempt_id
-    )
+    unstarted_terminal = status in _FINAL_STATUSES and not _history_matches_current_attempt(info, run_index)
     if unstarted_terminal:
         run_index += 1
     return _TaskRunIdentity(
@@ -1385,6 +1402,7 @@ def _submit_and_wait(
     workers: int,
     detach: bool,
     gpu_wait_rule: str | None = None,
+    created: bool = False,
 ) -> int:
     active = [task["name"] for task in tasks if str(task.get("status", "")) in _ACTIVE_STATUSES]
     if active:
@@ -1396,6 +1414,7 @@ def _submit_and_wait(
         )
 
     names = [str(task["name"]) for task in tasks]
+    task_identities = {str(task["name"]): str(task["task_identity"]) for task in tasks} if created else None
     expected_runs: dict[str, int] = {}
     queue_offsets: dict[str, int] = {}
     for task in tasks:
@@ -1419,6 +1438,7 @@ def _submit_and_wait(
             expected_runs=expected_runs,
             max_workers=min(max(1, workers), len(tasks)),
             **({"gpu_wait_rule": gpu_wait_rule} if gpu_wait_rule is not None else {}),
+            **({"task_identities": task_identities} if task_identities is not None else {}),
         )
     except SubmissionInterrupted as exc:
         if exc.result.status == "unresolved":
@@ -1811,6 +1831,7 @@ def cmd_exec(context: Any, args: Any) -> int:
                 workers=1,
                 detach=bool(args.detach),
                 gpu_wait_rule=getattr(args, "gpu_wait", None),
+                created=True,
             )
 
 
@@ -1846,6 +1867,7 @@ def cmd_run(context: Any, args: Any, manager: TaskManager, workspace: str) -> in
             workers=args.jobs,
             detach=bool(args.detach),
             gpu_wait_rule=getattr(args, "gpu_wait", None),
+            created=bool(args.config),
         )
 
 
@@ -2350,8 +2372,8 @@ def cmd_restore(context: Any, args: Any, manager: TaskManager) -> int:
             raise CliError(f"cannot restore '{target_name}': {name_error}")
         source = str(record["directory"])
         tasks_root = os.path.dirname(os.path.dirname(os.path.abspath(source)))
-        reservation_root = tasks_root if record["task_storage"] == "remote" else manager.tasks_dir
-        target = (reservation_root, target_name)
+        roots = visible_task_roots(tasks_root)
+        target = (roots[0], target_name)
         if target in target_names:
             raise CliError(f"cannot restore '{target_name}': multiple trash entries have that name")
         target_names.add(target)
@@ -2369,120 +2391,109 @@ def cmd_restore(context: Any, args: Any, manager: TaskManager) -> int:
             raise CliError(f"cannot restore '{target_name}': unsafe trash entry: {exc}") from exc
         if not os.path.isdir(source):
             raise CliError(f"cannot restore '{target_name}': trash entry no longer exists")
-        if os.path.lexists(destination):
+        if any(os.path.lexists(os.path.join(root, target_name)) for root in roots):
             raise CliError(f"cannot restore '{target_name}': an active task has that name")
         restore_plan.append({
             "record": record,
             "name": target_name,
             "source": source,
             "destination": destination,
-            "reservation_root": reservation_root,
+            "roots": roots,
         })
 
-    # The common and current-device stores share a namespace.
-    generator = TaskGenerator(root_dir=manager.tasks_dir)
-    generators = {manager.tasks_dir: generator}
-    reservations: list[tuple[TaskGenerator, tuple[str, int, tuple[int, int]]]] = []
     moved: list[dict[str, Any]] = []
     rollback_errors: list[str] = []
     restored: list[str] = []
     try:
-        # Serialize the trash namespace with delete, and keep every exact task
-        # name reserved until the complete batch either commits or rolls back.
-        with ExitStack() as locks:
-            for trash_dir in sorted({os.path.dirname(item["source"]) for item in restore_plan}):
-                locks.enter_context(task_info_lock(trash_dir, create_dir=False))
-            try:
-                for item in restore_plan:
-                    target_name = str(item["name"])
-                    source = str(item["source"])
-                    validate_task_directory(source)
-                    source_identity = generator.task_directory_identity(source)
-                    if source_identity is None or not os.path.isdir(source):
-                        raise CliError(
-                            f"cannot restore '{target_name}': trash entry no longer exists"
-                        )
-                    try:
-                        info = load_task_metadata(source, raise_error=True)
-                    except Exception as exc:
-                        raise CliError(
-                            f"cannot restore '{target_name}': invalid task metadata: {exc}"
-                        ) from exc
-                    stored_name = str(info.get("name", "") or "")
-                    if stored_name != target_name:
-                        raise CliError(
-                            f"cannot restore '{target_name}': task metadata name changed to "
-                            f"'{stored_name or '<empty>'}'"
-                        )
-                    item["identity"] = source_identity
+        try:
+            for item in restore_plan:
+                target_name = str(item["name"])
+                source = str(item["source"])
+                validate_task_directory(source)
+                source_identity = TaskGenerator.task_directory_identity(source)
+                if source_identity is None or not os.path.isdir(source):
+                    raise CliError(
+                        f"cannot restore '{target_name}': trash entry no longer exists"
+                    )
+                try:
+                    info = load_task_metadata(source, raise_error=True)
+                except Exception as exc:
+                    raise CliError(
+                        f"cannot restore '{target_name}': invalid task metadata: {exc}"
+                    ) from exc
+                stored_name = str(info.get("name", "") or "")
+                if stored_name != target_name:
+                    raise CliError(
+                        f"cannot restore '{target_name}': task metadata name changed to "
+                        f"'{stored_name or '<empty>'}'"
+                    )
+                item["identity"] = source_identity
+                item["run_index"] = active_task_run_index(info)
+                item["attempt_id"] = str(info.get("_attempt_id") or "")
 
-                for item in restore_plan:
-                    target_name = str(item["name"])
-                    root = item["reservation_root"]
-                    if root not in generators:
-                        generators[root] = TaskGenerator(root_dir=root)
-                    reservation_generator = generators[root]
-                    reservation = reservation_generator.reserve_exact_task_name(target_name)
-                    if reservation is None:
-                        if os.path.lexists(str(item["destination"])):
-                            raise CliError(
-                                f"cannot restore '{target_name}': an active task has that name"
-                            )
-                        raise CliError(
-                            f"cannot restore '{target_name}': the task name is being created or restored"
-                        )
-                    item["reservation"] = reservation
-                    reservations.append((reservation_generator, reservation))
-
-                for item in restore_plan:
-                    target_name = str(item["name"])
-                    source = str(item["source"])
-                    destination = str(item["destination"])
+            for item in restore_plan:
+                target_name = str(item["name"])
+                source = str(item["source"])
+                destination = str(item["destination"])
+                validate_tasks_root(os.path.dirname(destination))
+                validate_tasks_root(os.path.dirname(source))
+                validate_task_directory(source)
+                if TaskGenerator.task_directory_identity(source) != item["identity"]:
+                    raise CliError(
+                        f"cannot restore '{target_name}': trash entry identity changed"
+                    )
+                token = manager._begin_namespace_operation(
+                    source, target_name, kind="restore", expected_run_index=item["run_index"],
+                    expected_identity=item["identity"], expected_attempt_id=item["attempt_id"],
+                )
+                marker_dir = source
+                try:
+                    manager._require_namespace_operation(
+                        source, load_task_metadata(source, raise_error=True), token, item["identity"],
+                    )
+                    if any(
+                        root != os.path.dirname(destination) and os.path.lexists(os.path.join(root, target_name))
+                        for root in item["roots"]
+                    ):
+                        raise FileExistsError(destination)
+                    publish_task_directory(source, destination, identity=item["identity"])
+                    marker_dir = destination
+                    moved.append(item)
+                    if TaskGenerator.task_directory_identity(destination) != item["identity"]:
+                        raise OSError(f"restored task identity changed after rename: {target_name}")
+                    restored.append(target_name)
+                except FileExistsError as exc:
+                    raise CliError(f"cannot restore '{target_name}': an active task has that name") from exc
+                finally:
+                    manager._rollback_namespace_operation(marker_dir, token, expected_identity=item["identity"])
+        except BaseException:
+            for item in reversed(moved):
+                target_name = str(item["name"])
+                source = str(item["source"])
+                destination = str(item["destination"])
+                identity = item["identity"]
+                try:
                     validate_tasks_root(os.path.dirname(destination))
                     validate_tasks_root(os.path.dirname(source))
-                    validate_task_directory(source)
-                    if not generators[item["reservation_root"]].owns_task_name_reservation(item["reservation"]):
-                        raise CliError(
-                            f"cannot restore '{target_name}': task-name reservation was replaced"
-                        )
-                    if generator.task_directory_identity(source) != item["identity"]:
-                        raise CliError(
-                            f"cannot restore '{target_name}': trash entry identity changed"
-                        )
-                    if os.path.lexists(destination):
-                        raise CliError(
-                            f"cannot restore '{target_name}': an active task has that name"
-                        )
-
-                    os.rename(source, destination)
-                    moved.append(item)
-                    if generator.task_directory_identity(destination) != item["identity"]:
-                        raise OSError(
-                            f"restored task identity changed after rename: {target_name}"
-                        )
-                    restored.append(target_name)
-            except BaseException:
-                for item in reversed(moved):
-                    target_name = str(item["name"])
-                    source = str(item["source"])
-                    destination = str(item["destination"])
+                    validate_task_directory(destination)
+                    # Another process may already be using a restored task.
+                    token = manager._begin_namespace_operation(
+                        destination, target_name, kind="restore rollback",
+                        expected_run_index=item["run_index"], expected_identity=identity,
+                        expected_attempt_id=item["attempt_id"],
+                    )
+                    marker_dir = destination
                     try:
-                        validate_tasks_root(os.path.dirname(destination))
-                        validate_tasks_root(os.path.dirname(source))
-                        validate_task_directory(destination)
-                        if generator.task_directory_identity(destination) != item["identity"]:
-                            raise OSError("restored task identity changed before rollback")
-                        if os.path.lexists(source):
-                            raise FileExistsError("original trash path is occupied")
-                        os.rename(destination, source)
-                        if generator.task_directory_identity(source) != item["identity"]:
-                            raise OSError("trash entry identity changed after rollback")
-                    except Exception as rollback_exc:
-                        rollback_errors.append(f"{target_name}: {rollback_exc}")
-                raise
-            finally:
-                for reservation_generator, reservation in reversed(reservations):
-                    reservation_generator.release_task_name_reservation(reservation)
+                        manager._require_namespace_operation(
+                            destination, load_task_metadata(destination, raise_error=True), token, identity,
+                        )
+                        publish_task_directory(destination, source, identity=identity)
+                        marker_dir = source
+                    finally:
+                        manager._rollback_namespace_operation(marker_dir, token, expected_identity=identity)
+                except Exception as rollback_exc:
+                    rollback_errors.append(f"{target_name}: {rollback_exc}")
+            raise
     except BaseException as exc:
         manager.scan_disk()
         if rollback_errors:

@@ -84,17 +84,17 @@ def _report(
     status: str,
     claimed: list[str],
     detail: str = "",
+    best_effort: bool = False,
 ) -> None:
-    write_submission_receipt(
-        path,
-        token=token,
-        runner_pid=os.getpid(),
-        status=status,
-        names=names,
-        run_indices=run_indices,
-        claimed=claimed,
-        detail=detail,
-    )
+    try:
+        write_submission_receipt(
+            path, token=token, runner_pid=os.getpid(), status=status,
+            names=names, run_indices=run_indices, claimed=claimed, detail=detail,
+        )
+    except OSError as exc:
+        if not best_effort:
+            raise
+        logger.warning("Could not publish startup receipt for %s: %s", token, exc)
 
 
 def _claimed_tasks_stopped(
@@ -329,6 +329,8 @@ def main() -> int:
                 [name],
                 max_workers=args.jobs,
                 expected_run_indices={name: expected_run_index},
+                **({"expected_task_identities": {name: payload.task_identities[name]}}
+                   if payload.task_identities is not None else {}),
                 # UI scheduler settings do not enable GPU waiting for CLI submissions.
                 gpu_wait_rule=payload.gpu_wait_rule or "off",
             )
@@ -353,6 +355,7 @@ def main() -> int:
                 run_indices=run_indices,
                 status="claiming",
                 claimed=claimed,
+                best_effort=True,
             )
 
         if abort_requested(abort_file, token=token):
@@ -368,20 +371,11 @@ def main() -> int:
                 detail="submission aborted after claiming tasks",
             )
 
-        try:
-            _report(
-                receipt_file,
-                token=token,
-                names=names,
-                run_indices=run_indices,
-                status="accepted" if len(claimed) == len(names) else "accepted_partial",
-                claimed=claimed,
-            )
-        except OSError as exc:
-            if not web_batch:
-                raise
-            # The Web request can time out independently of the claimed runs.
-            logger.warning("Could not publish web startup receipt for %s: %s", token, exc)
+        _report(
+            receipt_file, token=token, names=names, run_indices=run_indices,
+            status="accepted" if len(claimed) == len(names) else "accepted_partial",
+            claimed=claimed, best_effort=True,
+        )
         admission_complete = True
         settled: dict[str, str | None] = {name: "skipped" for name in names if name not in claimed}
         expected_runner_id = str(getattr(tm, "runner_id", "") or "") or None

@@ -55,7 +55,7 @@ from pyruns.utils.process_utils import is_pid_running, kill_process
 from pyruns.utils.sort_utils import task_sort_key, filter_tasks, sort_tasks_for_manager
 from pyruns.utils.info_io import (
     load_task_info, save_task_info, update_task_info, load_record_data,
-    get_log_options, resolve_log_path, stat_task_run_log, validate_task_name, task_info_lock,
+    get_log_options, resolve_log_path, stat_task_run_log, validate_task_name,
     MAX_RUN_HISTORY_SLOTS, MAX_TASK_INFO_BYTES,
 )
 from pyruns.utils.task_files import (
@@ -1772,25 +1772,25 @@ class TestLoadSaveTaskInfo:
     def test_update_retries_transient_replace_permission_error(self, tmp_path):
         task_dir = str(tmp_path)
         save_task_info(task_dir, {"name": "retry-test", "status": "pending"})
-        from pyruns.utils import info_io
+        from pyruns.utils import info_io, revision_file
 
-        real_replace = os.replace
+        real_replace = revision_file._move_revision
         calls = {"count": 0}
         transient_failures = 6
 
-        def flaky_replace(src, dst):
+        def flaky_replace(src, dst, *, replace=True):
             if (
                 os.path.basename(dst) == TASK_INFO_FILENAME
                 and calls["count"] < transient_failures
             ):
                 calls["count"] += 1
                 raise PermissionError("temporarily locked")
-            return real_replace(src, dst)
+            return real_replace(src, dst, replace=replace)
 
         def mark_completed(info):
             info["status"] = "completed"
 
-        with patch("pyruns.utils.info_io.os.replace", side_effect=flaky_replace), patch("pyruns.utils.info_io.time.sleep") as sleep:
+        with patch.object(revision_file, "_move_revision", side_effect=flaky_replace), patch.object(info_io.time, "sleep") as sleep:
             updated = update_task_info(task_dir, mark_completed)
 
         assert transient_failures > 5
@@ -1822,19 +1822,6 @@ class TestLoadSaveTaskInfo:
         assert calls["count"] == 1
         sleep.assert_called_once()
         assert loaded["status"] == "pending"
-
-    def test_task_info_lock_recovers_stale_process_lock_file(self, tmp_path):
-        from pyruns.utils.info_io import _LOCK_PROTOCOL
-
-        task_dir = str(tmp_path)
-        lock_path = tmp_path / f".{TASK_INFO_FILENAME}.lock"
-        lock_path.write_text(f"0 0 some-host 1 {_LOCK_PROTOCOL}", encoding="utf-8")
-
-        with task_info_lock(task_dir, timeout_sec=0.01):
-            assert lock_path.exists()
-
-        assert not lock_path.exists()
-
 
 def test_load_record_data_handles_records_empty_payloads_and_missing_files(tmp_path):
     missing_dir = tmp_path / "missing"
@@ -3186,59 +3173,12 @@ def test_console_logger_uses_ansi_only_for_tty_streams():
     assert "\x1b[" in log_utils._console_format_for_stream(TtyStream(), configured)
 
 
-def test_info_io_lock_helpers_handle_invalid_stale_and_failed_cleanup(tmp_path, monkeypatch):
-    import pyruns.utils.info_io as info_io
-
-    task_dir = tmp_path / "task"
-    task_dir.mkdir()
-    lock_path = task_dir / info_io._LOCK_FILENAME
-
-    assert info_io._remove_stale_lock_file(str(lock_path), native_guard=True) is False
-    lock_path.write_text("not-a-pid extra", encoding="utf-8")
-    assert info_io._remove_stale_lock_file(str(lock_path), native_guard=True) is False
-
-    owner = f"999999 1 {info_io._LOCK_OWNER_HOST} 1 {info_io._LOCK_PROTOCOL}"
-    lock_path.write_text(owner, encoding="utf-8")
-    assert info_io._remove_stale_lock_file(str(lock_path), native_guard=True) is True
-
-    lock_path.write_text(owner, encoding="utf-8")
-    monkeypatch.setattr(info_io.os, "remove", lambda path: (_ for _ in ()).throw(OSError("locked")))
-    assert info_io._remove_stale_lock_file(str(lock_path), native_guard=True) is False
-
-    monkeypatch.setattr(info_io.os, "remove", lambda path: (_ for _ in ()).throw(FileNotFoundError(path)))
-    assert info_io._remove_stale_lock_file(str(lock_path), native_guard=True) is True
-
-
-def test_stale_lock_cleanup_does_not_remove_replaced_live_lock(tmp_path, monkeypatch):
-    import pyruns.utils.info_io as info_io
-
-    lock_path = tmp_path / info_io._LOCK_FILENAME
-    stale_owner = f"999999 1 some-host 1 {info_io._LOCK_PROTOCOL}"
-    live_owner = str(os.getpid())
-    lock_path.write_text(stale_owner, encoding="utf-8")
-    real_replace = os.replace
-    replaced = False
-
-    def replace_after_race(src, dst):
-        nonlocal replaced
-        if Path(src) == lock_path and not replaced:
-            replaced = True
-            lock_path.write_text(live_owner, encoding="utf-8")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(info_io.os, "replace", replace_after_race)
-
-    assert info_io._remove_stale_lock_file(str(lock_path), native_guard=True) is False
-    assert lock_path.read_text(encoding="utf-8") == live_owner
-
-
-@pytest.mark.parametrize("module_name", ["info_io", "settings"])
-def test_file_thread_locks_keep_waiters_then_release_idle_entries(tmp_path, module_name):
+def test_settings_threads_release_idle_entries(tmp_path):
     import gc
     import weakref
     from concurrent.futures import ThreadPoolExecutor
 
-    module = importlib.import_module(f"pyruns.utils.{module_name}")
+    module = importlib.import_module("pyruns.utils.settings")
     path = str(tmp_path / "shared")
     waiting = threading.Event()
     entered = threading.Event()
@@ -3274,20 +3214,6 @@ def test_file_thread_locks_keep_waiters_then_release_idle_entries(tmp_path, modu
     assert retired() is None, "completed writes must not retain every visited path's lock"
     with module._thread_lock_for(path):
         pass
-
-
-def test_task_info_lock_times_out_when_live_lock_persists(tmp_path, monkeypatch):
-    import pyruns.utils.info_io as info_io
-
-    task_dir = tmp_path / "task"
-    task_dir.mkdir()
-    lock_path = task_dir / info_io._LOCK_FILENAME
-    lock_path.write_text(str(os.getpid()), encoding="utf-8")
-    monkeypatch.setattr(info_io.time, "sleep", lambda delay: None)
-
-    with pytest.raises(TimeoutError, match="file lock"):
-        with task_info_lock(str(task_dir), timeout_sec=0):
-            pass
 
 
 def test_info_io_load_and_update_error_modes(tmp_path):
@@ -3336,8 +3262,7 @@ def test_atomic_info_writers_remove_temp_files_after_replace_failure(tmp_path, m
     assert not list(task_dir.glob(f".{SCRIPT_INFO_FILENAME}.*.tmp"))
 
     with pytest.raises(RuntimeError):
-        with task_info_lock(str(task_dir)):
-            info_io._write_task_info_unlocked(str(task_dir / TASK_INFO_FILENAME), str(task_dir), {"name": "alpha"})
+        info_io._write_task_info_unlocked(str(task_dir / TASK_INFO_FILENAME), str(task_dir), {"name": "alpha"})
     assert not list(task_dir.glob(f".{TASK_INFO_FILENAME}.*.tmp"))
 
 
@@ -3474,15 +3399,17 @@ def test_settings_edits_commit_expected_mapping_with_one_replace(tmp_path, monke
     root.mkdir()
     path = root / SETTINGS_FILENAME
     path.write_text(original, encoding="utf-8")
-    real_replace = settings.os.replace
+    from pyruns.utils import revision_file
+
+    real_replace = revision_file._move_revision
     settings_replaces = []
 
-    def track_replace(source, destination):
+    def track_replace(source, destination, *, replace=True):
         if Path(destination) == path:
             settings_replaces.append((source, destination))
-        return real_replace(source, destination)
+        return real_replace(source, destination, replace=replace)
 
-    monkeypatch.setattr(settings.os, "replace", track_replace)
+    monkeypatch.setattr(revision_file, "_move_revision", track_replace)
     settings.save_settings_for_root(
         str(root),
         {"ui_port": 8123, "conda_env": "training", "log_enabled": True},
@@ -3526,7 +3453,6 @@ def test_unchanged_settings_ignore_guards_and_keep_yaml_bytes(tmp_path, monkeypa
     guard = Path(f"{path}.lock.guard")
     guard.touch()
     Path(f"{path}.lock").write_bytes(b"legacy writer")
-    monkeypatch.setattr(settings, "_open_settings_lock", lambda *_: pytest.fail("unexpected write lock"))
     monkeypatch.setattr(settings.os, "replace", lambda *_: pytest.fail("unexpected replace"))
     assert settings.read_settings(str(tmp_path))["ui_port"] == 8123
     settings.save_settings_for_root(str(tmp_path), {"ui_port": 8123, "global_env": {"TAG": "demo"}})
@@ -3570,7 +3496,7 @@ def test_settings_writes_remove_unknown_keys_and_unset_removes_override(tmp_path
     assert settings.reload_settings(str(root))["ui_port"] == 8124
 
 
-def test_unset_setting_for_root_is_atomic_when_replace_fails(tmp_path, monkeypatch):
+def test_unset_setting_for_root_is_atomic_when_publication_fails(tmp_path, monkeypatch):
     root = tmp_path / "root"
     root.mkdir()
     path = root / SETTINGS_FILENAME
@@ -3578,7 +3504,7 @@ def test_unset_setting_for_root_is_atomic_when_replace_fails(tmp_path, monkeypat
     path.write_text(original, encoding="utf-8")
     monkeypatch.setattr(
         settings.os,
-        "replace",
+        "rename",
         lambda *_args: (_ for _ in ()).throw(OSError("replace failed")),
     )
 
@@ -3601,14 +3527,14 @@ def test_save_setting_for_root_creates_file_and_reports_write_errors(tmp_path, m
     assert not (broken_root / SETTINGS_FILENAME).exists()
 
 
-def test_save_setting_for_root_is_atomic_when_replace_fails(tmp_path, monkeypatch):
+def test_save_setting_for_root_is_atomic_when_publication_fails(tmp_path, monkeypatch):
     root = tmp_path / "root"
     root.mkdir()
     path = root / SETTINGS_FILENAME
     path.write_text("ui_port: 8099\n", encoding="utf-8")
     monkeypatch.setattr(
         settings.os,
-        "replace",
+        "rename",
         lambda *_args: (_ for _ in ()).throw(OSError("replace failed")),
     )
 
@@ -3617,71 +3543,6 @@ def test_save_setting_for_root_is_atomic_when_replace_fails(tmp_path, monkeypatc
 
     assert path.read_text(encoding="utf-8") == "ui_port: 8099\n"
     assert not Path(f"{path}.lock").exists()
-
-
-def test_settings_lock_recovers_abandoned_marker_without_touching_live_owner(tmp_path):
-    root = tmp_path / "root"
-    root.mkdir()
-    path = root / SETTINGS_FILENAME
-    path.write_text("ui_port: 8099\n", encoding="utf-8")
-    lock_path = Path(f"{path}.lock")
-
-    dead_owner = json.loads(settings._settings_lock_owner_bytes().decode("utf-8"))
-    dead_owner["pid"] = 999_999_999
-    dead_owner["process_create_time"] = 1.0
-    lock_path.write_text(json.dumps(dead_owner), encoding="utf-8")
-
-    settings.save_setting_for_root(str(root), "ui_port", 8123)
-
-    assert yaml.safe_load(path.read_text(encoding="utf-8"))["ui_port"] == 8123
-    assert not lock_path.exists()
-
-    live_lock = settings._open_settings_lock(str(path), timeout_sec=0)
-    try:
-        with pytest.raises(TimeoutError, match="settings lock guard"):
-            settings._open_settings_lock(str(path), timeout_sec=0)
-        assert lock_path.read_bytes() == live_lock[2]
-    finally:
-        settings._close_settings_lock(*live_lock)
-
-
-def test_settings_stale_lock_cleanup_restores_racing_live_lock(tmp_path, monkeypatch):
-    path = tmp_path / SETTINGS_FILENAME
-    lock_path = Path(f"{path}.lock")
-    stale_owner = json.loads(settings._settings_lock_owner_bytes().decode("utf-8"))
-    stale_owner["pid"] = 999_999_999
-    stale_owner["process_create_time"] = 1.0
-    lock_path.write_text(json.dumps(stale_owner), encoding="utf-8")
-    live_owner = settings._settings_lock_owner_bytes()
-
-    real_replace = settings.os.replace
-    replaced = False
-
-    def replace_after_live_owner_arrives(src, dst):
-        nonlocal replaced
-        if Path(src) == lock_path and not replaced:
-            replaced = True
-            lock_path.unlink()
-            lock_path.write_bytes(live_owner)
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(settings.os, "replace", replace_after_live_owner_arrives)
-
-    assert settings._remove_stale_settings_lock(str(lock_path), native_guard=True) is False
-    assert lock_path.read_bytes() == live_owner
-
-
-def test_settings_lock_preserves_invalid_owner_regardless_of_age(tmp_path):
-    path = tmp_path / SETTINGS_FILENAME
-    lock_path = Path(f"{path}.lock")
-    lock_path.write_bytes(b"")
-    snapshot = settings._settings_lock_snapshot(str(lock_path))
-    assert snapshot is not None
-    os.utime(lock_path, (1, 1))
-    assert settings._settings_lock_is_stale(snapshot, native_guard=True) is False
-    with pytest.raises(TimeoutError, match="original runtime"):
-        settings._open_settings_lock(str(path), timeout_sec=0)
-    assert lock_path.read_bytes() == b""
 
 
 def test_shell_runtime_resolves_classifies_and_probes_edges(tmp_path, monkeypatch):

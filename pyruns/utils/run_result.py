@@ -26,7 +26,7 @@ def _result_path(task_dir: str, run_index: int, runner_id: str, attempt_id: str)
 
 
 def write_run_result(task_dir: str, result: dict[str, Any]) -> None:
-    """Save the observed exit before taking the contended task metadata lock."""
+    """Save the observed exit before attempting to update task metadata."""
     validate_task_directory(task_dir)
     path = _result_path(task_dir, result["run_index"], result["runner_id"], result["attempt_id"])
     validate_workspace_file(path, task_dir, label="Run result")
@@ -63,6 +63,7 @@ def recover_run_result(
 
     def apply(current: dict[str, Any]) -> None:
         nonlocal recovered
+        recovered = False
         if (
             current.get("status") != "running" or run_slot_count(current) != run_index
             or str(current.get("runner_id", "") or "") != runner_id

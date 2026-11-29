@@ -49,11 +49,16 @@ def _opened_file_path(fd: int) -> str | None:
     return None
 
 
+def extended_io_path(path: str) -> str:
+    """Use the Win32 extended namespace for filesystem operations."""
+    if os.name != "nt" or path.startswith("\\\\?\\"):
+        return path
+    absolute = os.path.abspath(path)
+    return "\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute
+
+
 def _is_within(path: str, boundary: str) -> bool:
-    # Windows handle paths use the extended namespace. Preserve literal dots
-    # and spaces by giving the already-resolved boundary the same spelling.
-    if os.name == "nt" and not boundary.startswith("\\\\?\\"):
-        boundary = "\\\\?\\UNC\\" + boundary[2:] if boundary.startswith("\\\\") else "\\\\?\\" + boundary
+    boundary = extended_io_path(boundary)
     try:
         return os.path.isabs(path) and os.path.normcase(os.path.commonpath([path, boundary])) == os.path.normcase(boundary)
     except ValueError:

@@ -6,7 +6,6 @@ import os
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from threading import Lock
@@ -413,29 +412,28 @@ def get_artifact_dir() -> str:
 
     attempt_id = str(os.environ.get(ENV_KEY_RUN_ATTEMPT_ID, "") or "").strip() if task_dir else ""
     from .utils.info_io import (
-        guard_task_metric_write, load_task_metadata, task_info_lock,
+        guard_task_metric_write, load_task_metadata,
         validate_task_directory, validate_workspace_directory,
     )
 
-    with task_info_lock(task_dir, create_dir=False) if task_dir and attempt_id else nullcontext():
-        if task_dir and attempt_id:
-            guard_task_metric_write(
-                load_task_metadata(task_dir, raise_error=True),
-                run_index=_get_env_run_index(), expected_attempt_id=attempt_id,
-            )
-        run_index = get_run_index() or _get_env_run_index() or 1
-        artifacts_root = os.path.join(base_dir, ARTIFACTS_DIR)
-        artifact_dir = os.path.join(artifacts_root, f"run{run_index}")
-        if task_dir:
-            validate_task_directory(task_dir)
-            validate_workspace_directory(artifacts_root)
-            validate_workspace_directory(artifact_dir)
-        os.makedirs(artifact_dir, exist_ok=True)
-        if task_dir:
-            validate_task_directory(task_dir)
-            validate_workspace_directory(artifacts_root)
-            validate_workspace_directory(artifact_dir)
-        return artifact_dir
+    if task_dir and attempt_id:
+        guard_task_metric_write(
+            load_task_metadata(task_dir, raise_error=True),
+            run_index=_get_env_run_index(), expected_attempt_id=attempt_id,
+        )
+    run_index = get_run_index() or _get_env_run_index() or 1
+    artifacts_root = os.path.join(base_dir, ARTIFACTS_DIR)
+    artifact_dir = os.path.join(artifacts_root, f"run{run_index}")
+    if task_dir:
+        validate_task_directory(task_dir)
+        validate_workspace_directory(artifacts_root)
+        validate_workspace_directory(artifact_dir)
+    os.makedirs(artifact_dir, exist_ok=True)
+    if task_dir:
+        validate_task_directory(task_dir)
+        validate_workspace_directory(artifacts_root)
+        validate_workspace_directory(artifact_dir)
+    return artifact_dir
 
 
 def artifact_dir() -> str:

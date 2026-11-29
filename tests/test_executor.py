@@ -3073,6 +3073,41 @@ def test_run_task_worker_stops_process_when_ownership_changes_during_launch(
     assert final_info["run_statuses"] == ["failed", "running"]
 
 
+def test_real_worker_completes_if_the_initial_pid_write_fails(tmp_path, monkeypatch):
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    script = tmp_path / "train.py"
+    script.write_text("print('experiment completed', flush=True)\n", encoding="utf-8")
+    save_task_info(str(task_dir), {
+        "name": "sample", "status": "running", "task_kind": TASK_KIND_CONFIG,
+        "script": str(script), "config_file": CONFIG_FILENAME,
+        "run_index": 1, "runner_id": "runner", "runner_host": "host",
+    })
+    save_yaml(str(task_dir / CONFIG_FILENAME), {})
+    monkeypatch.setattr(
+        executor, "_build_command",
+        lambda *_args, **_kwargs: ([sys.executable, "-u", str(script)], str(tmp_path), []),
+    )
+    write = executor.update_task_metadata
+    failed = []
+
+    def update(path, change):
+        if change.__name__ == "_mark_started" and not failed:
+            failed.append(path)
+            raise PermissionError("task metadata temporarily unavailable")
+        return write(path, change)
+
+    monkeypatch.setattr(executor, "update_task_metadata", update)
+    result = executor.run_task_worker(
+        task_dir=str(task_dir), name="sample", created_at="now", config={},
+        run_index=1, runner_id="runner", runner_host="host",
+    )
+    assert failed == [str(task_dir)] and result["status"] == "completed"
+    info = load_task_info(str(task_dir), raise_error=True)
+    assert info["status"] == "completed" and info["exit_codes"] == [0]
+    assert info["pids"][0] and "experiment completed" in (task_dir / "run_logs/run1.log").read_text(encoding="utf-8")
+
+
 def test_run_task_worker_records_gpu_assignment_in_run_log(tmp_path):
     task_dir = tmp_path / "tasks" / "gpu-task"
     task_dir.mkdir(parents=True)

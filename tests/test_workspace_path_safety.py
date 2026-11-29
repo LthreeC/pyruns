@@ -205,21 +205,25 @@ def test_task_payload_rejects_simulated_reparse_file_before_read_or_write(
     assert payload.read_text(encoding="utf-8") == original
 
 
-def test_settings_rejects_simulated_reparse_lock_before_write(tmp_path, simulate_reparse):
+def test_settings_rejects_redirected_revision_storage_before_write(tmp_path, simulate_reparse):
     managed_root = tmp_path / DEFAULT_ROOT_NAME
     managed_root.mkdir()
     settings_path = managed_root / SETTINGS_FILENAME
     original = "ui_port: 8099\n"
     settings_path.write_text(original, encoding="utf-8")
-    lock_path = Path(f"{settings_path}.lock")
-    lock_path.write_text("keep", encoding="utf-8")
-    simulate_reparse(lock_path)
+    revisions = Path(f"{settings_path}.revisions")
+    revisions.mkdir()
+    unrelated = revisions / "keep"
+    unrelated.write_text("keep", encoding="utf-8")
+    from pyruns.utils.file_boundary import extended_io_path
 
-    with pytest.raises(ValueError, match="Settings lock file must not be"):
+    simulate_reparse(extended_io_path(str(revisions)))
+
+    with pytest.raises(ValueError, match="reparse point"):
         settings.save_setting_for_root(str(managed_root), "ui_port", 8123)
 
     assert settings_path.read_text(encoding="utf-8") == original
-    assert lock_path.read_text(encoding="utf-8") == "keep"
+    assert unrelated.read_text(encoding="utf-8") == "keep"
     assert not list(managed_root.glob(f".{SETTINGS_FILENAME}.*.tmp"))
 
 

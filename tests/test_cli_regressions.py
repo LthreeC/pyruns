@@ -54,8 +54,7 @@ def _publish_active_update_request(state_dir: Path, owner_char: str, request_cha
         }
     )
     store.ensure()
-    with store.locked():
-        store.write_request_locked(request)
+    Path(store.request_path).write_text(json.dumps(request), encoding="utf-8")
 
 
 def test_cli_submission_guard_rejects_before_command_body_during_update(tmp_path, monkeypatch):
@@ -1125,7 +1124,8 @@ def test_detached_runner_preserves_live_child_when_metadata_is_unreliable(tmp_pa
     assert not error_log.exists() or "reason=system_shutdown" not in error_log.read_text(encoding="utf-8")
 
 
-def test_web_start_timeout_preserves_a_running_task_when_its_receipt_is_delayed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("web_batch", [False, True], ids=["cli", "web"])
+def test_start_timeout_preserves_a_running_task_when_its_receipt_is_delayed(tmp_path, monkeypatch, web_batch):
     from pyruns._config import ENV_KEY_ROOT
     from pyruns.cli import runner
     from pyruns.core.task_manager import TaskManager
@@ -1182,7 +1182,7 @@ def test_web_start_timeout_preserves_a_running_task_when_its_receipt_is_delayed(
         sleep=time.sleep,
     ))
     try:
-        result = runner.submit_cli_tasks(manager, [name], expected_runs={name: 1}, startup_timeout=40, web_batch=True)
+        result = runner.submit_cli_tasks(manager, [name], expected_runs={name: 1}, startup_timeout=40, web_batch=web_batch)
         assert delay_receipt
         observed = load_task_metadata(task["dir"])
         assert observed["status"] == "running", observed.get("exit_codes")
@@ -1202,8 +1202,8 @@ def test_web_start_timeout_preserves_a_running_task_when_its_receipt_is_delayed(
     assert "workload finished" in (Path(task["dir"]) / "run_logs/run1.log").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("partially_accepted", [False, True])
-def test_web_receipt_write_failure_preserves_a_running_task(tmp_path, monkeypatch, partially_accepted):
+@pytest.mark.parametrize(("web_batch", "partially_accepted"), [(False, False), (True, False), (True, True)])
+def test_receipt_write_failure_preserves_a_running_task(tmp_path, monkeypatch, web_batch, partially_accepted):
     from pyruns._config import ENV_KEY_ROOT
     from pyruns.cli import detached_runner, submission_protocol
     from pyruns.utils.info_io import load_task_metadata
@@ -1235,7 +1235,7 @@ def test_web_receipt_write_failure_preserves_a_running_task(tmp_path, monkeypatc
     token = "b" * 32
     _write_test_submission(workspace, token, names, [1] * len(names))
     monkeypatch.setattr(detached_runner, "_parse_args", lambda: SimpleNamespace(
-        workspace=str(workspace), jobs=1, submission_token=token, web_batch=True,
+        workspace=str(workspace), jobs=1, submission_token=token, web_batch=web_batch,
     ))
     accepted_status = "accepted_partial" if partially_accepted else "accepted"
     original_write = submission_protocol.atomic_write_json
@@ -1916,9 +1916,9 @@ def test_foreign_terminal_state_cannot_claim_a_submission(tmp_path, monkeypatch)
         startup_timeout=0.05,
     )
     assert result == SubmissionResult("unresolved", (), ("foreign",))
-    assert kill_calls == [(4242, 10.0)]
+    assert kill_calls == []
     assert paths["payload"].is_file()
-    assert paths["abort"].is_file()
+    assert not paths["abort"].exists()
     assert not paths["receipt"].is_file()
 
 
@@ -2278,16 +2278,10 @@ def test_submission_cleanup_interrupt_preserves_the_first_terminal_result(
     monkeypatch.setattr(runner, "_detached_popen", lambda *_args: _runner_process())
     monkeypatch.setattr(runner, "get_follow_shell_runtime", lambda: {})
     monkeypatch.setattr(runner, "get_process_create_time", lambda _pid: 10.0)
-    monkeypatch.setattr(runner, "_read_receipt", lambda *_args, **_kwargs: None)
-    monotonic_values = iter([0.0, 1.0])
-    monkeypatch.setattr(
-        runner,
-        "time",
-        SimpleNamespace(
-            monotonic=lambda: next(monotonic_values),
-            sleep=runner.time.sleep,
-        ),
-    )
+    def user_interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "_read_receipt", user_interrupt)
 
     def interrupted_abort(*_args, **_kwargs):
         nonlocal abort_calls

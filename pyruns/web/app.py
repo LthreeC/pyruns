@@ -1018,6 +1018,10 @@ def create_app(
                 )
         except UpdateInProgressError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (BlockingIOError, TimeoutError) as exc:
+            raise HTTPException(status_code=503, detail=f"The workspace filesystem is busy: {exc}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Could not save tasks: {exc}") from exc
         except (ValueError, OmegaConfBaseException) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2169,33 +2173,27 @@ def create_app(
         installed_version = __version__
         restart_required = False
         state, scheduled_operation = "unavailable", None
-        issue = ""
         if coordinator is not None:
-            issue = coordinator.coordination_issue
             installed_version, restart_required, state, scheduled_operation = coordinator.system_status()
-            if issue and state == "idle":
-                state = "unavailable"
         return {
             "version": __version__,
             "installed_version": installed_version,
             "restart_required": restart_required,
             "instance_id": app.state.instance_id,
-            "update_supported": coordinator is not None and not issue,
+            "update_supported": coordinator is not None,
             "restart_supported": coordinator is not None,
             "update_state": state,
             "scheduled_operation": scheduled_operation,
             "last_update": app.state.update_result,
-            **({"update_unavailable_reason": issue} if issue else {}),
         }
 
     @app.get("/api/system/update/check")
     def check_pyruns_update() -> dict[str, Any]:
         coordinator = app.state.update_coordinator
-        issue = coordinator.coordination_issue if coordinator is not None else ""
-        if coordinator is None or issue:
+        if coordinator is None:
             raise HTTPException(
                 status_code=503,
-                detail=issue or "Update checks are available only in the normal 'pyr ui' server.",
+                detail="Update checks are available only in the normal 'pyr ui' server.",
             )
         try:
             installed = coordinator.installed_upgrade_version()
@@ -2216,11 +2214,10 @@ def create_app(
         payload: SystemUpdateRequest | None = None,
     ) -> dict[str, Any]:
         coordinator = app.state.update_coordinator
-        issue = coordinator.coordination_issue if coordinator is not None else ""
-        if coordinator is None or issue:
+        if coordinator is None:
             raise HTTPException(
                 status_code=503,
-                detail=issue or "Full-process updates are available only in the normal 'pyr ui' server.",
+                detail="Full-process updates are available only in the normal 'pyr ui' server.",
             )
         try:
             ready = coordinator.prepare(
@@ -2360,7 +2357,6 @@ def main(
         _request_server_shutdown,
         shared=True,
         current_version=__version__,
-        isolated_upgrades=True,
     )
     previous_token = os.environ.get(_UI_TOKEN_ENV) if reload else None
     previous_cookie_nonce = os.environ.get(_UI_COOKIE_NONCE_ENV) if reload else None
@@ -2484,14 +2480,10 @@ def main(
                 shutdown()
         except BaseException:
             if update_coordinator is not None:
-                update_coordinator.close(
-                    failed_handoff=update_coordinator.requested,
-                )
+                update_coordinator.close()
             raise
         if not server_returned and update_coordinator is not None:
-            update_coordinator.close(
-                failed_handoff=update_coordinator.requested,
-            )
+            update_coordinator.close()
     if update_coordinator is not None and update_coordinator.requested:
         inherited_session_state = os.environ.get(_UI_SESSION_STATE_ENV)
         inherited_session_scope = os.environ.get(_UI_SESSION_SCOPE_ENV)
@@ -2512,7 +2504,6 @@ def main(
                     instance_id=str(handoff["instance_id"]),
                     state_dir=str(handoff["state_dir"]),
                     installed_version=str(handoff["target_version"]),
-                    owner=handoff["role"] == "owner",
                 )
             elif handoff["role"] == "owner":
                 replace_process_with_updater(
@@ -2547,7 +2538,7 @@ def main(
                 os.environ[_UI_SESSION_SCOPE_ENV] = inherited_session_scope
             # Process replacement stays here while active. Reaching this path
             # means handoff ended or was replaced by a test double.
-            update_coordinator.close(failed_handoff=True)
+            update_coordinator.close()
     elif update_coordinator is not None:
         update_coordinator.close()
 

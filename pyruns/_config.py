@@ -38,6 +38,7 @@ def ensure_root_dir(root: str | None = None) -> None:
 
 
 TASKS_DIR = "tasks"
+STAGED_TASK_PREFIX = ".pyruns-task-"
 
 TASK_INFO_FILENAME = "task_info.json"
 SCRIPT_INFO_FILENAME = "script_info.json"

@@ -136,7 +136,7 @@ def test_exec_gpu_wait_is_passed_to_submission_without_becoming_task_default(tmp
     monkeypatch.setattr(TaskGenerator, "create_shell_task", create)
     monkeypatch.setattr(commands, "_submit_and_wait", submit)
     assert main(["exec", "-n", "gpu-script", "--gpu-wait", "1-8-70-0-1", "-c", "echo saved"]) == 0
-    assert submitted == [{"workers": 1, "detach": False, "gpu_wait_rule": "1-8-70-0-1"}]
+    assert submitted == [{"workers": 1, "detach": False, "gpu_wait_rule": "1-8-70-0-1", "created": True}]
     assert "gpu_wait_rule" not in load_task_info(created[0]["dir"])
 
 
@@ -2635,6 +2635,34 @@ def test_exec_without_name_creates_timestamped_task(tmp_path):
     assert f"created {names[0]}" in result.stderr
 
 
+def test_exec_refuses_to_start_a_same_name_task_from_another_storage_root(tmp_path, monkeypatch, capsys):
+    from pyruns.core.task_generator import TaskGenerator
+    from pyruns.utils.runner_device import device_tasks_folder
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / "_pyruns_"), activate=False))
+    common = workspace / TASKS_DIR / "collision"
+    local = workspace / device_tasks_folder() / "collision"
+    local.parent.mkdir()
+    other = TaskGenerator(str(tmp_path / "other-store")).create_shell_task("collision", "echo other\n")
+    real_rename = os.rename
+
+    def publish_with_other_store(source, destination):
+        if Path(destination) == common:
+            real_rename(other["dir"], local)
+        return real_rename(source, destination)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "rename", publish_with_other_store)
+    capsys.readouterr()
+    assert main(["exec", "-n", "collision", "-c", "echo requested", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["submission_status"] == "rejected"
+    for path, text in ((common, "echo requested"), (local, "echo other")):
+        info = load_task_info(str(path), raise_error=True)
+        assert info["status"] == "pending"
+        assert (path / info["config_file"]).read_text(encoding="utf-8").strip() == text
+        assert not list((path / RUN_LOGS_DIR).iterdir())
+
+
 def test_exec_missing_program_preserves_workspace_shell_error(tmp_path):
     missing = "__pyruns_missing_program_9f0d8a__"
     result = _run_cli(tmp_path, "exec", "--name", "missing-program", "-c", _command_string([missing]))
@@ -3406,6 +3434,46 @@ def test_historical_logs_do_not_depend_on_metric_storage(tmp_path, monkeypatch, 
     result = capsys.readouterr()
     assert "available runs: 1-2" in result.err
     assert not result.out
+
+
+@pytest.mark.parametrize(("current", "expected_pid"), [
+    pytest.param({"status": "failed", "run_index": 2, "pids": [101, None]}, None, id="failed-before-spawn"),
+    pytest.param({"status": "queued"}, None, id="queued-rerun"),
+    pytest.param({"status": "cancelled"}, None, id="legacy-cancelled-while-queued"),
+    pytest.param({"status": "cancelled", "run_statuses": ["cancelled"]}, 101, id="legacy-stopped-process"),
+    pytest.param(
+        {"status": "cancelled", "_attempt_id": "second", "run_attempt_ids": ["first"]},
+        None, id="cancelled-while-queued",
+    ),
+    pytest.param(
+        {
+            "status": "running", "runner_host": "other.invalid", "run_index": 2,
+            "pids": [101, 202], "_attempt_id": "second", "run_attempt_ids": ["first", "second"],
+        },
+        202, id="running-rerun",
+    ),
+    pytest.param({"status": "completed", "run_index": 2, "pids": [101, 202]}, 202, id="legacy-history"),
+])
+def test_show_and_list_report_only_the_current_attempt_pid(tmp_path, capsys, current, expected_pid):
+    from pyruns.core.task_generator import TaskGenerator
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / "_pyruns_")))
+    task = TaskGenerator(root_dir=str(workspace / TASKS_DIR)).create_shell_task("history", "echo ok\n")
+    history = {"run_index": 1, "pids": [101], "run_statuses": ["completed"]}
+    update_task_info(task["dir"], lambda info: info.update({**history, **current}))
+
+    context = ["-w", str(workspace)]
+    capsys.readouterr()
+    assert main([*context, "show", "history@1", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["selected_run"]["pid"] == 101
+    assert shown["pid"] == expected_pid
+    assert main([*context, "ls", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["tasks"][0]["pid"] == expected_pid
+    if current["status"] == "cancelled":
+        assert main([*context, "wait", "history", "--timeout", "1", "--json"]) == 1
+        waited = json.loads(capsys.readouterr().out)["tasks"][0]
+        assert (waited["status"], waited["pid"]) == ("cancelled", expected_pid)
 
 
 def test_show_reports_the_selected_historical_run_status(tmp_path):

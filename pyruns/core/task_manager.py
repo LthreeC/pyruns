@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import copy
 import dataclasses
+import json
 import math
 import os
 import platform
@@ -61,17 +62,18 @@ from pyruns.utils.info_io import (
     read_run_attempt_id,
     run_slot_count,
     task_attempt_matches,
-    task_info_lock,
     update_task_metadata,
     validate_task_directory,
+    validate_workspace_file,
     validate_task_name,
     validate_tasks_root,
     validate_workspace_directory,
 )
-from pyruns.utils.native_lock import LOCK_PROTOCOL
 from pyruns.utils.run_result import recover_run_result
-from pyruns.utils.runner_device import local_runner_host, record_runner_device, runner_location
+from pyruns.utils.revision_file import RevisionFile
+from pyruns.utils.runner_device import local_runner_device, local_runner_host, record_runner_device, runner_location
 from pyruns.utils.task_storage import (
+    publish_task_directory,
     device_folder_host, discover_device_roots, git_tracks_task, task_source, task_storage_scope, visible_task_roots,
 )
 from pyruns.utils.process_utils import (
@@ -99,9 +101,8 @@ from pyruns.utils.task_files import (
 )
 
 logger = get_logger(__name__)
-_STOP_TASK_INFO_LOCK_TIMEOUT_SEC = 1.0
+_STOP_TASK_STATE_TIMEOUT_SEC = 1.0
 _ACTIVE_DELETE_SETTLE_TIMEOUT_SEC = 15.0
-_GPU_SCHEDULE_LOCK_TIMEOUT_SEC = 2.0
 _REACTIVE_DISK_REFRESH_INTERVAL_SEC = 1.0
 _TASK_PAGE_CACHE_SIZE = 8
 _NAMESPACE_OPERATION_LEASE_SEC = 60.0
@@ -214,6 +215,7 @@ class TaskManager:
         self._last_discovery_refresh_time: float | None = None
         self._dirty_ui_tasks: set[str] = set()
         self._executor_lock = threading.Lock()
+        self._reorder_lock = threading.Lock()
         self._shutdown_lock = threading.RLock()
         self._shutdown_event = threading.Event()
         self._shutdown_cleanup_done = False
@@ -1409,7 +1411,7 @@ class TaskManager:
         try:
             self._mark_failed_on_disk(
                 {"name": task_name, "dir": task_dir, "run_index": run_slot_count(info)},
-                lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                 expected_statuses={status},
                 require_no_live_owner=True,
                 expected_runner_id=str(info.get("runner_id", "") or ""),
@@ -1516,11 +1518,12 @@ class TaskManager:
             "kind": str(kind),
             "token": token,
             "host": self.runner_host,
-            "lock_protocol": LOCK_PROTOCOL,
             "pid": os.getpid(),
             "pid_create_time": get_process_create_time(os.getpid()),
             "expires_at": time.time() + _NAMESPACE_OPERATION_LEASE_SEC,
         }
+
+        record_runner_device(operation)
 
         def _apply(info: Dict[str, Any]) -> None:
             if self._directory_identity(task_dir) != expected_identity:
@@ -2706,9 +2709,9 @@ class TaskManager:
         if not normalized:
             return False, "No valid tasks were provided for reordering."
 
-        # A reorder spans multiple task files, so serialize the whole batch across
-        # UI processes that share this tasks directory.
-        with task_info_lock(self.tasks_dir):
+        # Keep a batch contiguous within this manager. Each task update
+        # remains conditional on its own current metadata across processes.
+        with self._reorder_lock:
             with self._lock:
                 updates: list[tuple[str, str, Optional[bool], int, str | None]] = []
                 observed_tasks = {}
@@ -3094,11 +3097,8 @@ class TaskManager:
             if cancelled:
                 return True
 
-            # The request itself is durable.  A short-lived state-file lock can
-            # defer the immediate local stop until the scheduler's next pass.
-            # A pending stop summary means the immediate stop passed the lock
-            # but could not verify process termination; do not treat its marker
-            # as an accepted request if rolling that marker back failed.
+            # The next scheduler pass retries a durable stop request if
+            # immediate process termination could not be verified.
             latest = load_task_metadata(task_dir) or {}
             if latest:
                 self._refresh_memory_task_from_disk_info(task_name, task_dir, latest)
@@ -3176,7 +3176,7 @@ class TaskManager:
                 {"name": task_name, "dir": task_dir, "run_index": run_index},
                 event="stopped",
                 reason="cancelled_after_runner_expired",
-                lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                 expected_statuses={"running"},
                 expected_runner_id=runner_id,
                 expected_run_index=run_index,
@@ -3293,7 +3293,7 @@ class TaskManager:
                     event="stopped",
                     reason=reason,
                     detail_lines=[f"previous_status={previous_status}"],
-                    lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                    lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                     expected_statuses={"running"},
                     require_current_runner=True,
                     expected_runner_id=disk_runner_id,
@@ -3301,7 +3301,7 @@ class TaskManager:
                     expected_attempt_id=disk_attempt_id,
                 )
             except TimeoutError as exc:
-                logger.warning("Could not lock task state to cancel %s: %s", target_name, exc)
+                logger.warning("Could not update task state to cancel %s: %s", target_name, exc)
                 return False
             except (TaskClaimConflict, TaskStateConflict) as exc:
                 logger.info("Cancel skipped for %s because disk state changed: %s", target_name, exc)
@@ -3371,7 +3371,7 @@ class TaskManager:
                     event="stopped",
                     reason=reason,
                     detail_lines=[f"previous_status={previous_status}"],
-                    lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                    lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                     expected_statuses={"queued"},
                     expected_runner_id=disk_runner_id,
                     expected_run_index=disk_run_index,
@@ -3480,7 +3480,7 @@ class TaskManager:
                             event="stopped",
                             reason="deleted_while_active",
                             detail_lines=[f"previous_status={previous_status}"],
-                            lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                            lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                             expected_statuses={"running"},
                             require_current_runner=True,
                             expected_runner_id=str((disk_info or {}).get("runner_id", "") or ""),
@@ -3551,7 +3551,7 @@ class TaskManager:
                             event="stopped",
                             reason="deleted_while_active",
                             detail_lines=[f"previous_status={previous_status}"],
-                            lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                            lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                             expected_statuses={"queued"},
                             expected_runner_id=str((disk_info or {}).get("runner_id", "") or ""),
                             expected_run_index=active_task_run_index(disk_info or {}),
@@ -3628,48 +3628,33 @@ class TaskManager:
                     expected_identity=target["identity"],
                     expected_attempt_id=target.get("attempt_id"),
                 )
-                # One shared namespace lock coordinates delete with restore.  The
-                # destination stays on the same filesystem and os.rename never
-                # interprets an existing directory as a container.
-                with task_info_lock(trash_dir):
-                    validate_tasks_root(self.tasks_dir)
-                    validate_tasks_root(trash_dir)
-                    validate_task_directory(target["dir"])
-                    self._require_namespace_operation(
-                        target["dir"], load_task_metadata(target["dir"], raise_error=True),
-                        move_token, target["identity"],
-                    )
-
-                    for attempt in range(3):
-                        destination = os.path.join(trash_dir, folder)
-                        if os.path.lexists(destination):
-                            destination = os.path.join(
-                                trash_dir,
-                                f"{folder}_{get_now_str()}_{uuid.uuid4().hex[:8]}",
-                            )
-                        if os.path.lexists(destination):
-                            continue
-                        try:
-                            os.rename(target["dir"], destination)
-                            moved = True
-                            break
-                        except FileExistsError:
-                            continue
-                        except PermissionError:
-                            if attempt >= 2:
-                                raise
-                            time.sleep(0.2)
-                    if moved:
-                        try:
-                            self._finish_namespace_operation(
-                                destination, move_token, expected_identity=target["identity"],
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "Moved %s to trash but could not clear its move marker: %s",
-                                target["name"],
-                                exc,
-                            )
+                validate_tasks_root(self.tasks_dir)
+                validate_tasks_root(trash_dir)
+                validate_task_directory(target["dir"])
+                self._require_namespace_operation(
+                    target["dir"], load_task_metadata(target["dir"], raise_error=True),
+                    move_token, target["identity"],
+                )
+                os.makedirs(trash_dir, exist_ok=True)
+                for attempt in range(3):
+                    destination = os.path.join(trash_dir, folder)
+                    if os.path.lexists(destination):
+                        destination = os.path.join(trash_dir, f"{folder}_{get_now_str()}_{uuid.uuid4().hex[:8]}")
+                    try:
+                        publish_task_directory(target["dir"], destination, identity=target["identity"])
+                        moved = True
+                        break
+                    except FileExistsError:
+                        continue
+                    except PermissionError:
+                        if attempt >= 2:
+                            raise
+                        time.sleep(0.2)
+                if moved:
+                    try:
+                        self._finish_namespace_operation(destination, move_token, expected_identity=target["identity"])
+                    except Exception as exc:
+                        logger.warning("Moved %s to trash but could not clear its move marker: %s", target["name"], exc)
             except Exception as exc:
                 logger.error("Error moving task to trash safely: %s", exc)
             if not moved and move_token:
@@ -3877,13 +3862,80 @@ class TaskManager:
 
         return self._pick_queued_gpu_task(gpu_config, independent_only=independent_only)
 
+    def _gpu_claim_store(self) -> RevisionFile:
+        device = local_runner_device() or self.runner_host
+        name = f".pyruns-gpu-{uuid.uuid5(uuid.NAMESPACE_OID, device).hex}.json"
+        path = os.path.join(self.tasks_dir, name)
+        validate_workspace_file(path, self.tasks_dir, label="GPU reservations")
+        return RevisionFile(path, 1024 * 1024)
+
+    def _gpu_claim_is_live(self, claim: Dict[str, Any]) -> bool:
+        try:
+            info = load_task_metadata(str(claim["directory"]), raise_error=True)
+        except FileNotFoundError:
+            info = {}
+        except (OSError, ValueError):
+            return True
+        owner_pid = int(claim["pid"])
+        actual = get_process_create_time(owner_pid)
+        owner = actual is not None and actual == claim["created_at"]
+        if info:
+            index = active_task_run_index(info)
+            matching = str(info.get("_attempt_id") or "") == claim["attempt"]
+            if index > claim["run_index"] or (index == claim["run_index"] and matching and
+                    info.get("status") in {"completed", "failed", "cancelled"}):
+                return False
+            if index == claim["run_index"] and matching and info.get("status") == "running":
+                return owner or self._running_info_has_live_owner(info)
+        # The runner may have reserved devices just before publishing its task.
+        return owner or time.time() < float(claim["expires_at"])
+
+    def _claim_gpu_devices(
+        self, task: Dict[str, Any], run_index: int, gpu_ids: tuple[int, ...],
+    ) -> str | None:
+        claim_id = uuid.uuid4().hex
+        accepted = False
+        claim = {
+            "directory": str(task["dir"]), "run_index": run_index,
+            "attempt": str(task.get("_attempt_id") or ""),
+            "pid": os.getpid(), "created_at": get_process_create_time(os.getpid()),
+            "expires_at": time.time() + self.lease_seconds,
+            "devices": list(gpu_ids),
+        }
+
+        def reserve(raw: bytes | None) -> bytes | None:
+            nonlocal accepted
+            claims = json.loads(raw) if raw else {}
+            accepted = False
+            for key, previous in list(claims.items()):
+                if not set(gpu_ids).intersection(previous["devices"]):
+                    continue
+                if self._gpu_claim_is_live(previous):
+                    return None
+                del claims[key]
+            claims[claim_id] = claim
+            accepted = True
+            return json.dumps(claims, separators=(",", ":")).encode("utf-8")
+
+        self._gpu_claim_store().edit(reserve, timeout=0.5)
+        return claim_id if accepted else None
+
+    def _discard_gpu_claim(self, claim_id: str) -> None:
+        def discard(raw: bytes | None) -> bytes | None:
+            claims = json.loads(raw) if raw else {}
+            if claims.pop(claim_id, None) is not None:
+                return json.dumps(claims, separators=(",", ":")).encode("utf-8")
+            return None
+
+        self._gpu_claim_store().edit(discard, timeout=0.5)
+
     def _pick_queued_gpu_task(
         self,
         gpu_config: GpuSchedulerConfig,
         *,
         independent_only: bool,
     ) -> tuple[Dict[str, Any] | None, int]:
-        """Evaluate one GPU queue pass under a single cross-process schedule lock."""
+        """Evaluate one GPU queue pass and publish its device reservation."""
 
         monotonic_now = self.gpu_scheduler.clock()
         wall_now = time.time()
@@ -3896,109 +3948,122 @@ class TaskManager:
         workspace_env: Dict[str, str] | None = None
         project_gpu_config = gpu_config
 
-        # GPU sampling may invoke nvidia-smi; keep it outside the cross-process
-        # admission lock so other schedulers are not blocked on device I/O.
         self.gpu_scheduler.snapshot(gpu_config, now=monotonic_now)
         try:
-            with task_info_lock(self.tasks_dir, timeout_sec=_GPU_SCHEDULE_LOCK_TIMEOUT_SEC):
-                reservation_error = self._sync_gpu_reservations_from_running_tasks()
+            reservation_error = self._sync_gpu_reservations_from_running_tasks()
+            with self._lock:
+                candidate_names = [
+                    str(task.get("name", "") or "")
+                    for task in self._queued_candidates_locked(independent_only=independent_only)
+                ]
+            for task_name in candidate_names:
                 with self._lock:
-                    candidate_names = [
-                        str(task.get("name", "") or "")
-                        for task in self._queued_candidates_locked(independent_only=independent_only)
-                    ]
-                for task_name in candidate_names:
-                    with self._lock:
-                        candidate = self._resolve_identifier_locked(task_name)
-                        if (
-                            not candidate
-                            or candidate.get("status") != "queued"
-                            or self._queue_owned_elsewhere(candidate)
-                            or (independent_only and not candidate.get("_queued_independent"))
-                        ):
-                            continue
-                        is_independent = bool(candidate.get("_queued_independent"))
-                        run_index = self._next_run_index(candidate)
-                        gpu_config = self._task_gpu_scheduler_config(candidate, project_gpu_config)
-                        if not gpu_config.enabled:
-                            candidate["status"] = "running"
-                            candidate["run_index"] = run_index
-                            self._mark_running_locked(task_name, counts_for_batch=not is_independent)
-                            self._recompute_processing_flag_locked()
-                            target, result_run_index = candidate, run_index
+                    candidate = self._resolve_identifier_locked(task_name)
+                    if (
+                        not candidate
+                        or candidate.get("status") != "queued"
+                        or self._queue_owned_elsewhere(candidate)
+                        or (independent_only and not candidate.get("_queued_independent"))
+                    ):
+                        continue
+                    is_independent = bool(candidate.get("_queued_independent"))
+                    run_index = self._next_run_index(candidate)
+                    observed_attempt = candidate.get("_attempt_id")
+                    gpu_config = self._task_gpu_scheduler_config(candidate, project_gpu_config)
                     if not gpu_config.enabled:
-                        assert target is not None
-                        if self._claim_task_for_run(target, run_index, counts_for_batch=not is_independent) is None:
-                            self._restore_unsubmitted_task(target, run_index, independent=is_independent)
-                            target = None
-                            continue
-                        break
-                    with self._lock:
-                        wait_state = self._ensure_gpu_wait_state(
+                        candidate["status"] = "running"
+                        candidate["run_index"] = run_index
+                        self._mark_running_locked(task_name, counts_for_batch=not is_independent)
+                        self._recompute_processing_flag_locked()
+                        target, result_run_index = candidate, run_index
+                if not gpu_config.enabled:
+                    assert target is not None
+                    if self._claim_task_for_run(target, run_index, counts_for_batch=not is_independent) is None:
+                        self._restore_unsubmitted_task(target, run_index, independent=is_independent)
+                        target = None
+                        continue
+                    break
+                with self._lock:
+                    wait_state = self._ensure_gpu_wait_state(
+                        candidate,
+                        run_index,
+                        gpu_config,
+                        now=wall_now,
+                    )
+                    started_at = float(wait_state["started_at"])
+                    deadline_at = wait_state.get("deadline_at")
+                    waited = max(0.0, wall_now - started_at)
+                    max_wait = float(wait_state["max_wait_seconds"])
+                    # Match executor._prepare_env so admission checks see
+                    # the same visibility mask as the eventual worker.
+                    if workspace_env is None:
+                        workspace_env = _load_workspace_global_env(candidate.get("dir"))
+                    task_env = dict(os.environ)
+                    task_env.update(workspace_env)
+                    task_env.update(candidate.get("env", {}) or {})
+
+                if deadline_at is not None and wall_now >= float(deadline_at):
+                    try:
+                        self._mark_failed_on_disk(
                             candidate,
-                            run_index,
-                            gpu_config,
-                            now=wall_now,
+                            event="failed",
+                            reason="gpu_wait_timeout",
+                            detail_lines=[
+                                f"waited={self._format_duration(waited)}",
+                                f"max_wait={self._format_duration(max_wait)}",
+                            ],
+                            expected_statuses={"queued"},
+                            require_no_live_owner=True,
+                            expected_runner_id=str(candidate.get("runner_id", "") or ""),
+                            expected_run_index=active_task_run_index(candidate),
                         )
-                        started_at = float(wait_state["started_at"])
-                        deadline_at = wait_state.get("deadline_at")
-                        waited = max(0.0, wall_now - started_at)
-                        max_wait = float(wait_state["max_wait_seconds"])
-                        # Match executor._prepare_env so admission checks see
-                        # the same visibility mask as the eventual worker.
-                        if workspace_env is None:
-                            workspace_env = _load_workspace_global_env(candidate.get("dir"))
-                        task_env = dict(os.environ)
-                        task_env.update(workspace_env)
-                        task_env.update(candidate.get("env", {}) or {})
-
-                    if deadline_at is not None and wall_now >= float(deadline_at):
-                        try:
-                            self._mark_failed_on_disk(
-                                candidate,
-                                event="failed",
-                                reason="gpu_wait_timeout",
-                                detail_lines=[
-                                    f"waited={self._format_duration(waited)}",
-                                    f"max_wait={self._format_duration(max_wait)}",
-                                ],
-                                expected_statuses={"queued"},
-                                require_no_live_owner=True,
-                                expected_runner_id=str(candidate.get("runner_id", "") or ""),
-                                expected_run_index=active_task_run_index(candidate),
-                            )
-                        except (TaskClaimConflict, TaskStateConflict) as exc:
-                            logger.info(
-                                "GPU wait timeout skipped for %s because disk state changed: %s",
-                                task_name,
-                                exc,
-                            )
-                            latest = load_task_metadata(candidate["dir"])
-                            if latest:
-                                self._refresh_memory_task_from_disk_info(task_name, candidate["dir"], latest)
-                        else:
-                            self.gpu_scheduler.release(task_name)
-                            timeout_log = (candidate, run_index, waited, max_wait)
-                        break
-
-                    if reservation_error:
-                        decision = GpuDecision(None, reservation_error, [])
-                    else:
-                        decision = self.gpu_scheduler.try_reserve(
+                    except (TaskClaimConflict, TaskStateConflict) as exc:
+                        logger.info(
+                            "GPU wait timeout skipped for %s because disk state changed: %s",
                             task_name,
-                            run_index,
-                            gpu_config,
-                            task_env=task_env,
-                            queued_since=monotonic_now - waited,
-                            refresh_snapshot=False,
+                            exc,
                         )
+                        latest = load_task_metadata(candidate["dir"])
+                        if latest:
+                            self._refresh_memory_task_from_disk_info(task_name, candidate["dir"], latest)
+                    else:
+                        self.gpu_scheduler.release(task_name)
+                        timeout_log = (candidate, run_index, waited, max_wait)
+                    break
 
-                    with self._lock:
-                        current = self._resolve_identifier_locked(task_name)
-                        if not current or current.get("status") != "queued":
-                            if decision.assignment is not None:
-                                self.gpu_scheduler.release(task_name)
-                            continue
+                if reservation_error:
+                    decision = GpuDecision(None, reservation_error, [])
+                else:
+                    decision = self.gpu_scheduler.try_reserve(
+                        task_name,
+                        run_index,
+                        gpu_config,
+                        task_env=task_env,
+                        queued_since=monotonic_now - waited,
+                        refresh_snapshot=False,
+                    )
+
+                claim_id = None
+                if decision.assignment is not None:
+                    try:
+                        claim_id = self._claim_gpu_devices(candidate, run_index, tuple(decision.assignment.gpu_ids))
+                    except BaseException:
+                        self.gpu_scheduler.release(task_name)
+                        raise
+                    if claim_id is None:
+                        self.gpu_scheduler.release(task_name)
+                        decision = GpuDecision(None, "GPU reserved by another runner", [])
+
+                with self._lock:
+                    current = self._resolve_identifier_locked(task_name)
+                    if (
+                        current is None or current is not candidate or current.get("status") != "queued"
+                        or self._next_run_index(current) != run_index or current.get("_attempt_id") != observed_attempt
+                    ):
+                        if decision.assignment is not None:
+                            self.gpu_scheduler.release(task_name)
+                        current = None
+                    else:
                         run_index = self._next_run_index(current)
                         wait_changed = self._update_gpu_wait_state(
                             current,
@@ -4041,6 +4106,7 @@ class TaskManager:
                             assignment = dataclasses.replace(decision.assignment, run_index=run_index, env=launch_env)
                             current["_scheduled_env"] = launch_env
                             current["_gpu_assignment"] = self._gpu_assignment_to_dict(assignment)
+                            current["_gpu_assignment"]["claim_id"] = claim_id
                             if serial_batch := wait_state.get("_serial_batch"):
                                 current["_gpu_assignment"]["_serial_batch"] = serial_batch
                             current["status"] = "running"
@@ -4054,24 +4120,30 @@ class TaskManager:
                             target = current
                             result_run_index = run_index
 
-                    if target is not None and self._claim_task_for_run(
-                        target,
-                        run_index,
-                        counts_for_batch=not is_independent,
-                    ) is None:
-                        self._restore_unsubmitted_task(target, run_index, independent=is_independent)
-                        target = None
-                        assignment_log = None
-                        # A claim race can reveal a newly running foreign task.
-                        # Refresh reservations before evaluating another candidate.
-                        reservation_error = self._sync_gpu_reservations_from_running_tasks()
-                        continue
-                    if target is not None:
-                        break
-                with self._lock:
-                    self._recompute_processing_flag_locked()
-        except TimeoutError as exc:
-            logger.debug("GPU scheduler lock busy: %s", exc)
+                if current is None:
+                    if claim_id is not None:
+                        self._discard_gpu_claim(claim_id)
+                    continue
+                if target is not None and self._claim_task_for_run(
+                    target,
+                    run_index,
+                    counts_for_batch=not is_independent,
+                ) is None:
+                    if claim_id is not None:
+                        self._discard_gpu_claim(claim_id)
+                    self._restore_unsubmitted_task(target, run_index, independent=is_independent)
+                    target = None
+                    assignment_log = None
+                    # A claim race can reveal a newly running foreign task.
+                    # Refresh reservations before evaluating another candidate.
+                    reservation_error = self._sync_gpu_reservations_from_running_tasks()
+                    continue
+                if target is not None:
+                    break
+            with self._lock:
+                self._recompute_processing_flag_locked()
+        except (OSError, ValueError) as exc:
+            logger.debug("Could not reserve GPU resources: %s", exc)
             return None, 1
 
         gpu_wait_changed = False
@@ -4137,6 +4209,7 @@ class TaskManager:
             self._restore_unsubmitted_task(target, run_index, independent=independent)
             return
         attempt_id = str(claimed.get("_attempt_id", "") or "") or None
+        gpu_claim = (claimed.get("_gpu_assignment") or {}).get("claim_id")
 
         submission_ready = threading.Event()
         submission_accepted = False
@@ -4185,6 +4258,7 @@ class TaskManager:
                     expected_runner_id=rid,
                     expected_run_index=run,
                     expected_attempt_id=aid,
+                    gpu_claim_id=gpu_claim,
                 )
             )
             logger.debug(
@@ -4211,6 +4285,8 @@ class TaskManager:
                 detail_lines=[f"independent={independent}"],
             )
             logger.error("Failed to submit task %s: %s", target["name"], exc)
+            if gpu_claim:
+                self._release_gpu_claim(gpu_claim)
         finally:
             submission_ready.set()
 
@@ -4267,6 +4343,7 @@ class TaskManager:
         expected_runner_id: str,
         expected_run_index: int,
         expected_attempt_id: str | None = None,
+        gpu_claim_id: str | None = None,
     ) -> None:
         """Handle worker completion and pull final state from disk."""
         track_submission = (
@@ -4275,15 +4352,17 @@ class TaskManager:
         )
         worker_error = None
         worker_status = "failed"
+        worker_finished = False
         try:
             exc = future.exception()
             if exc:
                 worker_error = exc
                 logger.error("Worker for %s raised: %s", task_id, exc)
-            elif track_submission:
+            elif track_submission or gpu_claim_id:
                 result = future.result()
                 if isinstance(result, dict) and result.get("status") in ("completed", "failed", "cancelled"):
                     worker_status = result["status"]
+                    worker_finished = result.get("child_process_terminated", True) is not False
         except CancelledError as exc:
             worker_error = exc
         except Exception:
@@ -4298,11 +4377,19 @@ class TaskManager:
                 error=worker_error,
             )
         finally:
+            if worker_finished and gpu_claim_id:
+                self._release_gpu_claim(gpu_claim_id)
             if track_submission:
                 with self._lock:
                     key = (task_id, expected_run_index)
                     if key in self._submission_worker_states:
                         self._submission_worker_states[key] = worker_status
+
+    def _release_gpu_claim(self, claim_id: str) -> None:
+        try:
+            self._discard_gpu_claim(claim_id)
+        except (OSError, ValueError) as exc:
+            logger.debug("Could not remove completed GPU reservation: %s", exc)
 
     def _finalize_task_attempt(
         self,
@@ -4360,7 +4447,7 @@ class TaskManager:
                     },
                     reason=reason,
                     detail_lines=[f"exception={type(error).__name__}: {error}", *(detail_lines or [])],
-                    lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                    lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                     expected_statuses={disk_status},
                     expected_runner_id=expected_runner_id,
                     expected_run_index=expected_run_index,
@@ -4515,7 +4602,7 @@ class TaskManager:
                             event="stopped",
                             reason="system_shutdown",
                             detail_lines=["detail=Shutdown requested before the child PID was published."],
-                            lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                            lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                             expected_statuses={"running"},
                             require_current_runner=True,
                             expected_runner_id=expected_runner_id,
@@ -4556,7 +4643,7 @@ class TaskManager:
                     event="stopped",
                     reason="system_shutdown",
                     detail_lines=["detail=Task forcibly terminated due to system shutdown or Ctrl+C."],
-                    lock_timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                    lock_timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
                     expected_statuses={disk_status},
                     expected_runner_id=expected_runner_id,
                     expected_run_index=expected_run_index,
@@ -5828,7 +5915,7 @@ class TaskManager:
             update_task_metadata(
                 task_dir,
                 _apply,
-                timeout_sec=_STOP_TASK_INFO_LOCK_TIMEOUT_SEC,
+                timeout_sec=_STOP_TASK_STATE_TIMEOUT_SEC,
             )
             return True
         except (OSError, TimeoutError, TypeError, ValueError):
@@ -5964,7 +6051,7 @@ class TaskManager:
         finish_now: str,
         final_status: str,
     ) -> tuple[str, bool]:
-        """Finalize an active task-info payload while its file lock is held."""
+        """Prepare a terminal update from the current task metadata."""
 
         original_status = normalize_task_status(task_info.get("status", ""))
         original_status = str(original_status or "").strip().lower()

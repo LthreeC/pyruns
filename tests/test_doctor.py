@@ -54,14 +54,14 @@ def test_doctor_reports_broken_dependency_from_clean_cli_process(tmp_path):
     assert not (tmp_path / "_pyruns_").exists()
 
 
-def test_doctor_fails_when_workspace_cannot_exclude_another_writer(tmp_path, monkeypatch, capsys):
+def test_doctor_reports_unsafe_file_replacement(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     bootstrap_shell_workspace(str(tmp_path / "_pyruns_"))
-    from pyruns.utils.native_lock import NativeFileGuard
+    from pyruns.utils import file_io
 
-    monkeypatch.setattr(NativeFileGuard, "try_acquire", lambda self: True)
+    monkeypatch.setattr(file_io, "atomic_create_bytes", lambda *_: True)
     status = main(["-C", str(tmp_path), "-w", "shell", "doctor", "--json"])
     report = json.loads(capsys.readouterr().out)
     assert status == 1
     storage = next(check for check in report["checks"] if check["name"] == "workspace")
-    assert storage["status"] == "error" and "second writer" in storage["detail"]
+    assert storage["status"] == "error" and "replaced existing data" in storage["detail"]

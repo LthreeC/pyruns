@@ -249,7 +249,6 @@ def test_system_restart_is_available_with_or_without_new_files(monkeypatch, inst
     coordinator = UiUpdateCoordinator(
         lambda: shutdowns.append("shutdown"),
         current_version="0.3.0",
-        isolated_upgrades=True,
     )
     monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: installed)
     client = TestClient(create_app(runtime, update_coordinator=coordinator))
@@ -281,7 +280,7 @@ def test_system_update_check_offers_visible_shared_release_without_pypi(tmp_path
     runtime = _RouteRuntime({"active_task_count": 0})
     coordinator = UiUpdateCoordinator(
         lambda: None, current_version=__version__, shared=True,
-        state_dir=str(tmp_path / "coordination"), isolated_upgrades=True,
+        state_dir=str(tmp_path / "coordination"),
     )
     monkeypatch.setattr(coordinator, "_start_monitor", lambda: None)
     monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: "1.0.0")
@@ -298,6 +297,26 @@ def test_system_update_check_offers_visible_shared_release_without_pypi(tmp_path
         assert coordinator.handoff()["request_id"] == ""
     finally:
         coordinator.close()
+
+
+@pytest.mark.parametrize("target,operation", [("1.0.0", "restart"), ("2.0.0", "upgrade")])
+def test_explicit_update_runs_without_shared_writer(tmp_path, monkeypatch, target, operation):
+    from pyruns.web import self_update
+
+    shutdowns = []
+    coordinator = self_update.UiUpdateCoordinator(
+        lambda: shutdowns.append(True), current_version=__version__, shared=True,
+        state_dir=str(tmp_path / "coordination"),
+    )
+    coordinator._coordination_error = "Shared update writer unavailable."
+    monkeypatch.setattr(self_update, "selected_release", lambda _: ("1.0.0", tmp_path / "release"))
+    client = TestClient(create_app(_RouteRuntime({"active_task_count": 0}), update_coordinator=coordinator))
+
+    response = client.post("/api/system/update", json={"target_version": target})
+    assert response.status_code == 202
+    assert response.json()["operation"] == operation
+    assert shutdowns == [True]
+    assert coordinator.handoff()["request_id"] == ""
 
 
 def test_system_update_gates_generator_task_creation():
@@ -398,11 +417,11 @@ def test_system_operation_can_wait_and_cancel_without_gating_work(tmp_path, monk
         coordinator._monitor_tick()
         coordinator._monitor_tick()
         assert coordinator.state == "restarting"
-        assert coordinator._store.read_request()["operation"] == next_request["operation"]
+        assert coordinator._store.read_request() is None
         assert shutdowns == ["shutdown"]
         assert client.delete(f"{cancel_path}/{next_request['id']}").status_code == 409
     finally:
-        coordinator.close(failed_handoff=True)
+        coordinator.close()
 
 
 def test_runtime_restart_count_distinguishes_task_ownership(tmp_path, monkeypatch):
@@ -5616,12 +5635,12 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
     monkeypatch.setattr(runtime, "_submit_detached_runs", submit_detached_runs)
     shutdowns = []
     coordinator = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append("shutdown"), shared=True, isolated_upgrades=True, current_version=__version__,
+        lambda: shutdowns.append("shutdown"), shared=True, current_version=__version__,
         state_dir=str(tmp_path / "coordination"),
     )
     store = coordinator._store
     assert store is not None
-    original_read = store.read_request_locked
+    original_read = store.read_request
     stall, entered, recover = threading.Event(), threading.Event(), threading.Event()
     if stall_on_startup:
         stall.set()
@@ -5632,14 +5651,13 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
             assert recover.wait(timeout=8), "simulated NFS read never returned"
         return original_read(**kwargs)
 
-    def wait_for_support(supported):
+    def wait_for_coordination_issue(present):
         deadline = time.monotonic() + 4
-        while coordinator.supported != supported and time.monotonic() < deadline:
+        while bool(coordinator.coordination_issue) != present and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert coordinator.supported == supported
+        assert bool(coordinator.coordination_issue) == present
 
-    monkeypatch.setattr(store, "_try_native_lock", lambda *_: pytest.fail("idle UI took the installation lock"))
-    monkeypatch.setattr(store, "read_request_locked", wait_for_server_reply)
+    monkeypatch.setattr(store, "read_request", wait_for_server_reply)
     monkeypatch.setattr(self_update, "UPDATE_HEARTBEAT_SECONDS", 0.05)
     monkeypatch.setattr(self_update, "SHARED_PROBE_WAIT_SECONDS", 0.2)
     monkeypatch.setattr(self_update, "INSTALLED_VERSION_CHECK_SECONDS", 0.05)
@@ -5647,19 +5665,17 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
         with TestClient(create_app(runtime, update_coordinator=coordinator)) as client:
             try:
                 if not stall_on_startup:
-                    wait_for_support(True)
+                    wait_for_coordination_issue(False)
                     stall.set()
                 assert entered.wait(timeout=4)
-                wait_for_support(False)
+                wait_for_coordination_issue(True)
                 state = client.get("/api/system/info").json()
-                assert state["restart_supported"] and not state["update_supported"]
-                assert state["update_state"] == "unavailable"
-                assert "has not responded" in state["update_unavailable_reason"]
+                assert state["restart_supported"] and state["update_supported"]
+                assert state["update_state"] == "idle"
                 assert client.get("/api/workspace").json()["workspace_ready"]
                 logs = client.get("/api/tasks/finished/logs?log_file_name=run1.log").json()
                 log_path = workspace / TASKS_DIR / "finished" / "run_logs" / "run1.log"
                 assert logs["content"] == log_path.read_bytes().decode("utf-8")
-                assert client.post("/api/system/update").status_code == 503
                 created = client.post("/api/generator/create", json={
                     "mode": "yaml", "name_prefix": "during-outage", "append_timestamp": False,
                     "yaml_text": "lr: 0.02\n",
@@ -5686,13 +5702,14 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
                 assert state["version"] == __version__
                 assert state["update_state"] == "restart_required"
                 assert state["restart_required"] and state["restart_supported"]
-                assert not state["update_supported"]
-                assert client.post("/api/system/update").status_code == 503
-                assert shutdowns == []
+                assert state["update_supported"]
+                updated = client.post("/api/system/update", json={"target_version": installed})
+                assert updated.status_code == 202 and updated.json()["operation"] == "restart"
+                assert shutdowns == ["shutdown"]
                 assert not recover.is_set()
             finally:
                 recover.set()
-            wait_for_support(True)
+            wait_for_coordination_issue(False)
             assert client.get("/api/system/info").json()["update_supported"]
     finally:
         coordinator.close()
@@ -5753,7 +5770,7 @@ def test_web_main_replaces_idle_server_with_updater_after_shutdown(monkeypatch, 
     assert replacement["port"] == 8123
     assert replacement["token"] == "private-token"
     assert replacement["previous_version"] == __version__
-    assert replacement["request_id"]
+    assert replacement["request_id"] == ""
     assert replacement["instance_id"]
     assert replacement["state_dir"]
     assert replacement["restart_only"] is False
@@ -5811,7 +5828,6 @@ def test_web_main_restarts_idle_server_after_external_package_change(monkeypatch
     assert events[:3] == ["server-run", "server-stop", "runtime-shutdown"]
     assert events[3][0] == "restart"
     restart = events[3][1]
-    assert restart["owner"] is True
     assert restart["installed_version"] == ""
     assert restart["request_id"] == ""
     assert restart["state_dir"]
@@ -5909,7 +5925,7 @@ app.main(open_browser=False, port={port}, access_token={token!r})
     assert replacement["port"] == port
     assert replacement["previous_version"] == __version__
     assert replacement["token"] == token
-    assert replacement["request_id"]
+    assert replacement["request_id"] == ""
     assert replacement["instance_id"]
     assert replacement["state_dir"] == os.environ["PYRUNS_UPDATE_STATE_DIR"]
     assert replacement["restart_only"] is False
@@ -5963,7 +5979,7 @@ def test_manager_reads_finished_attempt_without_taking_task_file_lock(tmp_path, 
                 finish_time="2026-11-29_10-00-00", exit_code=exit_code,
             ))
         with monkeypatch.context() as patcher:
-            patcher.setattr(info_io, "task_info_lock", lambda *_a, **_kw: pytest.fail("viewer took a task file lock"))
+            patcher.setattr(info_io.RevisionFile, "edit", lambda *_a, **_kw: pytest.fail("viewer took a task file lock"))
             assert client.get("/api/tasks?summary=true").json()["items"][0]["status"] == "failed"
             detail = client.get("/api/tasks/train").json()
             assert (detail["status"], detail["exit_codes"]) == ("failed", [exit_code])
@@ -7342,6 +7358,67 @@ def test_shell_workspace_endpoint_and_generator_shell_mode(tmp_path):
     assert task["task_kind"] == TASK_KIND_SHELL
     task_dir = Path(task["dir"])
     assert (task_dir / SHELL_CONFIG_FILENAME).read_text(encoding="utf-8") == "echo hello from shell\n"
+
+
+def test_generator_creation_ignores_unavailable_legacy_name_lock(tmp_path, monkeypatch):
+    import errno
+
+    from pyruns.utils import file_io
+
+    runtime = _build_runtime(_make_workspace(tmp_path, "main"))
+    runtime.open_shell_workspace()
+    tasks_root = Path(runtime.tasks_dir)
+    guard = tasks_root / ".pyruns-create.lock.guard"
+    reservation = tasks_root / ".pyruns-create-shell-demo.lock"
+    guard.touch()
+    reservation.write_text("old reservation\n", encoding="utf-8")
+    open_regular_file = file_io.os.open
+
+    def leased_guard_opener(path, flags, *args, **kwargs):
+        if Path(path) == guard or (Path(path).parent.name.startswith(".pyruns-task-") and path.endswith(".guard")):
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable", path)
+        return open_regular_file(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(file_io.os, "open", leased_guard_opener)
+    with TestClient(create_app(runtime)) as client:
+        response = client.post("/api/generator/create", json={
+            "name_prefix": "shell-demo", "mode": "shell", "shell_text": "echo hello\n",
+            "append_timestamp": False,
+        })
+    assert response.status_code == 200, response.text
+    task = response.json()["items"][0]
+    assert task["name"] == "shell-demo"
+    task_dir = Path(task["dir"])
+    assert (task_dir / task["config_file"]).read_text(encoding="utf-8") == "echo hello\n"
+    assert (task_dir / "task_info.json").is_file()
+    assert not list(task_dir.glob("*.guard"))
+    assert guard.is_file()
+    assert reservation.read_text(encoding="utf-8") == "old reservation\n"
+
+
+def test_generator_create_reports_busy_filesystem_and_can_retry(tmp_path, monkeypatch):
+    import errno
+
+    from pyruns.core import task_generator
+
+    runtime = _build_runtime(_make_workspace(tmp_path, "main"))
+    runtime.open_shell_workspace()
+    payload = {"name_prefix": "busy", "mode": "shell", "shell_text": "echo ok\n", "append_timestamp": False}
+
+    def busy(*_args, **_kwargs):
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+    with TestClient(create_app(runtime)) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(task_generator, "publish_task_directory", busy)
+            failed = client.post("/api/generator/create", json=payload)
+        assert failed.status_code == 503
+        assert "workspace filesystem is busy" in failed.json()["detail"]
+        assert not list(Path(runtime.tasks_dir).iterdir())
+
+        created = client.post("/api/generator/create", json=payload)
+        assert created.status_code == 200
+        assert created.json()["items"][0]["name"] == "busy"
 
 
 def test_shell_workspace_templates_include_existing_shell_task_payloads_first(tmp_path):

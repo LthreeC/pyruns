@@ -51,7 +51,6 @@ from pyruns.utils.info_io import (
     load_script_info,
     load_task_metadata,
     prepare_task_log_path,
-    task_info_lock,
     task_attempt_matches,
     update_task_metadata,
 )
@@ -836,7 +835,6 @@ def _persist_run_source_state(
     *,
     task_dir: str,
     task_name: str,
-    log_path: str,
     run_index: int,
     source_state: str,
     expected_attempt_id: str | None = None,
@@ -844,31 +842,24 @@ def _persist_run_source_state(
     if not source_state:
         return
 
-    line = f"[PYRUNS] Source {source_state}\n"
-    emitted: list[tuple[str, str, int]] = []
-
     def _apply(info: Dict[str, Any]) -> None:
         if not task_attempt_matches(info, expected_attempt_id, run_index=run_index):
             return
         slot = ensure_run_slot(info, run_index)
         _append_run_slot_value(info, "source_states", slot, source_state)
-        # Namespace moves use this same metadata lock. Validate the admission
-        # before opening a path which may now belong to a replacement task.
-        try:
-            current_log_path = _get_log_path(task_dir, run_index)
-            payload = _append_run_log_text(current_log_path, line, clean_boundary=True)
-            emitted.append((current_log_path, payload, os.path.getsize(current_log_path)))
-        except Exception as exc:
-            logger.debug("Failed to append source state log for %s: %s", task_name, exc)
 
     try:
-        update_task_metadata(task_dir, _apply)
-        for current_log_path, payload, offset in emitted:
-            log_emitter.emit(
-                task_name, payload.replace("\n", "\r\n"), offset=offset,
-                byte_length=_text_log_write_size(payload),
-                log_file_name=os.path.basename(current_log_path), task_dir=task_dir,
-            )
+        info = update_task_metadata(task_dir, _apply)
+        if not task_attempt_matches(info, expected_attempt_id, run_index=run_index):
+            return
+        # Publication may retry the edit. Append the log exactly once after it commits.
+        log_path = _get_log_path(task_dir, run_index)
+        payload = _append_run_log_text(log_path, f"[PYRUNS] Source {source_state}\n", clean_boundary=True)
+        log_emitter.emit(
+            task_name, payload.replace("\n", "\r\n"), offset=os.path.getsize(log_path),
+            byte_length=_text_log_write_size(payload),
+            log_file_name=os.path.basename(log_path), task_dir=task_dir,
+        )
     except Exception as exc:
         logger.debug("Failed to persist source state for %s: %s", task_name, exc)
 
@@ -1480,10 +1471,9 @@ def _append_error_summary(
         _write()
         return
     try:
-        with task_info_lock(task_dir, create_dir=False):
-            info = load_task_metadata(task_dir, raise_error=True)
-            if task_attempt_matches(info, expected_attempt_id, run_index=run_index):
-                _write()
+        info = load_task_metadata(task_dir, raise_error=True)
+        if task_attempt_matches(info, expected_attempt_id, run_index=run_index):
+            _write()
     except FileNotFoundError:
         return
 
@@ -1607,6 +1597,7 @@ def run_task_worker(
     output_detached = threading.Event()
     output_lock = threading.Lock()
     terminal_recorded = False
+    started_state_applied = True
 
     def _owns_current_run(info: Dict[str, Any]) -> bool:
         if not task_attempt_matches(info, attempt_id):
@@ -1623,15 +1614,14 @@ def run_task_worker(
         )
 
     def _append_owned_run_log(text: str, *, clean_boundary: bool = False) -> None:
-        """Guard infrequent lifecycle output after the process releases ownership."""
+        """Append lifecycle output for this run's immutable log slot."""
         try:
-            with task_info_lock(task_dir, create_dir=False):
-                info = load_task_metadata(task_dir, raise_error=True)
-                if not task_attempt_matches(info, attempt_id, run_index=run_index):
-                    return
-                current_log_path = _get_log_path(task_dir, run_index)
-                payload = _append_run_log_text(current_log_path, text, clean_boundary=clean_boundary)
-                offset = os.path.getsize(current_log_path)
+            info = load_task_metadata(task_dir, raise_error=True)
+            if not task_attempt_matches(info, attempt_id, run_index=run_index):
+                return
+            current_log_path = _get_log_path(task_dir, run_index)
+            payload = _append_run_log_text(current_log_path, text, clean_boundary=clean_boundary)
+            offset = os.path.getsize(current_log_path)
         except FileNotFoundError:
             return
         log_emitter.emit(
@@ -1648,6 +1638,9 @@ def run_task_worker(
             if not _owns_current_run(info):
                 return
             if info.get("status") == "running":
+                if not started_state_applied:
+                    _mark_started(info)
+                    return
                 _set_runner_lease(
                     info,
                     runner_id=runner_id,
@@ -1678,7 +1671,6 @@ def run_task_worker(
             _persist_run_source_state(
                 task_dir=task_dir,
                 task_name=name,
-                log_path=log_path,
                 run_index=run_index,
                 source_state=collected,
                 expected_attempt_id=attempt_id,
@@ -2079,6 +2071,7 @@ def run_task_worker(
 
         def _mark_started(info: Dict[str, Any]) -> None:
             nonlocal started_state_applied
+            started_state_applied = False
             if not _owns_current_run(info):
                 return
             slot = ensure_run_slot(info, run_index)
@@ -2099,22 +2092,29 @@ def run_task_worker(
             )
             started_state_applied = True
 
-        update_task_metadata(task_dir, _mark_started)
-        if runner_id and not started_state_applied:
-            child_process_terminated, _survived = _terminate_and_wait_for_started_process(
-                "task ownership change"
-            )
-            logger.info(
-                "Stopped %s run #%d because task ownership changed after process launch",
-                name,
-                run_index,
-            )
-            return {
-                "status": "failed",
-                "progress": 0.0,
-                "error": "task ownership changed after process launch",
-                "child_process_terminated": child_process_terminated,
-            }
+        try:
+            update_task_metadata(task_dir, _mark_started)
+        except (OSError, ValueError) as exc:
+            # The process is already running. A filesystem failure does not
+            # authorize termination, and the heartbeat can still publish its PID.
+            logger.warning("Could not publish process identity for %s: %s", name, exc)
+            started_state_applied = False
+        else:
+            if runner_id and not started_state_applied:
+                child_process_terminated, _survived = _terminate_and_wait_for_started_process(
+                    "task ownership change"
+                )
+                logger.info(
+                    "Stopped %s run #%d because task ownership changed after process launch",
+                    name,
+                    run_index,
+                )
+                return {
+                    "status": "failed",
+                    "progress": 0.0,
+                    "error": "task ownership changed after process launch",
+                    "child_process_terminated": child_process_terminated,
+                }
 
         source_state_thread = threading.Thread(
             target=_collect_source_state_async,
@@ -2278,8 +2278,11 @@ def run_task_worker(
             + f"[PYRUNS] Exit code: {exit_code}\n"
             + f"[PYRUNS] Duration: {duration_seconds:.3f}s\n"
         )
+        measured_status, measured_progress, observed_stop = status, progress, stop_summary
+
         def _mark_finished(info: Dict[str, Any]) -> None:
             nonlocal progress, status, stop_summary
+            status, progress, stop_summary = measured_status, measured_progress, observed_stop
             if not _owns_current_run(info):
                 return
             raw_stop_summary = info.get("_pending_stop_summary")

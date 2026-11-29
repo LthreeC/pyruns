@@ -14,10 +14,10 @@ import pytest
 
 import pyruns
 from pyruns._config import ENV_KEY_CONFIG, ENV_KEY_RUN_ATTEMPT_ID, ENV_KEY_RUN_INDEX
-from pyruns.utils import info_io, lock_queue, track_store
+from pyruns.utils import info_io, track_store
 from pyruns.utils.info_io import (
     append_task_track, load_task_info, load_task_metadata, save_task_info,
-    task_info_lock, update_task_info, update_task_metadata,
+    update_task_info, update_task_metadata,
 )
 
 
@@ -111,7 +111,7 @@ def test_track_many_rejects_the_entire_invalid_batch(task, monkeypatch, capsys, 
 
 def test_track_many_skips_empty_batches_and_untracked_iterators(task, monkeypatch):
     before = (task / "task_info.json").read_bytes()
-    monkeypatch.setattr(info_io, "task_info_lock", lambda *a, **kw: pytest.fail("empty batch acquired a write lock"))
+    monkeypatch.setattr(info_io.RevisionFile, "edit", lambda *a, **kw: pytest.fail("empty batch acquired a write lock"))
     pyruns.track_many(iter(()))
     pyruns.track_many([{}, {}])
     assert (task / "task_info.json").read_bytes() == before
@@ -192,13 +192,13 @@ def test_sdk_completed_run_keeps_its_metrics_identity_during_later_run(task, mon
 
 @pytest.mark.parametrize("external", [False, True])
 def test_sdk_move_marker_blocks_all_metric_writes_before_slots_or_storage(task, monkeypatch, capsys, external):
-    from pyruns.utils.native_lock import LOCK_PROTOCOL
+    from pyruns.utils.runner_device import local_runner_device
     from pyruns.utils.process_utils import get_process_create_time
 
     if external:
         externalize(task)
     marker = {
-        "kind": "rename", "host": info_io._LOCK_OWNER_HOST, "lock_protocol": LOCK_PROTOCOL,
+        "kind": "rename", "host": info_io._LOCK_OWNER_HOST, "runner_device": local_runner_device(),
         "pid": os.getpid(), "pid_create_time": get_process_create_time(os.getpid()),
         "expires_at": time.time() - 1,
     }
@@ -235,7 +235,7 @@ def test_sdk_move_marker_blocks_all_metric_writes_before_slots_or_storage(task, 
 
 def test_move_marker_respects_pid_domains_and_unknown_process_identity(monkeypatch):
     from pyruns.utils import process_utils
-    from pyruns.utils.native_lock import LOCK_PROTOCOL
+    from pyruns.utils.runner_device import local_runner_device
 
     operation = {
         "host": info_io._LOCK_OWNER_HOST, "lock_protocol": "guard-v2:another-pid-domain",
@@ -250,7 +250,7 @@ def test_move_marker_respects_pid_domains_and_unknown_process_identity(monkeypat
         operation["expires_at"] = time.time() - 1
         assert not info_io.namespace_operation_is_live(operation)
 
-    operation["lock_protocol"] = LOCK_PROTOCOL
+    operation["runner_device"] = local_runner_device()
     monkeypatch.setattr(process_utils, "is_pid_running", lambda pid: True)
     monkeypatch.setattr(process_utils, "get_process_create_time", lambda pid: None)
     assert info_io.namespace_operation_is_live(operation)
@@ -287,24 +287,23 @@ def test_public_update_and_save_replace_full_history_and_return_detached_values(
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [9]}, {"accuracy": [0.5]}]
 
 
-def test_failed_pointer_switch_keeps_old_generation_and_retry_prunes_orphans(task, monkeypatch):
+def test_failed_publication_keeps_old_generation_and_retry_saves_history(task, monkeypatch):
     externalize(task)
     original = load_task_info(str(task), raise_error=True)
     with monkeypatch.context() as patch:
-        patch.setattr(info_io, "_replace_with_retry", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        patch.setattr(info_io.RevisionFile, "_publish", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
         with pytest.raises(OSError, match="disk full"):
             update_task_info(str(task), lambda info: info["tracks"][0]["loss"].append(100))
     assert load_task_info(str(task), raise_error=True) == original
     append_task_track(str(task), {"loss": 4})
     updated = update_task_info(str(task), lambda info: info.update(notes="retry"))
     assert updated["tracks"] == [{"loss": [0, 1, 2, 3, 4]}]
-    with sqlite3.connect(task / track_store.TRACK_STORE_FILENAME) as connection:
-        assert connection.execute("SELECT count(*) FROM generations").fetchone()[0] == 1
+    assert load_task_info(str(task), raise_error=True)["tracks"] == updated["tracks"]
 
 
 def test_interruption_after_pointer_switch_exposes_complete_new_generation(task, monkeypatch):
     externalize(task)
-    original_write = info_io._write_task_info_unlocked
+    original_write = info_io.RevisionFile._publish
 
     class Interrupted(BaseException):
         pass
@@ -314,7 +313,7 @@ def test_interruption_after_pointer_switch_exposes_complete_new_generation(task,
         raise Interrupted()
 
     with monkeypatch.context() as patch:
-        patch.setattr(info_io, "_write_task_info_unlocked", write_then_interrupt)
+        patch.setattr(info_io.RevisionFile, "_publish", write_then_interrupt)
         with pytest.raises(Interrupted):
             update_task_info(str(task), lambda info: info["tracks"][0]["loss"].append(4))
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3, 4]}]
@@ -335,24 +334,6 @@ def test_full_reader_rechecks_pointer_after_concurrent_replacement(task, monkeyp
 
     monkeypatch.setattr(info_io, "load_task_metadata", load_then_replace)
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3, 4]}]
-
-
-def test_full_read_inside_update_keeps_other_writers_out(task):
-    externalize(task)
-
-    def attempt_lock():
-        with pytest.raises(TimeoutError):
-            with task_info_lock(str(task), timeout_sec=0.01):
-                pytest.fail("nested read released the outer writer lock")
-
-    def update(info):
-        assert load_task_info(str(task), raise_error=True)["tracks"] == info["tracks"]
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(attempt_lock).result(timeout=2)
-        info["notes"] = "updated"
-
-    update_task_info(str(task), update)
-    assert load_task_info(str(task), raise_error=True)["notes"] == "updated"
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt", "missing-generation"])
@@ -444,7 +425,7 @@ def test_retry_after_committed_append_does_not_duplicate_points(task, monkeypatc
 
 def test_failed_generation_cleanup_does_not_turn_committed_update_into_failure(task, monkeypatch):
     externalize(task)
-    monkeypatch.setattr(track_store, "prune_generations", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("busy")))
+    monkeypatch.setattr(track_store, "discard_generation", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("busy")))
     update_task_info(str(task), lambda info: info["tracks"][0]["loss"].append(4))
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3, 4]}]
 
@@ -458,7 +439,7 @@ def test_metadata_only_update_rejects_curve_replacement(task):
 
 def test_full_read_does_not_require_a_writable_task_lock(task, monkeypatch):
     externalize(task)
-    monkeypatch.setattr(info_io, "task_info_lock", lambda *a, **kw: pytest.fail("read attempted a write lock"))
+    monkeypatch.setattr(info_io.RevisionFile, "edit", lambda *a, **kw: pytest.fail("read attempted a write lock"))
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3]}]
 
 
@@ -565,12 +546,12 @@ from pyruns.utils import info_io, track_store
 from pyruns.utils.info_io import append_task_track, append_task_track_payloads, update_task_metadata
 directory, worker = sys.argv[1], int(sys.argv[2])
 delay = float(sys.argv[3])
-original_write = info_io._write_task_info_unlocked
+original_write = info_io.RevisionFile._publish
 def slow_write(*args, **kwargs):
     if delay:
         time.sleep(delay)
     return original_write(*args, **kwargs)
-info_io._write_task_info_unlocked = slow_write
+info_io.RevisionFile._publish = slow_write
 for start in range(0, 20, 4):
     points = [{'worker': worker, 'value': worker * 100 + value} for value in range(start, start + 4)]
     if worker % 2 == 0:
@@ -586,13 +567,7 @@ for start in range(0, 20, 4):
         for process in processes:
             output, error = process.communicate(timeout=30)
             if process.returncode != 0:
-                owner = info_io._lock_file_snapshot(str(task / info_io._LOCK_FILENAME))
-                waiters = sorted(path.name for path in (task / lock_queue._QUEUE_DIR).glob("*.wait"))
-                workers = {worker.pid: worker.poll() for worker in processes}
-                pytest.fail(
-                    (output + error).decode("utf-8", errors="replace")
-                    + f"\nlock_owner={owner}\nwaiters={waiters}\nworkers={workers}"
-                )
+                pytest.fail((output + error).decode("utf-8", errors="replace"))
     finally:
         for process in processes:
             if process.poll() is None:
@@ -626,7 +601,7 @@ if phase == 'uncommitted':
     sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=InterruptedBatch, **kwargs)
     payloads = track_store.encode_batch([{'loss': 'x' * 100000}, {'loss': 4}])
     info_io.append_task_track_payloads(directory, payloads, run_index=1)
-module, name = (track_store, 'prepare_generation') if phase == 'prepared' else (info_io, '_write_task_info_unlocked')
+module, name = (track_store, 'prepare_generation') if phase == 'prepared' else (info_io.RevisionFile, '_publish')
 original = getattr(module, name)
 def exit_after(*args, **kwargs):
     original(*args, **kwargs)
@@ -702,7 +677,7 @@ def test_queued_placeholder_trimming_keeps_external_curve_only_run(task):
 def test_failed_append_to_new_slot_can_resume_without_losing_existing_runs(task, monkeypatch):
     externalize(task)
     with monkeypatch.context() as patch:
-        patch.setattr(track_store, "append_point", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("full")))
+        patch.setattr(track_store, "append_points", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("full")))
         with pytest.raises(sqlite3.OperationalError):
             append_task_track(str(task), {"loss": 10}, run_index=2)
     # Reserving a slot precedes the append, so a failed first write can leave
@@ -711,145 +686,6 @@ def test_failed_append_to_new_slot_can_resume_without_losing_existing_runs(task,
     append_task_track(str(task), {"loss": 11}, run_index=2)
     update_task_metadata(str(task), lambda info: info.update(status="completed", exit_codes=[0, 0]))
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3]}, {"loss": [11]}]
-
-
-@pytest.mark.parametrize("blocked_operation", ["read", "remove", "remove-exhausted"])
-def test_task_lock_release_retries_transient_windows_sharing_errors(task, monkeypatch, blocked_operation):
-    import builtins
-
-    lock_path = str(task / info_io._LOCK_FILENAME)
-    original_remove = os.remove
-    original_open = builtins.open
-    failures = []
-    limit = info_io._REPLACE_RETRY_COUNT if blocked_operation == "remove-exhausted" else 1
-
-    def remove(path, *args, **kwargs):
-        if str(path) == lock_path and blocked_operation.startswith("remove") and len(failures) < limit:
-            failures.append(path)
-            raise PermissionError("file is being read by a competing process")
-        return original_remove(path, *args, **kwargs)
-
-    def open_file(path, *args, **kwargs):
-        if str(path) == lock_path and blocked_operation == "read" and not failures:
-            failures.append(path)
-            raise PermissionError("sharing violation while checking lock owner")
-        return original_open(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "remove", remove)
-        patch.setattr(builtins, "open", open_file)
-        append_task_track(str(task), {"loss": 0})
-    assert len(failures) == limit
-    assert os.path.exists(lock_path) == (blocked_operation == "remove-exhausted")
-    append_task_track(str(task), {"loss": 1})
-    assert not os.path.exists(lock_path), "a completed owner must not block the next write"
-    assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1]}]
-
-
-def test_task_lock_creation_retries_temporary_access_denied(task, monkeypatch):
-    lock_path = str(task / info_io._LOCK_FILENAME)
-    real_open = os.open
-    denied = []
-
-    def open_lock(path, *args, **kwargs):
-        if str(path) == lock_path and len(denied) < 2:
-            denied.append(path)
-            raise PermissionError(13, "lock deletion is still pending", path)
-        return real_open(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "open", open_lock)
-        append_task_track(str(task), {"loss": 1})
-
-    assert len(denied) == 2
-    assert not os.path.exists(lock_path)
-    append_task_track(str(task), {"loss": 2})
-    assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [1, 2]}]
-
-
-@pytest.mark.parametrize("timeout", [0, 0.06, 10])
-def test_task_lock_creation_bounds_permission_retries(task, monkeypatch, timeout):
-    lock_path = str(task / info_io._LOCK_FILENAME)
-    real_open = os.open
-    clock = [0.0]
-    attempts = []
-    error = PermissionError(13, "persistent permission denial", lock_path)
-
-    def open_lock(path, *args, **kwargs):
-        if str(path) == lock_path:
-            attempts.append(clock[0])
-            raise error
-        return real_open(path, *args, **kwargs)
-
-    def advance(delay):
-        clock[0] += delay
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "open", open_lock)
-        patch.setattr(info_io.time, "monotonic", lambda: clock[0])
-        patch.setattr(info_io.time, "sleep", advance)
-        patch.setattr(
-            info_io, "_release_task_lock",
-            lambda *_: pytest.fail("an unacquired lock must not be inspected or released"),
-        )
-        with pytest.raises(PermissionError) as caught:
-            with task_info_lock(str(task), timeout_sec=timeout):
-                pytest.fail("must not enter without a lock")
-
-    assert caught.value is error
-    assert clock[0] <= timeout
-    assert len(attempts) <= info_io._REPLACE_RETRY_COUNT
-    if timeout:
-        assert len(attempts) > 1
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(append_task_track, str(task), {"loss": 3}).result(timeout=2)
-    assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [3]}]
-
-
-def test_task_lock_creation_retry_preserves_a_competing_owner(task, monkeypatch):
-    lock_path = task / info_io._LOCK_FILENAME
-    real_open = os.open
-    owner = f"4242 1 {info_io._LOCK_OWNER_HOST}-other-host 1"
-    attempted = False
-
-    def open_lock(path, *args, **kwargs):
-        nonlocal attempted
-        if str(path) == str(lock_path) and not attempted:
-            attempted = True
-            lock_path.write_text(owner, encoding="utf-8")
-            raise PermissionError(13, "lock deletion is still pending", path)
-        return real_open(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "open", open_lock)
-        with pytest.raises(TimeoutError):
-            with task_info_lock(str(task), timeout_sec=0.1):
-                pytest.fail("must not steal a competing lock")
-    assert lock_path.read_text(encoding="utf-8") == owner
-
-
-def test_task_lock_release_does_not_remove_new_owner_after_retry(task, monkeypatch):
-    lock_path = task / info_io._LOCK_FILENAME
-    original_remove = os.remove
-    failures = []
-
-    def remove(path, *args, **kwargs):
-        if str(path) == str(lock_path):
-            if not failures:
-                failures.append(path)
-                lock_path.write_text("different owner", encoding="utf-8")
-                raise PermissionError("owner changed during cleanup")
-            pytest.fail("release retried without rechecking ownership")
-        return original_remove(path, *args, **kwargs)
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "remove", remove)
-            with task_info_lock(str(task)):
-                pass
-        assert lock_path.read_text(encoding="utf-8") == "different owner"
-    finally:
-        lock_path.unlink(missing_ok=True)
 
 
 def test_detail_read_recovers_from_writer_lock_without_including_later_append(task, monkeypatch):

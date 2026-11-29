@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import BinaryIO, Callable, TypeVar
@@ -54,6 +55,26 @@ def regular_file_opener(path: str, flags: int) -> int:
     except BaseException:
         os.close(fd)
         raise
+
+
+def atomic_create_bytes(path: str, data: bytes) -> bool:
+    """Publish a complete file iff its destination is still absent."""
+    fd, temporary = tempfile.mkstemp(prefix=".pyruns-write-", suffix=".tmp", dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
 
 
 def read_bounded_bytes(handle: BinaryIO, limit: int) -> bytes:

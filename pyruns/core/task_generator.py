@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 import secrets
 import shutil
-import socket
 import stat
 import time
 from typing import Any, Dict, List, Sequence
@@ -15,26 +13,25 @@ from omegaconf import DictConfig, OmegaConf
 
 from pyruns._config import (
     RUN_LOGS_DIR,
+    STAGED_TASK_PREFIX,
     TASK_KIND_CONFIG,
     TASK_KIND_SHELL,
     TASK_KIND_TO_CONFIG_FILENAME,
 )
 from pyruns.utils import get_logger, get_now_str
+from pyruns.utils.file_boundary import extended_io_path
 from pyruns.utils.info_io import (
     existing_workspace_script,
     load_script_info,
     run_slot_count,
-    save_task_info,
+    save_staged_task_info,
     update_task_metadata,
     validate_task_name,
     validate_tasks_root,
 )
-from pyruns.utils.process_utils import get_process_create_time, is_pid_running
-from pyruns.utils.lock_owner import RELEASED_LOCK_SUFFIX, mark_json_lock_released, parse_json_lock_owner
-from pyruns.utils.native_lock import LOCK_PROTOCOL, NativeFileGuard
 from pyruns.utils.shell_runtime import get_shell_config_filename_for_workspace
 from pyruns.utils.temp_paths import create_inherited_temp_dir
-from pyruns.utils.task_storage import new_task_root, visible_task_roots
+from pyruns.utils.task_storage import new_task_root, publish_task_directory, visible_task_roots
 from pyruns.utils.task_files import (
     build_task_preview_and_search,
     is_known_task_kind,
@@ -43,14 +40,6 @@ from pyruns.utils.task_files import (
 )
 
 logger = get_logger(__name__)
-
-_TASK_NAME_LOCK_PREFIX = ".pyruns-create-"
-_TASK_NAME_LOCK_SUFFIX = ".lock"
-_TASK_NAME_GUARD_FILENAME = ".pyruns-create.lock.guard"
-_TASK_NAME_LOCK_OWNER_HOST = socket.gethostname().lower()
-_TASK_NAME_LOCK_RELEASE_ATTEMPTS = 15
-_TASK_NAME_LOCK_RELEASE_RETRY_DELAY_SEC = 0.02
-
 
 class _TaskCreationRollbackConflict(RuntimeError):
     """Raised when a published task is no longer safe for batch rollback."""
@@ -150,10 +139,11 @@ class TaskGenerator:
 
         self.root_dir = root_dir
         self._visible_roots = visible_task_roots(root_dir)
-        self._reservation_root = self._visible_roots[0]
-        if self._reservation_root != self.root_dir:
-            validate_tasks_root(self._reservation_root)
-            os.makedirs(self._reservation_root, exist_ok=True)
+        common_root = self._visible_roots[0]
+        if common_root != root_dir:
+            validate_tasks_root(common_root)
+            if not os.path.isdir(common_root):
+                os.makedirs(common_root, exist_ok=True)
         validate_tasks_root(self.root_dir)
         os.makedirs(self.root_dir, exist_ok=True)
         validate_tasks_root(self.root_dir)
@@ -192,6 +182,7 @@ class TaskGenerator:
         if os.path.normcase(os.path.dirname(target)) != os.path.normcase(root):
             logger.warning("Refusing to clean task path outside tasks root: %s", task_dir)
             return False
+        target = extended_io_path(target)
         if not os.path.lexists(target):
             return True
 
@@ -246,8 +237,7 @@ class TaskGenerator:
         def _mark_for_rollback(info: Dict[str, Any]) -> None:
             status = str(info.get("status", "pending") or "pending").lower()
             if (
-                # Check ownership while holding the metadata lock, before a
-                # replacement at the same path can receive our tombstone.
+                # Recheck ownership each time the metadata edit is attempted.
                 self._path_identity(task_dir) != expected_identity
                 or status != "pending"
                 or str(info.get("runner_id", "") or "")
@@ -275,298 +265,6 @@ class TaskGenerator:
         except OSError as exc:
             logger.warning("Could not remove rolled-back task directory %s: %s", task_dir, exc)
             return False
-
-    def _task_name_lock_path(self, task_name: str) -> str:
-        return os.path.join(
-            self._reservation_root,
-            f"{_TASK_NAME_LOCK_PREFIX}{task_name}{_TASK_NAME_LOCK_SUFFIX}",
-        )
-
-    @staticmethod
-    def _task_name_lock_snapshot(
-        lock_path: str,
-    ) -> tuple[tuple[int, int, int, int], bytes] | None:
-        try:
-            with open(lock_path, "rb") as handle:
-                info = os.fstat(handle.fileno())
-                content = handle.read(4096)
-        except OSError:
-            return None
-        return (
-            (int(info.st_dev), int(info.st_ino), int(info.st_mtime_ns), int(info.st_size)),
-            content,
-        )
-
-    @staticmethod
-    def _task_name_lock_owner(content: bytes) -> Dict[str, Any] | None:
-        return parse_json_lock_owner(content)
-
-    @classmethod
-    def _task_name_lock_is_stale(
-        cls,
-        snapshot: tuple[tuple[int, int, int, int], bytes],
-    ) -> bool:
-        owner = cls._task_name_lock_owner(snapshot[1])
-        if owner is None or owner.get("lock_protocol") != LOCK_PROTOCOL:
-            return False
-        if snapshot[1].endswith(RELEASED_LOCK_SUFFIX):
-            return True
-        if owner["host"].lower() != _TASK_NAME_LOCK_OWNER_HOST:
-            return False
-
-        pid = owner["pid"]
-        if not is_pid_running(pid):
-            return True
-        expected = owner.get("process_create_time")
-        if expected is None:
-            return False
-        try:
-            expected_value = float(expected)
-        except (TypeError, ValueError, OverflowError):
-            return False
-        actual = get_process_create_time(pid)
-        return bool(actual is not None and abs(actual - expected_value) > 0.01)
-
-    def _quarantine_task_name_lock(
-        self,
-        lock_path: str,
-        expected: tuple[tuple[int, int, int, int], bytes],
-    ) -> bool:
-        validate_tasks_root(self._reservation_root)
-        if self._task_name_lock_snapshot(lock_path) != expected:
-            return False
-        quarantine_path = (
-            f"{lock_path}.stale-{os.getpid()}-{secrets.token_hex(8)}"
-        )
-        try:
-            os.replace(lock_path, quarantine_path)
-        except FileNotFoundError:
-            return True
-        except OSError:
-            return False
-
-        if self._task_name_lock_snapshot(quarantine_path) != expected:
-            try:
-                if not os.path.exists(lock_path):
-                    os.replace(quarantine_path, lock_path)
-            except OSError:
-                pass
-            return False
-        try:
-            os.remove(quarantine_path)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            try:
-                if not os.path.exists(lock_path):
-                    os.replace(quarantine_path, lock_path)
-            except OSError:
-                pass
-            return False
-        return True
-
-    def _remove_stale_task_name_lock(self, lock_path: str) -> bool:
-        snapshot = self._task_name_lock_snapshot(lock_path)
-        return bool(
-            snapshot is not None
-            and self._task_name_lock_is_stale(snapshot)
-            and self._quarantine_task_name_lock(lock_path, snapshot)
-        )
-
-    def _try_reserve_task_name(
-        self,
-        task_name: str,
-    ) -> tuple[str, int, tuple[int, int]] | None:
-        """Atomically reserve one candidate name across Pyruns processes."""
-
-        validate_tasks_root(self.root_dir)
-        with self._task_name_guard():
-            return self._reserve_task_name_locked(task_name)
-
-    def _task_name_guard(self) -> NativeFileGuard:
-        # Only namespace edits are serialized; building different tasks may
-        # proceed concurrently while their individual reservations stay live.
-        validate_tasks_root(self._reservation_root)
-        return NativeFileGuard(
-            os.path.join(self._reservation_root, _TASK_NAME_GUARD_FILENAME),
-            self._reservation_root, label="Task name reservation guard",
-        )
-
-    def _reserve_task_name_locked(self, task_name: str) -> tuple[str, int, tuple[int, int]] | None:
-        if any(os.path.lexists(os.path.join(root, task_name)) for root in self._visible_roots if root != self.root_dir):
-            return None
-        lock_path = self._task_name_lock_path(task_name)
-        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
-        flags |= int(getattr(os, "O_BINARY", 0))
-        flags |= int(getattr(os, "O_CLOEXEC", 0))
-        while True:
-            try:
-                fd = os.open(lock_path, flags, 0o600)
-                break
-            except FileExistsError:
-                if self._remove_stale_task_name_lock(lock_path):
-                    continue
-                snapshot = self._task_name_lock_snapshot(lock_path)
-                owner = self._task_name_lock_owner(snapshot[1]) if snapshot else None
-                if owner is None or owner.get("lock_protocol") != LOCK_PROTOCOL:
-                    logger.warning(
-                        "Task name reservation belongs to an older or different runtime: %s. "
-                        "Let it finish; for an abandoned reservation, recover from its original "
-                        "runtime or remove only this .lock file after confirming all writers "
-                        "have stopped. Keep the .guard file.", lock_path,
-                    )
-                return None
-
-        identity: tuple[int, int] | None = None
-        try:
-            lock_stat = os.fstat(fd)
-            identity = int(lock_stat.st_dev), int(lock_stat.st_ino)
-            payload = json.dumps(
-                {
-                    "host": _TASK_NAME_LOCK_OWNER_HOST,
-                    "pid": os.getpid(),
-                    "process_create_time": get_process_create_time(os.getpid()),
-                    "token": secrets.token_hex(16),
-                    "lock_protocol": LOCK_PROTOCOL,
-                },
-                ensure_ascii=True,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("ascii")
-            offset = 0
-            while offset < len(payload):
-                written = os.write(fd, payload[offset:])
-                if written <= 0:
-                    raise OSError(f"Could not write task name reservation: {lock_path}")
-                offset += written
-            os.fsync(fd)
-            return lock_path, fd, identity
-        except BaseException:
-            try:
-                os.close(fd)
-            finally:
-                if identity is not None and self._path_identity(lock_path) == identity:
-                    try:
-                        os.unlink(lock_path)
-                    except OSError:
-                        pass
-            raise
-
-    def _reservation_is_owned(
-        self,
-        reservation: tuple[str, int, tuple[int, int]],
-    ) -> bool:
-        lock_path, _fd, identity = reservation
-        try:
-            validate_tasks_root(self._reservation_root)
-            return self._path_identity(lock_path) == identity
-        except (OSError, ValueError):
-            return False
-
-    def _release_task_name_reservation(
-        self,
-        reservation: tuple[str, int, tuple[int, int]],
-    ) -> None:
-        """Release only the reservation file opened by this generator."""
-
-        lock_path, fd, identity = reservation
-        guard = self._task_name_guard()
-        fd_closed = False
-        try:
-            try:
-                guard.acquire()
-            except (OSError, ValueError) as exc:
-                # A task may already be published. Finish through the original
-                # descriptor and leave cleanup to a later guarded contender;
-                # never replace a successful creation with a cleanup failure.
-                logger.warning("Deferring task name reservation cleanup %s: %s", lock_path, exc)
-            try:
-                info = os.fstat(fd)
-                if (info.st_dev, info.st_ino) == identity:
-                    mark_json_lock_released(fd)
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(fd)
-                except OSError as exc:
-                    logger.warning("Could not close task name reservation %s: %s", lock_path, exc)
-                fd_closed = True
-                if guard.acquired:
-                    self._remove_task_name_reservation(lock_path, identity)
-        finally:
-            try:
-                if not fd_closed:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            finally:
-                guard.close()
-
-    def _remove_task_name_reservation(self, lock_path: str, identity: tuple[int, int]) -> None:
-        for attempt in range(_TASK_NAME_LOCK_RELEASE_ATTEMPTS):
-            try:
-                validate_tasks_root(self._reservation_root)
-                if self._path_identity(lock_path) != identity:
-                    logger.warning("Refusing to remove replaced task reservation: %s", lock_path)
-                    return
-                os.unlink(lock_path)
-                return
-            except FileNotFoundError:
-                return
-            except PermissionError as exc:
-                # A Windows reader may deny deletion after our fd closes.
-                # Recheck the directory and file identity on every attempt.
-                if attempt >= _TASK_NAME_LOCK_RELEASE_ATTEMPTS - 1:
-                    logger.warning("Could not remove task name reservation %s: %s", lock_path, exc)
-                    return
-                time.sleep(_TASK_NAME_LOCK_RELEASE_RETRY_DELAY_SEC * (attempt + 1))
-            except (OSError, ValueError) as exc:
-                logger.warning("Could not remove task name reservation %s: %s", lock_path, exc)
-                return
-
-    def reserve_exact_task_name(
-        self,
-        task_name: str,
-    ) -> tuple[str, int, tuple[int, int]] | None:
-        """Reserve one exact final task name without choosing a suffix.
-
-        Restore uses the same reservation namespace as normal task creation so
-        two Pyruns processes cannot both publish the same direct child under
-        ``tasks/``. The caller must release a successful reservation.
-        """
-
-        name_error = validate_task_name(task_name)
-        if name_error:
-            raise ValueError(name_error)
-        validate_tasks_root(self.root_dir)
-        task_dir = os.path.join(self.root_dir, task_name)
-        if os.path.lexists(task_dir):
-            return None
-        reservation = self._try_reserve_task_name(task_name)
-        if reservation is None:
-            return None
-        if os.path.lexists(task_dir):
-            self._release_task_name_reservation(reservation)
-            return None
-        return reservation
-
-    def owns_task_name_reservation(
-        self,
-        reservation: tuple[str, int, tuple[int, int]],
-    ) -> bool:
-        """Return whether a previously acquired exact-name reservation is intact."""
-
-        return self._reservation_is_owned(reservation)
-
-    def release_task_name_reservation(
-        self,
-        reservation: tuple[str, int, tuple[int, int]],
-    ) -> None:
-        """Release a reservation returned by :meth:`reserve_exact_task_name`."""
-
-        self._release_task_name_reservation(reservation)
 
     def _resolve_script_path(self) -> str:
         """Best-effort lookup of the source script from workspace metadata."""
@@ -615,6 +313,7 @@ class TaskGenerator:
 
         validate_tasks_root(self.root_dir)
         attempt = 0
+        duplicate = f"Task name '{base_folder_name}' already exists"
         while True:
             if attempt == 0:
                 folder_name = base_folder_name
@@ -627,28 +326,18 @@ class TaskGenerator:
             if name_error:
                 raise ValueError(name_error)
             task_dir = os.path.join(self.root_dir, folder_name)
-            reservation = self._try_reserve_task_name(folder_name)
-            if reservation is None:
+            candidates = [os.path.join(root, folder_name) for root in self._visible_roots]
+            if any(os.path.lexists(path) for path in candidates):
                 if exact_name:
-                    raise ValueError(
-                        f"Task name '{base_folder_name}' already exists or is being created"
-                    )
+                    raise ValueError(duplicate)
                 attempt += 1
                 continue
 
             staging_dir = ""
             staging_identity: tuple[int, int] | None = None
             try:
-                if os.path.lexists(task_dir):
-                    if exact_name:
-                        raise ValueError(
-                            f"Task name '{base_folder_name}' already exists or is being created"
-                        )
-                    attempt += 1
-                    continue
-
                 staging_dir = str(
-                    create_inherited_temp_dir(".pyruns-task-", parent=self.root_dir)
+                    create_inherited_temp_dir(STAGED_TASK_PREFIX, parent=self.root_dir)
                 )
                 staging_identity = self._path_identity(staging_dir)
                 if staging_identity is None:
@@ -685,7 +374,7 @@ class TaskGenerator:
                 if script_path:
                     task_info["script"] = script_path
 
-                save_task_info(staging_dir, task_info)
+                save_staged_task_info(staging_dir, task_info)
                 write_task_payload(
                     staging_dir,
                     task_kind=normalized_kind,
@@ -697,36 +386,17 @@ class TaskGenerator:
                 validate_tasks_root(self.root_dir)
                 if self._path_identity(staging_dir) != staging_identity:
                     raise OSError(f"Private task directory identity changed: {staging_dir}")
-                if not self._reservation_is_owned(reservation):
-                    if exact_name:
-                        raise ValueError(
-                            f"Task name '{base_folder_name}' already exists or is being created"
-                        )
-                    attempt += 1
-                    continue
-
-                # The final task name remains absent until every required artifact exists.
-                # The exclusive name reservation prevents another Pyruns creator from
-                # introducing this target during the final check/rename interval.
-                if os.path.lexists(task_dir):
-                    if exact_name:
-                        raise ValueError(
-                            f"Task name '{base_folder_name}' already exists or is being created"
-                        )
-                    attempt += 1
-                    continue
                 try:
-                    os.rename(staging_dir, task_dir)
-                except OSError as exc:
-                    if os.path.lexists(task_dir):
-                        if exact_name:
-                            raise ValueError(
-                                f"Task name '{base_folder_name}' already exists or is being created"
-                            ) from exc
-                        attempt += 1
-                        continue
-                    raise
+                    if any(path != task_dir and os.path.lexists(path) for path in candidates):
+                        raise FileExistsError(task_dir)
+                    publish_task_directory(staging_dir, task_dir, identity=staging_identity)
+                except FileExistsError as exc:
+                    if exact_name:
+                        raise ValueError(duplicate) from exc
+                    attempt += 1
+                    continue
                 staging_dir = ""
+                task_obj["task_identity"] = f"{staging_identity[0]}:{staging_identity[1]}"
 
                 logger.debug("Created task '%s' at %s", folder_name, task_dir)
                 return task_obj
@@ -736,7 +406,6 @@ class TaskGenerator:
                         staging_dir,
                         expected_identity=staging_identity,
                     )
-                self._release_task_name_reservation(reservation)
 
     def create_tasks(
         self,
@@ -761,7 +430,7 @@ class TaskGenerator:
                 )
                 tasks.append(task)
                 identity = self._path_identity(task["dir"])
-                if identity is None:
+                if identity is None or task["task_identity"] != f"{identity[0]}:{identity[1]}":
                     raise OSError(f"Could not verify created task directory: {task['dir']}")
                 created.append((task["dir"], identity))
         except BaseException:

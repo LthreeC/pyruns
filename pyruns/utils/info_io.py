@@ -13,10 +13,8 @@ import tempfile
 import threading
 import time
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any, Callable, Dict, Optional
-from weakref import WeakValueDictionary
 
 from pyruns._config import (
     DEFAULT_ROOT_NAME,
@@ -24,21 +22,16 @@ from pyruns._config import (
     QUEUE_LOG_FILENAME,
     RUN_LOGS_DIR,
     SCRIPT_INFO_FILENAME,
+    STAGED_TASK_PREFIX,
     TASKS_DIR,
     TASK_INFO_FILENAME,
 )
 from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
 from pyruns.utils.file_boundary import validate_open_file
-from pyruns.utils.native_lock import LOCK_PROTOCOL as _LOCK_PROTOCOL, NativeFileGuard, compatible_lock_protocol
+from pyruns.utils.revision_file import RevisionFile
+from pyruns.utils.runner_device import local_runner_device
 
-# Active holders and waiters keep strong references; idle task paths can retire.
-_TASK_FILE_LOCKS: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
-_TASK_FILE_LOCKS_GUARD = threading.Lock()
-_LOCK_FILENAME = f".{TASK_INFO_FILENAME}.lock"
-_LOCK_GUARD_FILENAME = f"{_LOCK_FILENAME}.guard"
-_LOCK_POLL_SEC = 0.05
-_LOCK_QUEUE_POLL_SEC = 0.005
-_LOCK_TIMEOUT_SEC = 5.0
+_TASK_WRITE_TIMEOUT_SEC = 10.0
 _REPLACE_RETRY_COUNT = 15
 _REPLACE_RETRY_DELAY_SEC = 0.02
 _READ_RETRY_COUNT = 5
@@ -91,7 +84,7 @@ def namespace_operation_is_live(operation: Any, *, local_host: str = _LOCK_OWNER
     except (TypeError, ValueError, OverflowError):
         lease_live = False
     host = str(operation.get("host", "") or "").lower()
-    if host != local_host or operation.get("lock_protocol") != _LOCK_PROTOCOL:
+    if host != local_host or not operation.get("runner_device") or operation["runner_device"] != local_runner_device():
         # Legacy markers and Windows/WSL peers cannot safely use local PID
         # probes, even if they report the same hostname.
         return lease_live
@@ -124,7 +117,7 @@ def namespace_operation_is_live(operation: Any, *, local_host: str = _LOCK_OWNER
 def guard_task_metric_write(
     info: Dict[str, Any], *, run_index: int | None = None, expected_attempt_id: str = "",
 ) -> None:
-    """Reject SDK writes under the task lock before opening a metric store."""
+    """Reject SDK writes if the task directory or run changed."""
     operation = info.get(NAMESPACE_OPERATION_KEY)
     if isinstance(operation, dict) and namespace_operation_is_live(operation):
         kind = str(operation.get("kind", "move") or "move")
@@ -133,84 +126,16 @@ def guard_task_metric_write(
         raise RuntimeError("task run identity changed; SDK data belongs to a different execution")
 
 
-def _thread_lock_for(task_dir: str) -> threading.RLock:
-    key = _workspace_abspath(task_dir)
-    with _TASK_FILE_LOCKS_GUARD:
-        lock = _TASK_FILE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _TASK_FILE_LOCKS[key] = lock
-        return lock
-
-
-def _replace_with_retry(src: str, dst: str) -> None:
+def _replace_with_retry(src: str, dst: str, move: Callable[[str, str], None] | None = None) -> None:
+    replace = move or os.replace
     for attempt in range(_REPLACE_RETRY_COUNT):
         try:
-            os.replace(src, dst)
+            replace(src, dst)
             return
         except PermissionError:
             if attempt >= _REPLACE_RETRY_COUNT - 1:
                 raise
             time.sleep(_REPLACE_RETRY_DELAY_SEC * (attempt + 1))
-
-
-def _lock_file_snapshot(lock_path: str) -> tuple[tuple[int, int, int, int], bytes] | None:
-    try:
-        with open(lock_path, "rb") as handle:
-            stat = os.fstat(handle.fileno())
-            content = handle.read(4096)
-    except OSError:
-        return None
-    identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
-    return identity, content
-
-
-def _remove_stale_lock_file(lock_path: str, *, native_guard: bool = False) -> bool:
-    snapshot = _lock_file_snapshot(lock_path)
-    if snapshot is None or not native_guard:
-        return False
-    owner_parts = snapshot[1].split()
-    if owner_parts[-1:] == [b"released"]:
-        owner_parts.pop()
-    if len(owner_parts) != 5 or not compatible_lock_protocol(
-        owner_parts[-1].decode("ascii", errors="replace"),
-        owner_parts[2].decode("utf-8", errors="replace"),
-    ):
-        # Windows and WSL native locks do not interoperate on DrvFS. An old
-        # marker or another lock domain cannot be proven orphaned by this
-        # guard, even if its numeric PID happens not to exist on this host.
-        return False
-    if _lock_file_snapshot(lock_path) != snapshot:
-        return False
-
-    quarantine_path = f"{lock_path}.stale-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    try:
-        os.replace(lock_path, quarantine_path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-
-    if _lock_file_snapshot(quarantine_path) != snapshot:
-        try:
-            if not os.path.exists(lock_path):
-                os.replace(quarantine_path, lock_path)
-        except OSError:
-            pass
-        return False
-
-    try:
-        os.remove(quarantine_path)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        try:
-            if not os.path.exists(lock_path):
-                os.replace(quarantine_path, lock_path)
-        except OSError:
-            pass
-        return False
-    return True
 
 
 def _workspace_abspath(path: str) -> str:
@@ -529,157 +454,18 @@ def _load_json_object(
     return data
 
 
-def _mark_task_lock_released(fd: int, owner: str) -> str:
-    """Let waiters recover a completed lock if Windows delays its deletion."""
-    owner_bytes = owner.encode("utf-8", errors="ignore")
-    marker = b" released"
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        if os.read(fd, len(owner_bytes) + 1) == owner_bytes:
-            written = os.write(fd, marker)
-            return (owner + marker[:written].decode("ascii")).rstrip()
-    except OSError:
-        pass
-    return owner
+def _normalize_task_metadata(info: Dict[str, Any]) -> Dict[str, Any]:
+    if info.get("env") is not None and not isinstance(info["env"], dict):
+        raise ValueError("Invalid task environment: expected an object")
+    info.pop("id", None)
+    if "status" in info:
+        info["status"] = normalize_task_status(info["status"])
+    normalize_run_history(info)
+    return info
 
 
-def _release_task_lock(lock_path: str, owner: str, *, identity: tuple[int, int] | None = None) -> None:
-    """Retry temporary sharing violations without deleting another owner's lock."""
-    for attempt in range(_REPLACE_RETRY_COUNT):
-        try:
-            if identity is not None:
-                current = os.lstat(lock_path)
-                if (current.st_dev, current.st_ino) != identity:
-                    return
-            else:
-                with open(lock_path, "r", encoding="utf-8") as handle:
-                    current_owner = handle.read().strip()
-                if current_owner != owner:
-                    return
-            os.remove(lock_path)
-            return
-        except PermissionError:
-            # Windows readers can temporarily deny deletion. Leaving this file
-            # behind would block the still-live owner on its next update.
-            if attempt < _REPLACE_RETRY_COUNT - 1:
-                time.sleep(_REPLACE_RETRY_DELAY_SEC * (attempt + 1))
-        except OSError:
-            break
-
-    # A live owner must remain non-reclaimable until its last unlink attempt.
-    # Publishing "released" before deletion lets a waiter replace this file
-    # while the old owner is between its ownership check and os.remove().
-    # If Windows keeps denying deletion, publish the marker as the last action
-    # and leave all subsequent removal to the next writer.
-    if identity is None:
-        try:
-            with open(lock_path, "r+b", buffering=0) as handle:
-                _mark_task_lock_released(handle.fileno(), owner)
-        except OSError:
-            pass
-
-
-@contextmanager
-def task_info_lock(task_dir: str, timeout_sec: float = _LOCK_TIMEOUT_SEC, *, create_dir: bool = True):
-    """Acquire a task-local thread/process lock for task_info.json updates."""
-    from pyruns.utils.lock_queue import TaskLockQueue
-
-    validate_task_directory(task_dir)
-    thread_lock = _thread_lock_for(task_dir)
-    lock_path = os.path.join(task_dir, _LOCK_FILENAME)
-    if create_dir:
-        os.makedirs(task_dir, exist_ok=True)
-    elif not os.path.isdir(task_dir):
-        raise FileNotFoundError(task_dir)
-    acquired = thread_lock.acquire(timeout=timeout_sec)
-    if not acquired:
-        raise TimeoutError(f"Timed out acquiring task lock for {task_dir}")
-
-    fd: Optional[int] = None
-    guard = NativeFileGuard(os.path.join(task_dir, _LOCK_GUARD_FILENAME), task_dir, label="Task lock guard")
-    owner = f"{os.getpid()} {threading.get_ident()} {_LOCK_OWNER_HOST} {time.time():.6f} {_LOCK_PROTOCOL}"
-    owner_bytes = owner.encode("utf-8", errors="ignore")
-    owner_written = False
-    start = time.monotonic()
-    permission_failures = 0
-    queue = TaskLockQueue(task_dir)
-    try:
-        while True:
-            remaining = timeout_sec - (time.monotonic() - start)
-            if not guard.acquired and queue.entry is None and queue.has_waiters():
-                if remaining <= 0:
-                    raise TimeoutError(f"Timed out acquiring file lock for {task_dir}")
-                queue.register(remaining)
-            if not guard.acquired and not queue.is_first():
-                if remaining <= 0:
-                    raise TimeoutError(f"Timed out acquiring file lock for {task_dir}")
-                time.sleep(min(_LOCK_QUEUE_POLL_SEC, remaining))
-                continue
-            if not guard.acquired:
-                if not guard.try_acquire():
-                    if remaining <= 0:
-                        raise TimeoutError(f"Timed out acquiring file lock for {task_dir}")
-                    if queue.entry is None:
-                        queue.register(remaining)
-                    time.sleep(min(_LOCK_QUEUE_POLL_SEC, remaining))
-                    continue
-            try:
-                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            except FileExistsError as exc:
-                if _remove_stale_lock_file(lock_path, native_guard=True):
-                    continue
-                if time.monotonic() - start >= timeout_sec:
-                    raise TimeoutError(
-                        f"Timed out acquiring file lock for {task_dir}. "
-                        "An older or different runtime may own this lock. Let it finish; "
-                        "for an abandoned lock, recover from its original runtime or remove "
-                        "only the .task_info.json.lock file after confirming all writers have stopped."
-                    ) from exc
-                time.sleep(min(_LOCK_QUEUE_POLL_SEC, max(0.0, timeout_sec - (time.monotonic() - start))))
-            except PermissionError:
-                # Windows can deny exclusive creation while a competing lock
-                # is being deleted. Keep permanent permission errors intact.
-                permission_failures += 1
-                remaining = timeout_sec - (time.monotonic() - start)
-                if permission_failures >= _REPLACE_RETRY_COUNT or remaining <= 0:
-                    raise
-                time.sleep(min(_LOCK_POLL_SEC, remaining))
-            else:
-                if os.write(fd, owner_bytes) != len(owner_bytes):
-                    raise OSError("Could not write the complete task lock owner")
-                owner_written = True
-                break
-        yield
-    finally:
-        try:
-            if fd is not None:
-                failed_identity = None
-                try:
-                    if not owner_written:
-                        # A partial owner cannot identify the lock. Capture its
-                        # file identity before close allows a replacement owner.
-                        try:
-                            info = os.fstat(fd)
-                            failed_identity = info.st_dev, info.st_ino
-                        except OSError:
-                            pass
-                finally:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    if owner_written:
-                        _release_task_lock(lock_path, owner)
-                    elif failed_identity is not None:
-                        _release_task_lock(lock_path, owner, identity=failed_identity)
-        finally:
-            try:
-                guard.close()
-            finally:
-                try:
-                    queue.close()
-                finally:
-                    thread_lock.release()
+def _task_revision(info_path: str) -> RevisionFile:
+    return RevisionFile(info_path, MAX_TASK_INFO_BYTES)
 
 
 def load_task_metadata(
@@ -694,28 +480,28 @@ def load_task_metadata(
         resolved_paths: dict[str, str | None] = {} if _resolved_paths is None else _resolved_paths
         resolved_paths.setdefault(_workspace_abspath(task_dir), None)
         validate_task_directory(task_dir, _resolved_paths=resolved_paths)
-        if not os.path.exists(info_path):
-            if raise_error:
-                raise FileNotFoundError(info_path)
-            return {}
         for attempt in range(_READ_RETRY_COUNT):
             try:
                 _validate_contained_path(
                     info_path, task_dir, label=TASK_INFO_FILENAME, _resolved_paths=resolved_paths,
                 )
-                info = _load_json_object(
-                    info_path,
-                    max_bytes=MAX_TASK_INFO_BYTES,
-                    label=TASK_INFO_FILENAME,
-                    _boundary=resolved_paths[_workspace_abspath(task_dir)],
-                )
-                if info.get("env") is not None and not isinstance(info["env"], dict):
-                    raise ValueError("Invalid task environment: expected an object")
-                info.pop("id", None)
-                if "status" in info:
-                    info["status"] = normalize_task_status(info["status"])
-                normalize_run_history(info)
-                return info
+                draft = _task_revision(info_path).read_pending()
+                if draft is not None:
+                    info = json.loads(draft.decode("utf-8"))
+                    if not isinstance(info, dict):
+                        raise ValueError(f"{TASK_INFO_FILENAME} root must be a JSON object: {info_path}")
+                else:
+                    info = _load_json_object(
+                        info_path,
+                        max_bytes=MAX_TASK_INFO_BYTES,
+                        label=TASK_INFO_FILENAME,
+                        _boundary=resolved_paths[_workspace_abspath(task_dir)],
+                    )
+                return _normalize_task_metadata(info)
+            except FileNotFoundError:
+                if raise_error:
+                    raise
+                return {}
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 if attempt >= _READ_RETRY_COUNT - 1:
                     raise
@@ -778,16 +564,33 @@ def _save_full_task_info_unlocked(info_path: str, task_dir: str, payload: Dict[s
         logging.getLogger(__name__).debug("Could not prune old track generations: %s", exc)
 
 
+def _prepare_task_info(info: Dict[str, Any]) -> Dict[str, Any]:
+    payload = copy.deepcopy(info)
+    payload.pop("id", None)
+    normalize_run_history(payload)
+    return payload
+
+
+def save_staged_task_info(task_dir: str, info: Dict[str, Any]) -> None:
+    """Save metadata in an unpublished directory owned by its creator."""
+    if not os.path.basename(task_dir).startswith(STAGED_TASK_PREFIX):
+        raise ValueError("Expected an unpublished task staging directory")
+    validate_task_directory(task_dir)
+    _save_full_task_info_unlocked(
+        os.path.join(task_dir, TASK_INFO_FILENAME), task_dir, _prepare_task_info(info),
+    )
+
+
 def save_task_info(task_dir: str, info: Dict[str, Any]) -> None:
     """Save task_info.json atomically after normalizing run-slot fields."""
     validate_task_directory(task_dir)
     os.makedirs(task_dir, exist_ok=True)
-    info_path = os.path.join(task_dir, TASK_INFO_FILENAME)
-    payload = copy.deepcopy(info)
-    payload.pop("id", None)
-    normalize_run_history(payload)
-    with task_info_lock(task_dir):
-        _save_full_task_info_unlocked(info_path, task_dir, payload)
+    payload = _prepare_task_info(info)
+    def replace(current: Dict[str, Any]) -> None:
+        current.clear()
+        current.update(payload)
+
+    update_task_info(task_dir, replace, _allow_create=True)
 
 
 def existing_workspace_script(run_root: str, saved_path: str) -> str:
@@ -877,51 +680,84 @@ def update_task_info(
     task_dir: str,
     updater: Callable[[Dict[str, Any]], None],
     *,
-    timeout_sec: float = _LOCK_TIMEOUT_SEC,
+    timeout_sec: float = _TASK_WRITE_TIMEOUT_SEC,
     include_tracks: bool = True,
+    _allow_create: bool = False,
 ) -> Dict[str, Any]:
-    """Strictly update an existing task_info.json through the atomic save path."""
+    """Commit only if the input revision is current, reapplying on conflict."""
+    from pyruns.utils.track_store import (
+        TRACK_STORE_KEY, discard_generation, new_descriptor, prepare_generation, read_tracks, should_externalize,
+    )
+
     validate_task_directory(task_dir)
     info_path = os.path.join(task_dir, TASK_INFO_FILENAME)
-    with task_info_lock(task_dir, timeout_sec=timeout_sec, create_dir=False):
-        _validate_contained_path(info_path, task_dir, label=TASK_INFO_FILENAME)
-        info = _load_json_object(
-            info_path,
-            max_bytes=MAX_TASK_INFO_BYTES,
-            label=TASK_INFO_FILENAME,
-        )
+    _validate_contained_path(info_path, task_dir, label=TASK_INFO_FILENAME)
+    result: Dict[str, Any] = {}
+    retired: dict[str, Any] | None = None
+    prepared: list[dict[str, Any]] = []
 
-        info.pop("id", None)
-        if "status" in info:
-            info["status"] = normalize_task_status(info["status"])
-        normalize_run_history(info)
-        from pyruns.utils.track_store import TRACK_STORE_KEY, read_tracks
-
-        if include_tracks and TRACK_STORE_KEY in info:
-            info["tracks"] = read_tracks(task_dir, info[TRACK_STORE_KEY], slots=run_slot_count(info))
+    def change(raw: bytes | None) -> bytes | None:
+        nonlocal result, retired
+        if raw is None and not _allow_create:
+            raise FileNotFoundError(info_path)
+        try:
+            info = json.loads(raw.decode("utf-8")) if raw is not None else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if not _allow_create:
+                raise
+            info = {}
+        if _allow_create and not isinstance(info, dict):
+            info = {}
+        elif not isinstance(info, dict):
+            raise ValueError(f"{TASK_INFO_FILENAME} root must be a JSON object: {info_path}")
+        if not _allow_create:
+            _normalize_task_metadata(info)
+        old_descriptor = copy.deepcopy(info.get(TRACK_STORE_KEY))
+        original_tracks = None
+        if include_tracks and old_descriptor is not None and not _allow_create:
+            info["tracks"] = read_tracks(task_dir, old_descriptor, slots=run_slot_count(info))
+            original_tracks = copy.deepcopy(info["tracks"])
         updater(info)
-        payload = copy.deepcopy(info)
-        payload.pop("id", None)
-        normalize_run_history(payload)
-        if include_tracks:
-            _save_full_task_info_unlocked(info_path, task_dir, payload)
-        else:
-            if TRACK_STORE_KEY in payload and any(payload["tracks"]):
+        info.pop("id", None)
+        normalize_run_history(info)
+        result = info
+        retired = None
+        stored = info
+        if old_descriptor is not None and not include_tracks:
+            if any(info["tracks"]):
                 raise ValueError("Use a full task update when replacing externally stored tracks")
-            if TRACK_STORE_KEY in payload:
-                _write_task_info_unlocked(info_path, task_dir, payload)
-            else:
-                _save_full_task_info_unlocked(info_path, task_dir, payload)
-                if TRACK_STORE_KEY in payload:
-                    payload["tracks"] = [{} for _ in payload["tracks"]]
-        return payload
+        elif old_descriptor is not None and info["tracks"] == original_tracks:
+            stored = {**info, "tracks": [{} for _ in info["tracks"]]}
+        elif old_descriptor is not None or should_externalize(info["tracks"]):
+            descriptor = new_descriptor(info["tracks"])
+            stored = {**info, "tracks": [{} for _ in info["tracks"]], TRACK_STORE_KEY: descriptor}
+            _serialize_task_info(info_path, stored)
+            prepare_generation(task_dir, info["tracks"], descriptor)
+            prepared.append(descriptor)
+            result[TRACK_STORE_KEY] = descriptor
+            if not include_tracks:
+                result["tracks"] = stored["tracks"]
+            retired = old_descriptor
+        text = _serialize_task_info(info_path, stored)
+        if raw is not None and b"\r\n" in raw:
+            text = text.replace("\n", "\r\n")
+        return text.encode("utf-8")
+
+    _task_revision(info_path).edit(change, timeout=timeout_sec)
+    for descriptor in [*prepared, *([retired] if retired is not None else [])]:
+        if descriptor != result.get(TRACK_STORE_KEY):
+            try:
+                discard_generation(task_dir, descriptor)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Could not prune old track generation: %s", exc)
+    return result
 
 
 def update_task_metadata(
     task_dir: str,
     updater: Callable[[Dict[str, Any]], None],
     *,
-    timeout_sec: float = _LOCK_TIMEOUT_SEC,
+    timeout_sec: float = _TASK_WRITE_TIMEOUT_SEC,
 ) -> Dict[str, Any]:
     """Update control fields while preserving an external curve generation."""
     return update_task_info(task_dir, updater, timeout_sec=timeout_sec, include_tracks=False)
@@ -941,33 +777,39 @@ def append_task_track(
 def append_task_track_payloads(
     task_dir: str, payloads: tuple[str, ...], *, run_index: int | None = None, expected_attempt_id: str = "",
 ) -> None:
-    """Persist already validated JSON points together under the task write lock."""
-    from pyruns.utils.track_store import TRACK_STORE_KEY, append_point, append_points
+    """Append to the current history, allowing the initial migration to race safely."""
+    from pyruns.utils.track_store import TRACK_STORE_KEY, MissingTrackGeneration, append_points
 
     if not payloads:
         return
-    with task_info_lock(task_dir, create_dir=False):
+    for attempt in range(_READ_RETRY_COUNT):
         info = load_task_metadata(task_dir, raise_error=True)
         guard_task_metric_write(info, run_index=run_index, expected_attempt_id=expected_attempt_id)
-        previous_slots = run_slot_count(info)
-        target = run_index if run_index is not None else max(1, previous_slots)
-        slot = ensure_run_slot(info, target)
-        target = slot + 1
-        info_path = os.path.join(task_dir, TASK_INFO_FILENAME)
-        if TRACK_STORE_KEY in info:
-            descriptor = info[TRACK_STORE_KEY]
-            if target > previous_slots or target > int(descriptor.get("max_run_index", 0)):
-                descriptor["max_run_index"] = max(target, int(descriptor.get("max_run_index", 0)))
-                _write_task_info_unlocked(info_path, task_dir, info)
-            if len(payloads) == 1:
-                append_point(task_dir, descriptor, target, payloads[0])
-            else:
-                append_points(task_dir, descriptor, target, payloads)
+        target = run_index if run_index is not None else max(1, run_slot_count(info))
+        descriptor = info.get(TRACK_STORE_KEY)
+        if descriptor is None or target > min(run_slot_count(info), int(descriptor.get("max_run_index", 0))):
+            def change(current: Dict[str, Any]) -> None:
+                nonlocal target, descriptor
+                guard_task_metric_write(current, run_index=run_index, expected_attempt_id=expected_attempt_id)
+                target = run_index if run_index is not None else max(1, run_slot_count(current))
+                slot = ensure_run_slot(current, target)
+                descriptor = current.get(TRACK_STORE_KEY)
+                if descriptor is not None:
+                    descriptor["max_run_index"] = max(slot + 1, int(descriptor.get("max_run_index", 0)))
+                    return
+                for payload in payloads:
+                    for key, value in json.loads(payload).items():
+                        current["tracks"][slot].setdefault(key, []).append(value)
+
+            update_task_metadata(task_dir, change)
+        if descriptor is None:
+            return  # Appended inline, or included in the first external snapshot.
+        try:
+            append_points(task_dir, descriptor, target, payloads)
             return
-        for payload in payloads:
-            for key, value in json.loads(payload).items():
-                info["tracks"][slot].setdefault(key, []).append(value)
-        _save_full_task_info_unlocked(info_path, task_dir, info)
+        except MissingTrackGeneration:
+            if attempt == _READ_RETRY_COUNT - 1:
+                raise
 
 
 def run_slot_count(meta: Dict[str, Any]) -> int:
@@ -1312,7 +1154,7 @@ def _serialize_task_info(info_path: str, payload: Dict[str, Any]) -> str:
 
 
 def _write_task_info_unlocked(info_path: str, task_dir: str, payload: Dict[str, Any]) -> None:
-    """Write task info atomically; caller must already hold task_info_lock()."""
+    """Write task metadata in staging or publish an independent run receipt."""
     serialized = _serialize_task_info(info_path, payload)
     fd, tmp_path = tempfile.mkstemp(
         prefix=f".{TASK_INFO_FILENAME}.",

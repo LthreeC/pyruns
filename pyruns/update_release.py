@@ -18,15 +18,27 @@ from packaging.version import InvalidVersion, Version
 _RELEASES_DIR = ".pyruns-releases"
 _RELEASE_NAME = re.compile(r"release-[a-z0-9_]{8,32}")
 _RUNTIME_TAG = f"{sys.implementation.cache_tag}-{sysconfig.get_platform()}"
+_PUBLISHED_PREFIX = f"published-{_RUNTIME_TAG}-"
 _MODULE_BOOTSTRAP = (
     "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
     "runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)"
 )
 
 
+def _published_version(name: str) -> Version | None:
+    if name.startswith(_PUBLISHED_PREFIX):
+        try:
+            return Version(name.removeprefix(_PUBLISHED_PREFIX))
+        except InvalidVersion:
+            pass
+    return None
+
+
 def current_release_root() -> Path | None:
     root = Path(__file__).resolve().parent.parent
-    if root.parent.name == _RELEASES_DIR and _RELEASE_NAME.fullmatch(root.name):
+    if root.parent.name == _RELEASES_DIR and (
+        _RELEASE_NAME.fullmatch(root.name) or _published_version(root.name) is not None
+    ):
         return root
     return None
 
@@ -52,15 +64,15 @@ def _distribution_version(root: Path) -> str:
         return ""
 
 
-def _verified_release(name: str, expected_version: str) -> Path | None:
-    if not _RELEASE_NAME.fullmatch(name):
+def _verified_release(name: str, expected_version: Version) -> Path | None:
+    if not _RELEASE_NAME.fullmatch(name) and _published_version(name) != expected_version:
         return None
     candidate = _releases_root() / name
     try:
         if (
             candidate.resolve(strict=True) == candidate
             and (candidate / "pyruns" / "__init__.py").is_file()
-            and _distribution_version(candidate) == expected_version
+            and _distribution_version(candidate) == str(expected_version)
         ):
             return candidate
     except (OSError, RuntimeError):
@@ -78,16 +90,28 @@ def selected_release(fallback: str) -> tuple[str, Path | None]:
     selected_root = None
     if running_version and (not installed or Version(running_version) > Version(installed)):
         installed, selected_root = running_version, running_release
+    candidates: list[tuple[Version, str]] = []
+    try:
+        with os.scandir(_releases_root()) as entries:
+            for entry in entries:
+                version = _published_version(entry.name)
+                if version is not None:
+                    candidates.append((version, entry.name))
+    except OSError:
+        pass
     record = _bounded_json(_release_marker())
     if record and isinstance(record.get("directory"), str) and isinstance(record.get("version"), str):
         try:
-            version = Version(record["version"])
-            if not installed or version > Version(installed):
-                root = _verified_release(record["directory"], str(version))
-                if root is not None:
-                    return str(version), root
+            if _RELEASE_NAME.fullmatch(record["directory"]):
+                candidates.append((Version(record["version"]), record["directory"]))
         except InvalidVersion:
             pass
+    for version, name in sorted(candidates, reverse=True):
+        if installed and version <= Version(installed):
+            break
+        root = _verified_release(name, version)
+        if root is not None:
+            return str(version), root
     return installed or fallback, selected_root
 
 
@@ -105,14 +129,23 @@ def discard_unpublished_release(root: Path) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def publish_release(root: Path, version: str) -> None:
-    from pyruns.update_coordination import _atomic_write_json
-
-    if _verified_release(root.name, version) != root:
+def publish_isolated_release(root: Path, version: str) -> Path:
+    """Make a verified, complete install visible at its versioned path."""
+    expected = Version(version)
+    if not _RELEASE_NAME.fullmatch(root.name) or _verified_release(root.name, expected) != root:
         raise ValueError("The staged Pyruns release is unavailable.")
     if os.name != "nt":
         root.chmod(root.parent.stat().st_mode & 0o755)
-    _atomic_write_json(_release_marker(), {"directory": root.name, "version": version})
+    name = f"{_PUBLISHED_PREFIX}{expected}"
+    target = root.with_name(name)
+    try:
+        root.rename(target)
+    except OSError:
+        # A concurrent publisher of this version may already have committed,
+        # and NFS can report an error after the server executed the rename.
+        if _verified_release(name, expected) != target:
+            raise
+    return target
 
 
 def module_command(module: str, *args: str, release: Path | None = None) -> list[str]:

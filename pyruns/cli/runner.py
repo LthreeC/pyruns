@@ -396,8 +396,6 @@ def submit_cli_tasks(
     process: subprocess.Popen | None = None
     process_create_time: float | None = None
     outcome: SubmissionResult | None = None
-    outcome_runner_pid: int | None = None
-    interrupted = False
     try:
         try:
             write_submission_payload(
@@ -430,7 +428,7 @@ def submit_cli_tasks(
         previous_receipt: SubmissionReceipt | None = None
         previous_process_exited = False
         while True:
-            abort_reason = None
+            unconfirmed_reason = None
             receipt = _read_receipt(
                 receipt_file,
                 token=submission_token,
@@ -441,52 +439,33 @@ def submit_cli_tasks(
                 if observed_runner_pid is None:
                     observed_runner_pid = receipt.runner_pid
                 elif receipt.runner_pid != observed_runner_pid:
-                    abort_reason = "runner_identity_changed"
+                    unconfirmed_reason = "runner_identity_changed"
 
-            if abort_reason is None:
+            if unconfirmed_reason is None:
                 terminal_result = _terminal_result_from_receipt(receipt, token=submission_token)
                 if terminal_result is not None and receipt is not None:
-                    outcome_runner_pid = receipt.runner_pid
                     outcome = terminal_result
                     break
 
             now = time.monotonic()
             process_exited = process.poll() is not None
-            if abort_reason is None and process_exited:
+            if unconfirmed_reason is None and process_exited:
                 if process_exit_deadline is None:
                     process_exit_deadline = now + _EXITED_LAUNCHER_GRACE_SEC
                 elif now >= process_exit_deadline:
-                    abort_reason = (
+                    unconfirmed_reason = (
                         "runner_exited_before_receipt"
                         if observed_runner_pid is not None else "launcher_exited_before_receipt"
                     )
-            if abort_reason is None and now >= deadline:
-                abort_reason = "startup_timeout"
-            if abort_reason is not None:
-                if web_batch:
-                    # The HTTP wait and the detached experiment have independent
-                    # lifetimes. An unreadable receipt does not authorize a stop.
-                    logger.warning("Could not confirm web task start for runner %s (%s)",
-                                   observed_runner_pid or process.pid, abort_reason)
-                    known_receipt = receipt if receipt and receipt.runner_pid == observed_runner_pid else previous_receipt
-                    outcome = _submission_result(
-                        names, status="unresolved", claimed=known_receipt.claimed if known_receipt else (),
-                    )
-                    break
-                aborted = _abort_submission(
-                    process,
-                    process_create_time=process_create_time,
-                    receipt_file=receipt_file,
-                    abort_file=abort_file,
-                    token=submission_token,
-                    names=names,
-                    run_indices=run_indices,
-                    reason=abort_reason,
-                    expected_runner_pid=observed_runner_pid,
+            if unconfirmed_reason is None and now >= deadline:
+                unconfirmed_reason = "startup_timeout"
+            if unconfirmed_reason is not None:
+                logger.warning("Could not confirm task start for runner %s (%s)",
+                               observed_runner_pid or process.pid, unconfirmed_reason)
+                known_receipt = receipt if receipt and receipt.runner_pid == observed_runner_pid else previous_receipt
+                outcome = _submission_result(
+                    names, status="unresolved", claimed=known_receipt.claimed if known_receipt else (),
                 )
-                outcome = aborted.result
-                outcome_runner_pid = aborted.runner_pid or process.pid
-                interrupted = aborted.interrupted
                 break
             progressed = (
                 receipt != previous_receipt
@@ -507,12 +486,6 @@ def submit_cli_tasks(
             remove_control_file(payload_file)
             remove_control_file(receipt_file)
             remove_control_file(abort_file)
-        if interrupted:
-            raise SubmissionInterrupted(
-                outcome,
-                submission_token,
-                outcome_runner_pid or process.pid,
-            )
         return outcome
     except SubmissionInterrupted:
         raise

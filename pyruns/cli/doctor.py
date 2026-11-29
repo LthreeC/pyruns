@@ -37,7 +37,7 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
 
 def _storage_probe(workspace: str) -> str:
     from pyruns.utils.info_io import load_script_info, validate_workspace_directory
-    from pyruns.utils.native_lock import NativeFileGuard
+    from pyruns.utils.file_io import atomic_create_bytes
 
     validate_workspace_directory(workspace)
     if not load_script_info(workspace):
@@ -54,17 +54,10 @@ def _storage_probe(workspace: str) -> str:
         with open(replaced, "rb") as handle:
             if handle.read() != b"pyruns doctor\n":
                 raise OSError("Workspace read-back differs from the written data")
-        path = os.path.join(directory, "guard")
-        with NativeFileGuard(path, directory, label="Doctor lock", timeout_sec=0.2):
-            with_guard = NativeFileGuard(path, directory, label="Doctor lock", timeout_sec=0.2)
-            try:
-                if with_guard.try_acquire():
-                    raise OSError("Filesystem lock did not exclude a second writer")
-            finally:
-                with_guard.close()
-        with NativeFileGuard(path, directory, label="Doctor lock", timeout_sec=0.2):
-            pass
-    return f"{workspace}: read/write, atomic replace, and native file locking passed"
+        if atomic_create_bytes(replaced, b"must not overwrite"):
+            raise OSError("Publishing a new file replaced existing data")
+    return f"{workspace}: read/write, atomic replace, and no-overwrite publication passed"
+
 
 
 def diagnose(context: Any) -> dict[str, Any]:

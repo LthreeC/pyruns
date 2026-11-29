@@ -9,6 +9,7 @@ from pyruns._config import RUN_LOGS_DIR
 from pyruns.core import executor, task_manager as manager_module
 from pyruns.core.task_manager import TaskManager, TaskStateConflict
 from pyruns.utils.info_io import load_task_metadata, save_task_info, update_task_metadata
+from pyruns.utils.revision_file import RevisionFile
 
 
 @pytest.mark.parametrize("later_run", [1, 2])
@@ -170,11 +171,32 @@ def test_old_source_collector_cannot_append_to_replacement_log(tmp_path):
         "run_attempt_ids": ["replacement"],
     })
     executor._persist_run_source_state(
-        task_dir=str(task_dir), task_name="task", log_path="unused", run_index=1,
+        task_dir=str(task_dir), task_name="task", run_index=1,
         source_state="old git state", expected_attempt_id="old-task",
     )
     assert not (task_dir / RUN_LOGS_DIR / "run1.log").exists()
     assert load_task_metadata(str(task_dir))["source_states"] == [""]
+
+
+def test_source_collector_appends_once_after_retrying_metadata_edit(tmp_path, monkeypatch):
+    task_dir = str(tmp_path)
+    save_task_info(task_dir, {"name": "task", "status": "running", "run_index": 1})
+    update_task_metadata(task_dir, lambda info: info.update(notes="start revision"))
+    publish = RevisionFile._publish
+    attempts = []
+
+    def lose_once(file, head, data):
+        attempts.append(head)
+        return publish(file, head, data) if len(attempts) > 1 else False
+
+    monkeypatch.setattr(RevisionFile, "_publish", lose_once)
+    executor._persist_run_source_state(
+        task_dir=task_dir, task_name="task", run_index=1, source_state="git snapshot",
+    )
+
+    assert len(attempts) == 2
+    assert (tmp_path / RUN_LOGS_DIR / "run1.log").read_text() == "[PYRUNS] Source git snapshot\n"
+    assert load_task_metadata(task_dir)["source_states"] == ["git snapshot"]
 
 
 def test_capture_after_unstarted_rerun_cancel_keeps_cancelled_admission(monkeypatch):

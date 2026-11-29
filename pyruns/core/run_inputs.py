@@ -8,11 +8,10 @@ import tempfile
 from typing import Any
 
 from pyruns.utils.file_boundary import validate_open_file
-from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
+from pyruns.utils.file_io import atomic_create_bytes, read_bounded_bytes, regular_file_opener
 from pyruns.utils.info_io import (
     MAX_RUN_HISTORY_SLOTS,
     prepare_task_log_path,
-    task_info_lock,
     validate_task_log_path,
 )
 from pyruns.utils.text_diff import unified_text_diff
@@ -60,30 +59,18 @@ def save_run_input(
     raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
     if len(raw) > MAX_RUN_INPUT_BYTES:
         raise ValueError(f"Run input is too large (max {MAX_RUN_INPUT_BYTES} bytes)")
-    with task_info_lock(task_dir, create_dir=False):
-        if runner_id or expected_attempt_id is not None:
-            from pyruns.utils.info_io import load_task_metadata, task_attempt_matches
+    if runner_id or expected_attempt_id is not None:
+        from pyruns.utils.info_io import load_task_metadata, task_attempt_matches
 
-            info = load_task_metadata(task_dir, raise_error=True)
-            if (
-                (runner_id and (info.get("runner_id") != runner_id or info.get("run_index") != run_index))
-                or not task_attempt_matches(info, expected_attempt_id)
-            ):
-                raise RuntimeError("Task ownership changed before saving run input")
-        path = prepare_task_log_path(task_dir, filename)
-        if os.path.lexists(path):
-            raise FileExistsError(f"Run input already exists: {path}")
-        fd, temporary = tempfile.mkstemp(prefix=".input-", suffix=".tmp", dir=os.path.dirname(path))
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            prepare_task_log_path(task_dir, filename)
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.remove(temporary)
+        info = load_task_metadata(task_dir, raise_error=True)
+        if (
+            (runner_id and (info.get("runner_id") != runner_id or info.get("run_index") != run_index))
+            or not task_attempt_matches(info, expected_attempt_id)
+        ):
+            raise RuntimeError("Task ownership changed before saving run input")
+    path = prepare_task_log_path(task_dir, filename)
+    if not atomic_create_bytes(path, raw):
+        raise FileExistsError(f"Run input already exists: {path}")
 
 
 def load_run_input(task_dir: str, run_index: int) -> dict[str, Any] | None:
