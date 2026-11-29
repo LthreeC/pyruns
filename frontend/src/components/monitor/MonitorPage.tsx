@@ -74,8 +74,8 @@ import {
   resolveMonitorLineHeight,
   resolveMonitorScrollback,
 } from '@/utils/monitorSettings'
-import { configureReadOnlyTerminalInput } from '@/utils/monitorAccessibility'
-import { compactTerminalHistory, createTerminalLogWriter } from '@/utils/monitorTerminal'
+import { boundTerminalAnnouncements, configureReadOnlyTerminalInput } from '@/utils/monitorAccessibility'
+import { compactTerminalHistory, createTerminalLogWriter, TERMINAL_WRITE_CHARS } from '@/utils/monitorTerminal'
 import {
   shouldDecorateTerminalSearch,
   TERMINAL_SEARCH_DEBOUNCE_MS,
@@ -95,6 +95,8 @@ type TerminalFrame = {
   identity: string
   text: string
   placeholder: boolean
+  recentOnly: boolean
+  completeOffset: number | null
   logTextVersion: number
   logTextEnd: number
 }
@@ -238,8 +240,8 @@ export default function MonitorPage() {
   const workspaceEpoch = useWorkspaceStore(state => state.workspaceEpoch)
   const pageVisible = usePageVisible()
   const {
-    selectedTaskName, logContent, logTextVersion, logTextEnd, logOffset, logIdentity, logRevision, availableLogs, requestedLog, selectedLog,
-    logTailTruncated, logTailByteLimited, logTailExpanded, loading, exportIds, logMatch, logError, logGeneration,
+    selectedTaskName, logContent, logTextVersion, logTextEnd, logLastAppend, logOffset, logIdentity, logRevision, availableLogs, requestedLog, selectedLog,
+    logTailTruncated, logTailByteLimited, logTailExpanded, logHistory, loading, exportIds, logMatch, logError, logGeneration,
     selectTask, selectLogFile, toggleExport, setExportSelected, clearExport,
   } = useMonitorStore()
 
@@ -839,12 +841,23 @@ export default function MonitorPage() {
     term.loadAddon(fitAddon)
     term.loadAddon(searchAddon)
 
-    const writer = createTerminalLogWriter((text, done) => term.write(text, done))
+    let stopObserving: (() => void) | undefined
+    const writer = createTerminalLogWriter((text, done) => {
+      if (term.options.screenReaderMode && term.element) stopObserving ??= boundTerminalAnnouncements(term.element)
+      term.write(text, done)
+    }, replaying => {
+      // Historic redraws can contain millions of characters but no line feeds.
+      // Expose the finished rows and announce subsequent live output normally.
+      stopObserving?.()
+      stopObserving = undefined
+      term.options.screenReaderMode = !replaying
+    })
     return {
       key, term, fit: fitAddon, search: searchAddon, writer, frame: null,
       dispose() {
         searchResultsDisposable.dispose()
         writer.dispose()
+        stopObserving?.()
         term.dispose()
       },
     }
@@ -929,6 +942,7 @@ export default function MonitorPage() {
       }
     }
 
+    fitTerminal()
     const observer = new ResizeObserver(fitTerminal)
     observer.observe(container)
     return () => observer.disconnect()
@@ -948,23 +962,49 @@ export default function MonitorPage() {
     }
 
     const previous = view.frame
-    const nextChunk = previous?.key === renderKey
-      ? monitorLogAppendDelta(previous, { logContent, logTextVersion, logTextEnd })
-      : null
+    let nextChunk = null
+    if (previous?.key === renderKey) {
+      nextChunk = monitorLogAppendDelta(previous, { logContent, logTextVersion, logTextEnd, logLastAppend })
+    } else if (previous && !logMatch && !previous.placeholder && previous.file === selectedLog &&
+        logIdentity && previous.identity === logIdentity && !logTailTruncated &&
+        previous.completeOffset !== null && logOffset > previous.completeOffset) {
+      // A revalidated full preview can extend the cached screen in place.
+      // Compare its actual prefix so a rewrite or a rolling tail still repaints.
+      const added = logContent.length - previous.text.length
+      if (added > 0 && added <= TERMINAL_WRITE_CHARS && logContent.startsWith(previous.text)) {
+        nextChunk = logContent.slice(previous.text.length)
+      }
+    }
     if (nextChunk !== null && writer.queuedChars + nextChunk.length <= MAX_MONITOR_LOG_CHARS) {
       writer.append(nextChunk)
     } else if (!previous || logMatch || previous.file !== selectedLog || previous.identity !== logIdentity ||
                previous.placeholder !== shouldShowNoLogPlaceholder || previous.text !== logContent) {
       // An unchanged, revalidated view keeps its xterm buffer and selection.
       const preview = logMatch ? logContent : compactTerminalHistory(logContent, view.term.cols)
+      const buffer = view.term.buffer.active
+      const rowsFromEnd = previous?.recentOnly && previous.key === renderKey && previous.identity === logIdentity &&
+        buffer.viewportY < buffer.baseY ? buffer.length - buffer.viewportY : 0
       writer.replace(preview || (
         shouldShowNoLogPlaceholder ? '\x1b[2m  < NO LOG >\x1b[0m\r\n' : ''
       ))
+      if (rowsFromEnd > 0) writer.whenIdle(() => {
+        if (activeView.current !== view) return
+        // Removing the history notice can add screen rows. xterm synchronizes
+        // its scrollable viewport on the next render after fitting the buffer.
+        view.fit.fit()
+        window.requestAnimationFrame(() => {
+          if (activeView.current === view && view.frame?.key === renderKey && view.frame.logTextVersion === logTextVersion) {
+            view.term.scrollToLine(view.term.buffer.active.length - rowsFromEnd)
+          }
+        })
+      })
     }
 
     view.frame = { key: renderKey, file: selectedLog, identity: logIdentity, text: logContent,
-      placeholder: shouldShowNoLogPlaceholder, logTextVersion, logTextEnd }
-  }, [renderKey, viewKey, loading, logError, selectedLog, logIdentity, logContent, logTextVersion, logTextEnd, shouldShowNoLogPlaceholder, logMatch])
+      completeOffset: !logTailTruncated && logTextEnd === logContent.length ? logOffset : null,
+      placeholder: shouldShowNoLogPlaceholder, recentOnly: logHistory !== 'ready', logTextVersion, logTextEnd }
+  }, [renderKey, viewKey, loading, logError, selectedLog, logIdentity, logContent, logOffset, logTailTruncated,
+    logTextVersion, logTextEnd, logLastAppend, logHistory, shouldShowNoLogPlaceholder, logMatch])
 
   useEffect(() => {
     const term = xtermRef.current
@@ -1269,6 +1309,7 @@ export default function MonitorPage() {
         logTailTruncated: false,
         logTailByteLimited: false,
         logTailExpanded: false,
+        logHistory: 'ready',
         availableLogs: state.availableLogs.includes(messageLog)
           ? state.availableLogs
           : [messageLog, ...state.availableLogs],
@@ -1304,6 +1345,7 @@ export default function MonitorPage() {
               logRevision: message.log_revision || '',
               logTailTruncated: Boolean(message.tail_truncated),
               logTailByteLimited: Boolean(message.tail_byte_limited),
+              logHistory: 'ready',
             }
           : state
       ))
@@ -1480,6 +1522,7 @@ export default function MonitorPage() {
               selectedLog: state.selectedLog || logs.selected_log,
               logTailTruncated: shouldReplaceContent ? Boolean(logs.tail_truncated) : state.logTailTruncated,
               logTailByteLimited: shouldReplaceContent ? Boolean(logs.tail_byte_limited) : state.logTailByteLimited,
+              logHistory: shouldReplaceContent ? 'ready' : state.logHistory,
             }
           : state
       ))
@@ -2113,11 +2156,13 @@ export default function MonitorPage() {
             className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface-raised px-3 py-1.5 text-xs text-txt-secondary"
           >
             <span>
-              {logTailByteLimited ? t('Showing the end of a large log.') : t('Showing up to {{lines}} recent log lines.', {
+              {logHistory === 'loading' ? t('Loading earlier output…') :
+                logTailByteLimited ? t('Showing the end of a large log.') : t('Showing up to {{lines}} recent log lines.', {
                 lines: monitorPreviewTailLines(monitorScrollback, logTailExpanded).toLocaleString(),
               })}
             </span>
-            {selectedLog && !logTailByteLimited && !logTailExpanded && monitorScrollback > MONITOR_INITIAL_TAIL_LINES && (
+            {selectedLog && (logHistory === 'partial' ||
+              (logHistory === 'ready' && !logTailByteLimited && !logTailExpanded && monitorScrollback > MONITOR_INITIAL_TAIL_LINES)) && (
               <button type="button" className="touch-target shrink-0 font-medium text-accent hover:underline"
                 onClick={() => {
                   handleSelectLogFile(selectedLog, true)

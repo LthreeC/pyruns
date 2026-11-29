@@ -7,12 +7,15 @@ Data-loading utilities (load_record_data, get_log_options) live in
 import io
 import csv
 import json
-from typing import Dict, Any, List
+from typing import TYPE_CHECKING, Dict, Any, List
 
 # Imported for internal use
 from pyruns.utils.info_io import load_task_metadata, run_history_status, run_slot_count
+from pyruns.utils.run_result import recover_run_result
 from pyruns.utils import get_now_str
 
+if TYPE_CHECKING:
+    from pyruns.core.task_manager import TaskManager
 
 _LIFECYCLE_COLUMNS = {
     "name",
@@ -40,18 +43,22 @@ def _build_export_rows(
     tasks: List[Dict[str, Any]],
     *,
     statuses: set[str] | None = None,
+    manager: "TaskManager | None" = None,
 ) -> List[Dict[str, Any]]:
     """Return one export row per task run, including runs without monitor data."""
 
     all_rows: List[Dict[str, Any]] = []
     for task in tasks:
-        all_rows.extend(run_export_rows(task.get("name", ""), load_export_metadata(task), statuses=statuses))
+        all_rows.extend(run_export_rows(task.get("name", ""), load_export_metadata(task, manager), statuses=statuses))
     return all_rows
 
 
-def load_export_metadata(task: Dict[str, Any]) -> Dict[str, Any]:
+def load_export_metadata(task: Dict[str, Any], manager: "TaskManager | None" = None) -> Dict[str, Any]:
     try:
-        return load_task_metadata(task["dir"], raise_error=True)
+        info = load_task_metadata(task["dir"], raise_error=True)
+        if manager is not None:
+            return manager.observe_task_info(task["name"], task["dir"], info)
+        return recover_run_result(task["dir"], info, read_only=True)[0]
     except (OSError, ValueError) as exc:
         raise ValueError(f"Cannot export task '{task.get('name', '')}': could not read task metadata ({exc})") from exc
 
@@ -101,6 +108,7 @@ def build_export_csv(
     tasks: List[Dict[str, Any]],
     *,
     statuses: set[str] | None = None,
+    manager: "TaskManager | None" = None,
 ) -> str:
     """Build CSV string — one row per task per run.
 
@@ -108,7 +116,7 @@ def build_export_csv(
              exit_code, pid,
              plus any monitor data keys.
     """
-    all_rows = _build_export_rows(tasks, statuses=statuses)
+    all_rows = _build_export_rows(tasks, statuses=statuses, manager=manager)
 
     if not all_rows:
         return ""
@@ -160,10 +168,11 @@ def build_export_json(
     tasks: List[Dict[str, Any]],
     *,
     statuses: set[str] | None = None,
+    manager: "TaskManager | None" = None,
 ) -> str:
     """Build JSON with the same one-row-per-run semantics as CSV export."""
 
-    rows = _build_export_rows(tasks, statuses=statuses)
+    rows = _build_export_rows(tasks, statuses=statuses, manager=manager)
     try:
         return json.dumps(
             rows,

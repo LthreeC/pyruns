@@ -17,6 +17,7 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -348,19 +349,21 @@ def _task_manager(
     *,
     lazy_scan: bool | None = False,
     reconcile_unowned_running: bool = True,
+    read_only_refresh: bool = False,
 ) -> Iterator[TaskManager]:
     tasks_dir = os.path.join(workspace, TASKS_DIR)
     try:
         validate_workspace_directory(workspace)
         validate_tasks_root(tasks_dir)
-        os.makedirs(tasks_dir, exist_ok=True)
-        validate_workspace_directory(workspace)
-        validate_tasks_root(tasks_dir)
+        if not read_only_refresh and not os.path.isdir(tasks_dir):
+            os.makedirs(tasks_dir, exist_ok=True)
+            validate_tasks_root(tasks_dir)
     except (OSError, ValueError) as exc:
         raise CliError(f"unsafe workspace path: {exc}") from exc
     os.environ[ENV_KEY_ROOT] = workspace
     os.environ[ENV_KEY_CLI_TERMINAL_RUNTIME] = "1"
-    ensure_settings_file(workspace)
+    if not read_only_refresh:
+        ensure_settings_file(workspace)
     load_settings(workspace)
     configure_project_root_logger(force=True)
     manager = TaskManager(
@@ -368,6 +371,7 @@ def _task_manager(
         lazy_scan=lazy_scan,
         owns_task_lifecycle=False,
         reconcile_unowned_running=reconcile_unowned_running,
+        read_only_refresh=read_only_refresh,
     )
     try:
         yield manager
@@ -601,7 +605,7 @@ def _task_record(
         if info_snapshot is not None
         else ((load_task_info(task_dir, raise_error=True) if detailed else load_task_metadata(task_dir)) or {})
     )
-    if detailed and info.get("status") == "running":
+    if detailed and info_snapshot is None and info.get("status") == "running":
         info, _ = recover_run_result(task_dir, info, read_only=True)
     status = str(info.get("status", task.get("status", "pending")) or "pending")
     kind = str(info.get("task_kind", task.get("task_kind", "config")) or "config")
@@ -908,6 +912,7 @@ def _capture_task_run_identity(task: dict[str, Any]) -> _TaskRunIdentity:
 def _bound_task_record(
     task: dict[str, Any],
     identity: _TaskRunIdentity,
+    manager: TaskManager | None = None,
 ) -> dict[str, Any]:
     """Read only the run captured when the command began."""
 
@@ -916,7 +921,9 @@ def _bound_task_record(
     name = str(task.get("name", "") or "")
     if not info:
         raise CliError(f"cannot read task state: {name}")
-    if info.get("status") == "running":
+    if manager is not None:
+        info = manager.observe_task_info(name, task_dir, info)
+    elif info.get("status") == "running":
         info, _ = recover_run_result(task_dir, info, read_only=True)
 
     observed_attempt = read_run_attempt_id(info, identity.run_index) or str(info.get("_attempt_id", "") or "")
@@ -1003,18 +1010,20 @@ def _wait_for_task_records(
     *,
     timeout: float = 0.0,
     require_started: bool = False,
+    manager: TaskManager | None = None,
 ) -> list[dict[str, Any]]:
     deadline = time.monotonic() + timeout if timeout > 0 else None
     remaining = list(tasks)
     results: dict[str, dict[str, Any]] = {}
     previous_statuses: dict[str, str] = {}
+    read_record = partial(_bound_task_record, manager=manager) if manager is not None else _bound_task_record
     interval = 0.1
     while True:
         pending = []
         progressed = False
         for task in remaining:
             name = str(task["name"])
-            record = _bound_task_record(task, identities[name])
+            record = read_record(task, identities[name])
             results[name] = record
             status = str(record["status"])
             if require_started and status == "pending":
@@ -1179,6 +1188,7 @@ def _follow_task(
     identity: _TaskRunIdentity,
     initial_queue_offset: int = 0,
     tail: int | None = None,
+    manager: TaskManager | None = None,
 ) -> dict[str, Any]:
     progress = _QueueProgressOutput() if sys.stdout.isatty() else None
     first_read = True
@@ -1201,7 +1211,7 @@ def _follow_task(
         return _write_available_log(path, position)
 
     try:
-        return _follow_task_logs(task, identity, initial_queue_offset, write_log)
+        return _follow_task_logs(task, identity, initial_queue_offset, write_log, manager)
     finally:
         if progress is not None:
             progress.finish()
@@ -1212,15 +1222,17 @@ def _follow_task_logs(
     identity: _TaskRunIdentity,
     initial_queue_offset: int,
     write_log: Callable[[str, int], int],
+    manager: TaskManager | None = None,
 ) -> dict[str, Any]:
     current_path = ""
     offset = 0
     poll_interval = 0.1
     previous_status: str | None = None
+    read_record = partial(_bound_task_record, manager=manager) if manager is not None else _bound_task_record
     while True:
         previous_path = current_path
         previous_offset = offset
-        latest_record = _bound_task_record(task, identity)
+        latest_record = read_record(task, identity)
         if latest_record["status"] != "queued":
             reference = _resolve_log_reference(
                 task,
@@ -2066,7 +2078,8 @@ def cmd_show(context: Any, args: Any, manager: TaskManager) -> int:
         raise CliUsageError("TASK@RUN cannot be combined with --run")
     selected_run = reference_run if reference_run is not None else args.run
     # Only the JSON representation includes the recorded metric curves.
-    info = None if context.json_output else load_task_metadata(task["dir"], raise_error=True)
+    info = (load_task_info if context.json_output else load_task_metadata)(task["dir"], raise_error=True)
+    info = manager.observe_task_info(task["name"], task["dir"], info)
     record = _task_record(task, detailed=True, selected_run=selected_run, info_snapshot=info)
     if context.json_output:
         _json_dump(record)
@@ -2208,7 +2221,7 @@ def cmd_log(context: Any, args: Any, manager: TaskManager) -> int:
         return 0
 
     assert identity is not None
-    record = _follow_task(task, identity=identity, **({"tail": args.tail} if args.tail is not None else {}))
+    record = _follow_task(task, identity=identity, tail=args.tail, manager=manager)
     return 0 if record["status"] == "completed" else 1
 
 
@@ -2225,6 +2238,7 @@ def cmd_wait(context: Any, args: Any, manager: TaskManager) -> int:
         tasks,
         identities,
         timeout=float(args.timeout),
+        manager=manager,
     )
     _print_task_result(context, records)
     return 0 if all(record["status"] == "completed" for record in records) else 1
@@ -2546,9 +2560,9 @@ def cmd_export(args: Any, manager: TaskManager) -> int:
         tasks = _refresh_tasks(manager)
     statuses = set(args.status or [])
     content = (
-        build_export_json(tasks, statuses=statuses or None)
+        build_export_json(tasks, statuses=statuses or None, manager=manager)
         if export_format == "json"
-        else build_export_csv(tasks, statuses=statuses or None)
+        else build_export_csv(tasks, statuses=statuses or None, manager=manager)
     )
     if not content:
         content = "[]" if export_format == "json" else ""
@@ -2796,9 +2810,7 @@ def cmd_ui(context: Any, args: Any) -> int:
         project_root = project_root or _normalized_path(
             os.path.join(os.getcwd(), DEFAULT_ROOT_NAME)
         )
-        workspace = _normalized_path(bootstrap_shell_workspace(project_root))
-        os.environ[ENV_KEY_ROOT] = workspace
-        mark_workspace_active(workspace)
+        bootstrap_shell_workspace(project_root)
         return _launch_ui(
             start_path="/",
             port=args.port,
@@ -2806,14 +2818,13 @@ def cmd_ui(context: Any, args: Any) -> int:
         )
     if is_script:
         try:
-            bootstrap_workspace(target, args.config)
+            bootstrap_workspace(target, args.config, preserve_default=not args.config)
         except (FileNotFoundError, ValueError) as exc:
             raise CliError(str(exc)) from exc
         return _launch_ui(start_path="/", port=args.port, open_browser=open_browser)
 
     if target:
         workspace = _resolve_workspace_selector(target, project_root)
-        os.environ[ENV_KEY_ROOT] = workspace
         mark_workspace_active(workspace)
         return _launch_ui(start_path="/", port=args.port, open_browser=open_browser)
 
@@ -2822,8 +2833,9 @@ def cmd_ui(context: Any, args: Any) -> int:
     )
     try:
         validate_workspace_directory(project_root)
-        os.makedirs(project_root, exist_ok=True)
-        validate_workspace_directory(project_root)
+        if not os.path.isdir(project_root):
+            os.makedirs(project_root, exist_ok=True)
+            validate_workspace_directory(project_root)
     except (OSError, ValueError) as exc:
         raise CliError(f"unsafe project path: {exc}") from exc
     os.environ[ENV_KEY_ROOT] = project_root
@@ -2934,6 +2946,7 @@ def dispatch(context: Any, args: Any) -> int:
         # performs the ownership check and reconciles an expired local runner so
         # it can return the expected cancellation result.
         reconcile_unowned_running=handler != "stop",
+        read_only_refresh=handler in {"ls", "status", "show", "log", "diff", "wait", "export"},
     ) as manager:
         if handler == "add":
             return cmd_add(context, args, manager, workspace)

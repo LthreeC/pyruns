@@ -135,6 +135,21 @@ def test_auxiliary_lock_preserves_legacy_and_foreign_domains(tmp_path, kind, pro
     assert lock_path.read_bytes() == content
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX peer guard domain")
+def test_settings_write_recovers_compatible_remote_owner(tmp_path):
+    import hashlib
+
+    lock_path, acquire, release = _auxiliary_lock("settings", tmp_path)
+    owner = json.loads(settings._settings_lock_owner_bytes())
+    owner["host"] = "peer-node"
+    domain = "\0".join((os.name, sys.platform, owner["host"], "")).encode()
+    owner["lock_protocol"] = "guard-v2:" + hashlib.blake2b(domain, digest_size=16).hexdigest()
+    lock_path.write_bytes(json.dumps(owner).encode())
+    lock = acquire()
+    release(*lock)
+    assert not lock_path.exists()
+
+
 @pytest.mark.parametrize("phase,error", [
     ("acquire", KeyboardInterrupt), ("mark", KeyboardInterrupt), ("unlink", KeyboardInterrupt),
 ])

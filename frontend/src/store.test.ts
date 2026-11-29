@@ -43,12 +43,13 @@ function workspace(runRoot: string) {
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>(next => { resolve = next })
-  return { promise, resolve }
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((next, fail) => { resolve = next; reject = fail })
+  return { promise, resolve, reject }
 }
 
 describe('monitor log text coordinates', () => {
-  const empty = { logContent: '', logTextVersion: 0, logTextEnd: 0 }
+  const empty = { logContent: '', logTextVersion: 0, logTextEnd: 0, logLineBreaks: 0, logLastAppend: '' }
 
   it('retains visible output when terminal history is disabled', () => {
     const text = 'visible output\n'
@@ -76,6 +77,22 @@ describe('monitor log text coordinates', () => {
     expect(next.logContent).toHaveLength(4 * 1024 * 1024)
     expect(monitorLogAppendDelta(previous, next)).toBe(chunks.join(''))
     expect(next.logTextEnd - previous.logTextEnd).toBe(chunks.join('').length)
+  })
+
+  it('matches newline and character bounds across split writes, including a changed scrollback', () => {
+    const base = replaceMonitorLogContent(empty, 'start\n\n' + 'x'.repeat(4 * 1024 * 1024 - 12))
+    let expected = base.logContent
+    let state = base
+    for (const limit of [3, 1, 0, 5]) {
+      useWorkspaceStore.setState({ workspace: { ...workspace('trim'), settings: { monitor_scrollback: limit } } })
+      for (const chunk of ['A', '\r', '\n', '中😀\n', '\n', 'next\nlast', '\rprogress', '\n\n']) {
+        expected = trimMonitorLogContent(expected + chunk, limit)
+        state = appendMonitorLogContent(state, chunk)
+        expect(state.logContent).toBe(expected)
+        expect(state.logLineBreaks).toBe(expected.split('\n').length - 1)
+      }
+    }
+    useWorkspaceStore.setState({ workspace: null })
   })
 
   it('deduplicates lifecycle frames within a batch while retaining ordinary repeated lines', () => {
@@ -223,6 +240,42 @@ describe('workspace-scoped stores', () => {
       vi.useRealTimers()
     }
   })
+
+  it.each(['same snapshot', 'overlap', 'failed', 'switched', 'rotated'])(
+    'preserves readable live output while fetching older history: %s', async outcome => {
+      useWorkspaceStore.getState().setWorkspace(workspace('A'))
+      const older = deferred<any>()
+      const recent = { task_name: 'alpha', selected_log: 'run1.log', available_logs: ['run1.log'],
+        content: 'recent\n', offset: 65537, log_identity: 'inode', log_revision: 'original',
+        tail_truncated: true, tail_byte_limited: true }
+      vi.mocked(api.getTaskLogs).mockImplementationOnce((_name, _options, _signal, onRecent) => {
+        onRecent!(recent)
+        return older.promise
+      })
+      const pending = useMonitorStore.getState().selectTask('alpha')
+      expect(useMonitorStore.getState()).toMatchObject({ loading: false, logHistory: 'loading', logContent: recent.content })
+      const live = '追加😀\n'
+      useMonitorStore.setState(state => ({ ...appendMonitorLogContent(state, live),
+        logOffset: 65548, logRevision: 'advanced' }))
+      if (outcome === 'switched') {
+        vi.mocked(api.getTaskLogs).mockResolvedValueOnce({ ...recent, content: 'next task' })
+        await useMonitorStore.getState().selectTask('beta')
+      } else if (outcome === 'rotated') {
+        useMonitorStore.setState(state => ({ ...replaceMonitorLogContent(state, 'new file'), logIdentity: 'replacement',
+          logOffset: 8, logHistory: 'ready' }))
+      }
+      if (outcome === 'failed') older.reject(new Error('connection closed'))
+      else older.resolve({ ...recent, content: 'earlier\nrecent\n', tail_byte_limited: false,
+        ...(outcome === 'overlap' ? { offset: 65540, log_revision: 'intervening' } : {}) })
+      await pending
+      const state = useMonitorStore.getState()
+      if (outcome === 'switched') expect(state.logContent).toBe('next task')
+      else if (outcome === 'rotated') expect(state.logContent).toBe('new file')
+      else expect(state).toMatchObject({ logContent: (outcome === 'same snapshot' ? 'earlier\n' : '') + recent.content + live,
+        logOffset: 65548, logRevision: 'advanced', logError: '', loading: false,
+        logHistory: outcome === 'same snapshot' ? 'ready' : 'partial' })
+    },
+  )
 
   it('ignores a task response from the workspace that was replaced', async () => {
     useWorkspaceStore.getState().setWorkspace(workspace('A'))

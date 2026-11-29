@@ -18,7 +18,7 @@ import time
 import webbrowser
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Awaitable, Literal, TYPE_CHECKING, TypeVar
+from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Literal, TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import uvicorn
@@ -56,6 +56,7 @@ from pyruns.web.runtime import (
     TaskNotesConflictError,
     WorkspaceChangedError,
     expected_workspace,
+    workspace_open_deadline,
 )
 from pyruns.web.self_update import (
     ActiveTasksError,
@@ -105,6 +106,7 @@ MONITOR_LOG_CACHE_SIZE = 800
 MAX_TASK_NOTES_CHARS = 1_000_000
 MAX_ENVIRONMENT_ITEMS = 1_024
 MAX_UI_WORKERS = 32
+WORKSPACE_OPEN_TIMEOUT_SEC = 15.0
 MAX_QUERY_CHARS = 2_048
 MAX_PATH_CHARS = 32_768
 MAX_LOG_TAIL_LINES = MAX_MONITOR_SCROLLBACK
@@ -161,7 +163,8 @@ async def _acquire_task_event_context(runtime: PyrunsRuntime, workspace_root: st
         asyncio.to_thread(runtime.get_task_event_stream_context, **({"workspace_root": workspace_root} if workspace_root is not None else {}))
     )
     if cancelled:
-        await _finish_stream_work(asyncio.to_thread(runtime.release_task_event_stream_context, *context))
+        root, manager = context
+        await _finish_stream_work(asyncio.to_thread(runtime.release_task_event_stream_context, root, manager))
         raise asyncio.CancelledError
     return context
 
@@ -942,23 +945,33 @@ def create_app(
     def include_workspace_templates(request: Request) -> bool:
         return request.headers.get("X-Pyruns-Include-Templates") != "false"
 
+    async def open_workspace(request: Request, operation: Callable, *args: str | None) -> dict[str, Any]:
+        binding = workspace_open_deadline.set(time.monotonic() + WORKSPACE_OPEN_TIMEOUT_SEC)
+        try:
+            return await asyncio.wait_for(
+                run_in_threadpool(operation, *args, include_templates=include_workspace_templates(request)),
+                timeout=WORKSPACE_OPEN_TIMEOUT_SEC,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise HTTPException(504, "Opening the workspace timed out. Retry or choose another directory.") from exc
+        except BlockingIOError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            workspace_open_deadline.reset(binding)
+
     @app.get("/api/workspace")
     def get_workspace(request: Request) -> dict[str, Any]:
         return get_runtime().get_workspace_info(include_templates=include_workspace_templates(request))
 
     @app.post("/api/workspace/run-root")
-    def set_run_root(payload: RunRootRequest, request: Request) -> dict[str, Any]:
-        try:
-            return get_runtime().change_run_root(payload.path, include_templates=include_workspace_templates(request))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async def set_run_root(payload: RunRootRequest, request: Request) -> dict[str, Any]:
+        return await open_workspace(request, get_runtime().change_run_root, payload.path)
 
     @app.post("/api/workspace/shell")
-    def open_shell_workspace(request: Request) -> dict[str, Any]:
-        try:
-            return get_runtime().open_shell_workspace(include_templates=include_workspace_templates(request))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async def open_shell_workspace(request: Request) -> dict[str, Any]:
+        return await open_workspace(request, get_runtime().open_shell_workspace)
 
     @app.get("/api/runtime")
     def get_runtime_info(refresh_providers: bool = Query(True)) -> dict[str, Any]:
@@ -1067,22 +1080,17 @@ def create_app(
         return get_runtime().validate_launcher_path(kind, path, script)
 
     @app.post("/api/launcher/open")
-    def open_launcher_workspace(payload: LauncherOpenRequest, request: Request) -> dict[str, Any]:
-        try:
-            return get_runtime().open_launcher_workspace(
-                payload.script_path,
-                payload.config_path,
-                include_templates=include_workspace_templates(request),
-            )
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async def open_launcher_workspace(payload: LauncherOpenRequest, request: Request) -> dict[str, Any]:
+        return await open_workspace(request, get_runtime().open_launcher_workspace, payload.script_path, payload.config_path)
 
     @app.post("/api/launcher/pick-script")
-    def pick_launcher_script(request: Request) -> dict[str, Any]:
+    async def pick_launcher_script(request: Request) -> dict[str, Any]:
+        runtime = get_runtime()
         try:
-            return get_runtime().pick_and_open_launcher_workspace(include_templates=include_workspace_templates(request))
-        except (FileNotFoundError, ValueError) as exc:
+            selection = await run_in_threadpool(runtime.pick_launcher_script_path)
+        except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await open_workspace(request, runtime.open_launcher_workspace, selection["script_path"])
 
     @app.post("/api/launcher/pick-script-path")
     def pick_launcher_script_path() -> dict[str, Any]:
@@ -1099,18 +1107,17 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/launcher/pick-shell-root")
-    def pick_launcher_shell_root(request: Request) -> dict[str, Any]:
+    async def pick_launcher_shell_root(request: Request) -> dict[str, Any]:
+        runtime = get_runtime()
         try:
-            return get_runtime().pick_and_open_shell_workspace(include_templates=include_workspace_templates(request))
-        except ValueError as exc:
+            path = await run_in_threadpool(runtime.pick_launcher_shell_path)
+        except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await open_workspace(request, runtime.open_shell_workspace_at, path)
 
     @app.post("/api/launcher/open-shell-root")
-    def open_launcher_shell_root(payload: ShellRootOpenRequest, request: Request) -> dict[str, Any]:
-        try:
-            return get_runtime().open_shell_workspace_at(payload.path, include_templates=include_workspace_templates(request))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async def open_launcher_shell_root(payload: ShellRootOpenRequest, request: Request) -> dict[str, Any]:
+        return await open_workspace(request, get_runtime().open_shell_workspace_at, payload.path)
 
     @app.get("/api/tasks", response_model=dict[str, Any])
     async def get_tasks(
@@ -1457,7 +1464,7 @@ def create_app(
         # Large terminal redraws compress well. Encode only interactive history
         # misses in this sync endpoint's worker thread, never in the live writer.
         if (known_preview is not None and offset is None and tail_lines is not None
-                and len(logs["content"]) >= 64 * 1024
+                and len(logs["content"]) >= 8 * 1024
                 and "gzip" in request.headers.get("accept-encoding", "").lower().replace(" ", "").split(",")):
             return Response(
                 gzip.compress(JSONResponse(logs).body, compresslevel=1, mtime=0),

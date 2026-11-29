@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -353,8 +354,13 @@ class UiUpdateCoordinator:
         elif not self._shared_probe_lock.acquire(timeout=SHARED_PROBE_WAIT_SECONDS):
             raise UpdateCoordinationError(SHARED_COORDINATION_PENDING)
         try:
-            with store.locked():
+            if observe:
+                # request.json is atomically replaced. Browsing and heartbeats
+                # need only its published contents, even on shared storage.
                 yield store
+            else:
+                with store.locked():
+                    yield store
         finally:
             if observe:
                 self._shared_probe_at = None
@@ -366,15 +372,17 @@ class UiUpdateCoordinator:
             with self._locked_store(observe=True):
                 if self._stop.is_set():
                     return
-                request = store.active_request_locked(recover=True)
+                # Publish our private record first so an installer racing this
+                # read sees us, or we see its already-published request.
+                self._write_instance(phase="serving", active_count=active_count, restart_active_count=restart_active_count)
+                request = store.active_request_locked(recover=False)
                 if store.request_is_isolated(request):
                     request = None
-                self._write_instance(
-                    phase="draining" if request is not None else "serving",
-                    active_count=active_count,
-                    restart_active_count=restart_active_count,
-                    request_id=str((request or {}).get("request_id") or ""),
-                )
+                if request is not None:
+                    self._write_instance(
+                        phase="draining", active_count=active_count, restart_active_count=restart_active_count,
+                        request_id=str(request.get("request_id") or ""),
+                    )
         except (OSError, UpdateCoordinationError, ValueError) as exc:
             self._coordination_error = str(exc) or "Shared Pyruns update coordination is unavailable."
             if isinstance(exc, OSError) and _coordination_write_is_denied(exc):
@@ -808,7 +816,15 @@ class UiUpdateCoordinator:
         with self._locked_store(observe=True) as store:
             if self._stop.is_set():
                 return
-            current = store.current_request_locked()
+            current = store.read_request_locked()
+        if current is not None and store.request_is_stale(current):
+            # An interface already participating in a stale operation must
+            # confirm recovery under the writer lock before admitting work.
+            if observed[0] and observed[1] == current.get("request_id"):
+                with self._locked_store() as store:
+                    current = store.current_request_locked()
+            else:
+                current = None
         with self._lock:
             # The snapshot cannot overwrite an operation accepted during I/O.
             if self._stop.is_set() or observed != (self._requested, self._request_id):
@@ -1048,6 +1064,20 @@ def _replace_current_process(command: list[str], environment: dict[str, str]) ->
         except OSError as exc:
             raise RuntimeError(f"Could not start the replacement Pyruns process: {exc}") from exc
         raise SystemExit(exit_code)
+    if any(t.name in {"pyruns-update-monitor", "pyruns-installed-version"} for t in threading.enumerate()):
+        # Linux exec waits for every old thread. A monitor still alive after
+        # shutdown's bounded join may be inside an uninterruptible NFS call.
+        with subprocess.Popen(command, env=environment, start_new_session=True) as child:
+            def forward(signum, _frame):
+                child.send_signal(signum)
+
+            previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+            try:
+                result = child.wait()
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+        raise SystemExit(result if result >= 0 else 128 - result)
     os.execve(sys.executable, command, environment)
 
 

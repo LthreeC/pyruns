@@ -1855,10 +1855,10 @@ def test_parse_main_options_handles_browser_flags_and_invalid_ports(capsys):
         ("get", "/api/launcher/workspaces", None, {"script": "missing.py"}, {"list_launcher_workspaces": FileNotFoundError("script missing")}, 400, "script missing"),
         ("post", "/api/launcher/open", {"script_path": "missing.py"}, None, {"open_launcher_workspace": FileNotFoundError("script missing")}, 400, "script missing"),
         ("post", "/api/launcher/open", {"script_path": "train.py", "config_path": "bad.yaml"}, None, {"open_launcher_workspace": ValueError("bad launcher config")}, 400, "bad launcher config"),
-        ("post", "/api/launcher/pick-script", None, None, {"pick_and_open_launcher_workspace": ValueError("cancelled")}, 400, "cancelled"),
+        ("post", "/api/launcher/pick-script", None, None, {"pick_launcher_script_path": ValueError("cancelled")}, 400, "cancelled"),
         ("post", "/api/launcher/pick-script-path", None, None, {"pick_launcher_script_path": FileNotFoundError("picker unavailable")}, 400, "picker unavailable"),
         ("post", "/api/launcher/pick-config-path", {"script_path": "train.py"}, None, {"pick_launcher_config_path": ValueError("no config")}, 400, "no config"),
-        ("post", "/api/launcher/pick-shell-root", None, None, {"pick_and_open_shell_workspace": ValueError("no shell root")}, 400, "no shell root"),
+        ("post", "/api/launcher/pick-shell-root", None, None, {"pick_launcher_shell_path": ValueError("no shell root")}, 400, "no shell root"),
         ("post", "/api/launcher/open-shell-root", {"path": "missing"}, None, {"open_shell_workspace_at": ValueError("missing dir")}, 400, "missing dir"),
         ("post", "/api/tasks/reorder", {"items": [{"name": "ghost"}]}, None, {"reorder_tasks": KeyError("ghost")}, 404, "Task 'ghost' not found"),
         ("post", "/api/tasks/reorder", {"items": []}, None, {"reorder_tasks": ValueError("empty order")}, 400, "empty order"),
@@ -2848,10 +2848,11 @@ def test_runtime_update_rejects_invalid_global_env_text(tmp_path, monkeypatch):
 
 def test_runtime_update_validates_whole_payload_before_atomic_save(tmp_path, monkeypatch):
     workspace = _make_workspace(tmp_path, "main")
+    settings_path = workspace.parent / "_pyruns_settings.yaml"
+    settings_path.write_text("conda_env: original\n", encoding="utf-8")
     runtime = _build_runtime(workspace)
     monkeypatch.setattr(runtime, "list_conda_envs", _unavailable_conda_envs)
     client = TestClient(create_app(runtime))
-    settings_path = workspace.parent / "_pyruns_settings.yaml"
     before = settings_path.read_bytes()
 
     response = client.patch(
@@ -4954,40 +4955,37 @@ def test_workspace_switch_waits_for_in_flight_task_start(tmp_path, monkeypatch):
     assert started_in == [str(workspace_a)]
 
 
-def test_workspace_switch_waits_for_in_flight_runtime_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shared_settings", [False, True])
+def test_blocked_settings_save_is_bound_to_its_project(tmp_path, monkeypatch, shared_settings):
+    from concurrent.futures import ThreadPoolExecutor
     from pyruns.web import runtime as runtime_module
 
-    workspace_a = _make_workspace(tmp_path, "main")
-    workspace_b = _make_workspace(tmp_path, "alt")
-    runtime = _build_runtime(workspace_a, owns_task_lifecycle=False)
-    entered = threading.Event()
-    release = threading.Event()
-    saved_batches: list[tuple[str, dict[str, object]]] = []
+    a = _make_workspace(tmp_path, "main")
+    b = _make_workspace(tmp_path if shared_settings else tmp_path / "other", "alt")
+    runtime = _build_runtime(a, owns_task_lifecycle=False)
+    entered, release = threading.Event(), threading.Event()
+    save = runtime_module.save_settings_for_root
 
-    def blocked_save(root, values):
-        saved_batches.append((str(Path(root)), dict(values)))
+    def blocked_save(*args, **kwargs):
         entered.set()
-        if not release.wait(5):
-            raise TimeoutError("runtime update test did not release")
+        assert release.wait(5)
+        save(*args, **kwargs)
 
     monkeypatch.setattr(runtime_module, "save_settings_for_root", blocked_save)
-    monkeypatch.setattr(runtime_module, "load_settings", lambda root: {})
-    monkeypatch.setattr(runtime, "get_runtime_info", lambda refresh_providers=False: {"ok": True})
-    _assert_workspace_switch_waits(
-        runtime,
-        workspace_b,
-        lambda: runtime.update_runtime_settings({
-            "python_executable": "python-a",
-            "conda_env": "env-a",
-        }),
-        entered,
-        release,
-        "workspace changed while runtime settings were being saved",
-    )
-    assert saved_batches == [(
-        str(workspace_a),
-        {"python_executable": "python-a", "conda_env": "env-a"},
-    )]
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(runtime.update_runtime_settings, {"conda_env": "training-a"})
+        try:
+            assert entered.wait(3)
+            assert Path(pool.submit(runtime.change_run_root, str(b)).result(2)["run_root"]) == b
+            assert runtime.settings["conda_env"] != "training-a"
+        finally:
+            release.set()
+        with pytest.raises(runtime_module.WorkspaceChangedError):
+            pending.result(3)
+    assert runtime_module.read_settings(str(a))["conda_env"] == "training-a"
+    assert (runtime.settings["conda_env"] == "training-a") == shared_settings
+    assert runtime.settings == runtime_module.read_settings(str(b))
+    runtime.shutdown()
 
 
 def test_workspace_switch_waits_for_in_flight_task_creation(tmp_path, monkeypatch):
@@ -5032,7 +5030,184 @@ def test_workspace_switch_waits_for_in_flight_task_creation(tmp_path, monkeypatc
     assert added_in == [str(workspace_a)]
 
 
-def test_workspace_switch_waits_for_in_flight_workspace_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["shell", "argparse", "yaml"])
+def test_launcher_reopens_initialized_workspace_without_writes(tmp_path, monkeypatch, kind):
+    runtime = _build_runtime(_make_workspace(tmp_path, "main"))
+    client = TestClient(create_app(runtime))
+    if kind == "shell":
+        endpoint, payload = "/api/launcher/open-shell-root", {"path": str(tmp_path)}
+    else:
+        script = tmp_path / "train.py"
+        script.write_text("import argparse\np = argparse.ArgumentParser()\np.add_argument('--epochs', default=3)\n")
+        endpoint, payload = "/api/launcher/open", {"script_path": str(script)}
+        if kind == "yaml":
+            config = tmp_path / "custom.yaml"
+            config.write_bytes(b"\xef\xbb\xbfepochs: 7\r\n")
+            payload["config_path"] = str(config)
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 200
+    root = Path(response.json()["run_root"])
+    info_path = root / SCRIPT_INFO_FILENAME
+    metadata = {**json.loads(info_path.read_bytes()), "created_at": "original", "last_used_template": "chosen"}
+    info_path.write_text(json.dumps(metadata), encoding="utf-8")
+    if kind == "argparse":
+        (root / CONFIG_DEFAULT_FILENAME).write_text("epochs: 99\n", encoding="utf-8")
+    if kind == "yaml":
+        assert (root / CONFIG_DEFAULT_FILENAME).read_bytes() == config.read_bytes()
+
+    def unexpected_replace(source, destination):
+        pytest.fail(f"reopening an initialized workspace replaced {destination}")
+
+    monkeypatch.setattr(os, "replace", unexpected_replace)
+    assert client.post(endpoint, json=payload).status_code == 200
+    assert json.loads(info_path.read_bytes()) == metadata
+
+
+@pytest.mark.parametrize("slow_stage", ["settings", "response"])
+def test_workspace_open_timeout_never_activates_late_directory(tmp_path, monkeypatch, slow_stage):
+    from concurrent.futures import ThreadPoolExecutor
+    import pyruns._config as cfg
+    from pyruns.web import app as web_app, runtime as runtime_module
+
+    original = _make_workspace(tmp_path, "main")
+    target = _make_workspace(tmp_path / "other", "train")
+    runtime = _build_runtime(original)
+    original_settings = runtime.settings
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    owner, method = ((runtime_module, "read_settings") if slow_stage == "settings" else (runtime, "_workspace_info"))
+    read = getattr(owner, method)
+    switch = runtime.change_run_root
+
+    def delayed(root, *args):
+        if Path(root) == target:
+            entered.set()
+            assert release.wait(8)
+        return read(root, *args)
+
+    def tracked(*args, **kwargs):
+        try:
+            return switch(*args, **kwargs)
+        finally:
+            if Path(args[0]) == target:
+                done.set()
+
+    monkeypatch.setattr(owner, method, delayed)
+    monkeypatch.setattr(runtime, "change_run_root", tracked)
+    monkeypatch.setattr(web_app, "WORKSPACE_OPEN_TIMEOUT_SEC", 0.5)
+    with TestClient(create_app(runtime)) as client, ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(client.post, "/api/workspace/run-root", json={"path": str(target)})
+        try:
+            assert entered.wait(3)
+            assert pending.result(3).status_code == 504
+            assert client.get("/api/workspace").json()["script_name"] == "main"
+            assert not done.is_set()
+            monkeypatch.setattr(runtime_module, "MAX_OPENING_WORKSPACES", 1)
+            retry = client.post("/api/workspace/run-root", json={"path": str(original)})
+            assert retry.status_code == 503
+        finally:
+            release.set()
+        assert done.wait(3)
+        assert Path(runtime.root_dir) == Path(cfg.ROOT_DIR) == Path(os.environ[ENV_KEY_ROOT]) == original
+        assert runtime.settings is original_settings
+        assert client.post("/api/workspace/run-root", json={"path": str(target)}).status_code == 200
+
+
+@pytest.mark.parametrize("kind", ["script", "shell"])
+def test_open_synced_workspace_with_missing_optional_files_is_read_only(tmp_path, monkeypatch, kind):
+    from pyruns.launcher import bootstrap_shell_workspace, bootstrap_workspace
+
+    initial = _make_workspace(tmp_path, "initial")
+    local = tmp_path / "local"
+    local.mkdir()
+    script = local / "train.py"
+    script.write_text("import argparse\np = argparse.ArgumentParser()\np.add_argument('--n', default=1)\n")
+    root = Path(bootstrap_workspace(str(script)) if kind == "script" else
+                bootstrap_shell_workspace(str(local / "_pyruns_")))
+    metadata = root / SCRIPT_INFO_FILENAME
+    saved = json.loads(metadata.read_bytes())
+    field = "script_path" if kind == "script" else "project_root"
+    saved[field] = str(tmp_path / "previous-mount" / ("train.py" if kind == "script" else "project"))
+    metadata.write_text(json.dumps(saved), encoding="utf-8")
+    (root / TASKS_DIR).rmdir()
+    (root.parent / "_pyruns_settings.yaml").unlink()
+    runtime = PyrunsRuntime(str(initial))
+    runtime.detached_task_runs = True
+
+    def unexpected(*args, **kwargs):
+        pytest.fail(f"browsing wrote to disk: {args}")
+    try:
+        with monkeypatch.context() as patch:
+            for operation in ("mkdir", "replace", "link", "fsync"):
+                patch.setattr(os, operation, unexpected)
+            result = (runtime.open_launcher_workspace(str(script)) if kind == "script"
+                      else runtime.open_shell_workspace_at(str(local)))
+            assert Path(result["working_root"]) == local
+            assert runtime.list_tasks().total == 0
+        assert json.loads(metadata.read_bytes()) == saved
+        assert not (root / TASKS_DIR).exists()
+        assert not (root.parent / "_pyruns_settings.yaml").exists()
+    finally:
+        runtime.shutdown()
+
+
+def test_launcher_rejects_unreadable_metadata_without_overwriting_it(tmp_path):
+    original = _make_workspace(tmp_path, "main")
+    runtime = _build_runtime(original)
+    root = tmp_path / "other" / "_pyruns_" / SHELL_WORKSPACE_NAME
+    root.mkdir(parents=True)
+    info = root / SCRIPT_INFO_FILENAME
+    info.write_bytes(b'{"incomplete":')
+    client = TestClient(create_app(runtime))
+    response = client.post("/api/launcher/open-shell-root", json={"path": str(root.parent.parent)})
+    assert response.status_code == 400
+    assert SCRIPT_INFO_FILENAME in response.json()["detail"]
+    assert info.read_bytes() == b'{"incomplete":'
+    assert Path(runtime.root_dir) == Path(os.environ[ENV_KEY_ROOT]) == original
+
+
+def test_slow_launcher_replace_leaves_current_workspace_available(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import pyruns._config as cfg
+
+    original = _make_workspace(tmp_path, "main")
+    _add_task(original, "already-here", status="completed")
+    runtime = _build_runtime(original, owns_task_lifecycle=False)
+    client = TestClient(create_app(runtime))
+    ready = _make_workspace(tmp_path, "ready")
+    slow_project = tmp_path / "slow"
+    slow_project.mkdir()
+    target = slow_project / "_pyruns_" / SHELL_WORKSPACE_NAME / SCRIPT_INFO_FILENAME
+    entered, release = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def slow_replace(source, destination):
+        if Path(destination) == target:
+            entered.set()
+            assert release.wait(10)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", slow_replace)
+    headers = {"X-Pyruns-Workspace": quote(str(original), safe=""), "X-Pyruns-Include-Templates": "false"}
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(client.post, "/api/launcher/open-shell-root", json={"path": str(slow_project)}, headers=headers)
+        try:
+            assert entered.wait(4)
+            duplicate = pool.submit(client.post, "/api/launcher/open-shell-root", json={"path": str(slow_project)}, headers=headers)
+            assert duplicate.result(3).status_code == 400
+            assert pool.submit(client.get, "/api/workspace", headers=headers).result(3).json()["script_name"] == "main"
+            page = pool.submit(client.get, "/api/tasks", headers=headers).result(3)
+            assert [task["name"] for task in page.json()["items"]] == ["already-here"]
+            assert Path(cfg.ROOT_DIR) == Path(os.environ[ENV_KEY_ROOT]) == original
+            switched = pool.submit(client.post, "/api/workspace/run-root", json={"path": str(ready)}, headers=headers)
+            assert switched.result(3).json()["script_name"] == "ready"
+        finally:
+            release.set()
+        assert pending.result(3).status_code == 409
+    assert Path(runtime.root_dir) == Path(cfg.ROOT_DIR) == Path(os.environ[ENV_KEY_ROOT]) == ready
+
+
+def test_workspace_switch_can_finish_during_slow_workspace_read(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
     from pyruns.web import runtime as runtime_module
 
     workspace_a = _make_workspace(tmp_path, "main")
@@ -5040,30 +5215,25 @@ def test_workspace_switch_waits_for_in_flight_workspace_read(tmp_path, monkeypat
     runtime = _build_runtime(workspace_a, owns_task_lifecycle=False)
     entered = threading.Event()
     release = threading.Event()
-    responses: list[dict] = []
     original_load_script_info = runtime_module.load_script_info
-    call_count = 0
 
     def blocked_load_script_info(root):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
+        if Path(root) == workspace_a:
             entered.set()
             if not release.wait(5):
                 raise TimeoutError("workspace read test did not release")
         return original_load_script_info(root)
 
     monkeypatch.setattr(runtime_module, "load_script_info", blocked_load_script_info)
-    _assert_workspace_switch_waits(
-        runtime,
-        workspace_b,
-        lambda: responses.append(runtime.get_workspace_info()),
-        entered,
-        release,
-        "workspace changed while metadata was being assembled",
-    )
-    assert Path(responses[0]["run_root"]) == workspace_a
-    assert responses[0]["script_name"] == "main"
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(runtime.get_workspace_info, include_templates=False)
+        try:
+            assert entered.wait(2)
+            assert pool.submit(runtime.change_run_root, str(workspace_b)).result(2)["script_name"] == "alt"
+        finally:
+            release.set()
+        with pytest.raises(runtime_module.WorkspaceChangedError):
+            old.result(2)
 
 
 def test_slow_log_read_allows_another_selection_and_rejects_old_workspace(tmp_path, monkeypatch):
@@ -5101,6 +5271,73 @@ def test_slow_log_read_allows_another_selection_and_rejects_old_workspace(tmp_pa
             with pytest.raises(runtime_module.WorkspaceChangedError):
                 old.result(timeout=2)
         assert runtime.get_task_logs("same-name", tail_lines=20)["content"].splitlines() == ["workspace-b"]
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("operation", ["cold_manager", "download", "template", "export"])
+def test_slow_workspace_reads_leave_another_project_available(tmp_path, monkeypatch, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from pyruns.web import runtime as runtime_module
+
+    a = _make_workspace(tmp_path, "a")
+    b = _make_workspace(tmp_path, "b")
+    _add_task(a, "same", status="completed", log_text="first")
+    _add_task(b, "same", status="completed", log_text="second")
+    runtime = _build_runtime(a, owns_task_lifecycle=False)
+    entered, release = threading.Event(), threading.Event()
+    opened = []
+
+    def pause():
+        entered.set()
+        assert release.wait(8)
+
+    if operation == "cold_manager":
+        factory = runtime._task_manager_factory
+
+        def delayed_factory(path):
+            if Path(path).parent == a:
+                pause()
+            return factory(path)
+
+        monkeypatch.setattr(runtime, "_task_manager_factory", delayed_factory)
+        read = runtime.list_tasks
+    elif operation == "download":
+        def delayed_open(*args, **kwargs):
+            handle = open(*args, **kwargs)
+            opened.append(handle)
+            pause()
+            return handle
+
+        monkeypatch.setattr(runtime_module, "open", delayed_open, raising=False)
+        read = lambda: runtime.open_task_log_download("same", "run1.log")
+    elif operation == "template":
+        load_text = runtime._read_template_text
+        def delayed_template(*args):
+            pause()
+            return load_text(*args)
+        monkeypatch.setattr(runtime, "_read_template_text", delayed_template)
+        read = lambda: runtime.get_template_content(CONFIG_DEFAULT_FILENAME)
+    else:
+        load_export = runtime_module.load_export_metadata
+        def delayed_export(*args):
+            pause()
+            return load_export(*args)
+        monkeypatch.setattr(runtime_module, "load_export_metadata", delayed_export)
+        read = lambda: runtime.export_tasks_json(["same"], set())
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(read)
+            try:
+                assert entered.wait(3)
+                assert Path(pool.submit(runtime.change_run_root, str(b)).result(3)["run_root"]) == b
+                assert runtime.list_tasks().total == 1
+            finally:
+                release.set()
+            with pytest.raises(runtime_module.WorkspaceChangedError):
+                pending.result(3)
+        assert all(handle.closed for handle in opened)
     finally:
         runtime.shutdown()
 
@@ -5215,7 +5452,7 @@ def test_generator_picker_does_not_block_switch_and_rejects_stale_workspace(tmp_
     assert not picker_thread.is_alive()
     assert not switch_thread.is_alive()
     assert len(errors) == 1
-    assert isinstance(errors[0], ValueError)
+    assert isinstance(errors[0], runtime_module.WorkspaceChangedError)
     assert "Workspace changed" in str(errors[0])
 
 
@@ -5356,7 +5593,7 @@ def test_web_main_shutdowns_runtime_after_uvicorn_returns(monkeypatch):
 
 
 @pytest.mark.parametrize("stall_on_startup", [True, False], ids=["startup", "heartbeat"])
-def test_ui_serves_logs_and_accepts_tasks_while_native_update_lock_stalls(tmp_path, monkeypatch, stall_on_startup):
+def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path, monkeypatch, stall_on_startup):
     from pyruns import update_release
     from pyruns.web import self_update
 
@@ -5384,16 +5621,16 @@ def test_ui_serves_logs_and_accepts_tasks_while_native_update_lock_stalls(tmp_pa
     )
     store = coordinator._store
     assert store is not None
-    original_try = store._try_native_lock
+    original_read = store.read_request_locked
     stall, entered, recover = threading.Event(), threading.Event(), threading.Event()
     if stall_on_startup:
         stall.set()
 
-    def wait_for_server_reply(fd):
-        if stall.is_set():
+    def wait_for_server_reply(**kwargs):
+        if stall.is_set() and threading.current_thread() is coordinator._monitor:
             entered.set()
-            assert recover.wait(timeout=8), "simulated NFS LOCK never released"
-        return original_try(fd)
+            assert recover.wait(timeout=8), "simulated NFS read never returned"
+        return original_read(**kwargs)
 
     def wait_for_support(supported):
         deadline = time.monotonic() + 4
@@ -5401,7 +5638,8 @@ def test_ui_serves_logs_and_accepts_tasks_while_native_update_lock_stalls(tmp_pa
             time.sleep(0.01)
         assert coordinator.supported == supported
 
-    monkeypatch.setattr(store, "_try_native_lock", wait_for_server_reply)
+    monkeypatch.setattr(store, "_try_native_lock", lambda *_: pytest.fail("idle UI took the installation lock"))
+    monkeypatch.setattr(store, "read_request_locked", wait_for_server_reply)
     monkeypatch.setattr(self_update, "UPDATE_HEARTBEAT_SECONDS", 0.05)
     monkeypatch.setattr(self_update, "SHARED_PROBE_WAIT_SECONDS", 0.2)
     monkeypatch.setattr(self_update, "INSTALLED_VERSION_CHECK_SECONDS", 0.05)
@@ -5691,6 +5929,94 @@ def test_tasks_and_task_detail_endpoints_return_data(tmp_path):
     assert tasks_response.json()["items"][0]["name"] == "alpha"
     assert detail_response.status_code == 200
     assert detail_response.json()["config"]["model"] == "tiny"
+
+
+@pytest.mark.parametrize("has_receipt", [True, False], ids=["remote-receipt", "local-exited"])
+def test_manager_reads_finished_attempt_without_taking_task_file_lock(tmp_path, monkeypatch, capsys, has_receipt):
+    from pyruns.cli.app import main as cli_main
+    from pyruns.utils import info_io
+    from pyruns.utils.runner_device import local_runner_device, local_runner_host
+    from pyruns.utils.run_result import write_run_result
+
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "train", status="running")
+    task_dir = workspace / TASKS_DIR / "train"
+    if has_receipt:
+        owner = {"runner_id": "node:42:first", "runner_host": "node"}
+    else:
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        assert child.wait(timeout=5) == 0
+        owner = {"runner_host": local_runner_host(), "runner_device": local_runner_device(),
+                 "runner_id": f"{local_runner_host()}:{child.pid}:first", "pids": [child.pid]}
+    info_io.update_task_metadata(str(task_dir), lambda row: row.update(
+        **owner, run_index=1, _attempt_id="first", run_attempt_ids=["first"],
+    ))
+    original = (task_dir / "task_info.json").read_bytes()
+    runtime = PyrunsRuntime(str(workspace))
+    runtime.detached_task_runs = True
+    try:
+        client = TestClient(create_app(runtime))
+        exit_code = 137 if has_receipt else None
+        if has_receipt:
+            write_run_result(str(task_dir), dict(
+                run_index=1, runner_id=owner["runner_id"], attempt_id="first", status="failed",
+                finish_time="2026-11-29_10-00-00", exit_code=exit_code,
+            ))
+        with monkeypatch.context() as patcher:
+            patcher.setattr(info_io, "task_info_lock", lambda *_a, **_kw: pytest.fail("viewer took a task file lock"))
+            assert client.get("/api/tasks?summary=true").json()["items"][0]["status"] == "failed"
+            detail = client.get("/api/tasks/train").json()
+            assert (detail["status"], detail["exit_codes"]) == ("failed", [exit_code])
+            compared = client.get("/api/tasks/train/runs/1/compare?other_run=1").json()["right"]
+            exported = json.loads(runtime.export_tasks_json(["train"], set()))["tasks"][0]["runs"][0]
+            for run in (compared, exported):
+                assert (run["status"], run["exit_code"]) == ("failed", exit_code)
+            args = ["-w", str(workspace)]
+            capsys.readouterr()
+            assert cli_main([*args, "show", "train", "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["status"] == "failed"
+            assert cli_main([*args, "wait", "train", "--timeout", "1"]) == 1
+            assert "failed" in capsys.readouterr().out
+            assert (task_dir / "task_info.json").read_bytes() == original
+        assert runtime.rename_task("train", "finished")["status"] == "failed"
+        assert info_io.load_task_metadata(str(task_dir.parent / "finished"))["exit_codes"] == [exit_code]
+    finally:
+        runtime.shutdown()
+
+
+def test_slow_manager_scan_keeps_workspace_and_cached_list_responsive(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from pyruns.core import task_manager as task_manager_module
+
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "visible", status="completed")
+    runtime = PyrunsRuntime(str(workspace))
+    runtime.detached_task_runs = True
+    entered, release = threading.Event(), threading.Event()
+    try:
+        assert runtime.list_tasks(summary=True).total == 1
+        save_yaml(str(workspace / TASKS_DIR / "visible" / CONFIG_FILENAME), {"model": "changed"})
+        read = task_manager_module.read_task_payload_snapshot
+
+        def paused(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(task_manager_module, "read_task_payload_snapshot", paused)
+        with ThreadPoolExecutor(2) as pool:
+            slow = pool.submit(runtime.list_tasks, summary=True, force_refresh=True)
+            try:
+                assert entered.wait(2)
+                assert pool.submit(runtime.get_workspace_info, include_templates=False).result(1)["run_root"]
+                assert pool.submit(runtime.list_tasks, summary=True).result(1).items[0]["name"] == "visible"
+            finally:
+                release.set()
+            assert slow.result(2).total == 1
+        assert runtime.get_task("visible", refresh=False)["config"]["model"] == "changed"
+    finally:
+        release.set()
+        runtime.shutdown()
 
 
 @pytest.mark.parametrize("include_tracks", [True, False])
@@ -6114,8 +6440,12 @@ def test_default_runtime_actions_discover_workspace_once(tmp_path, monkeypatch, 
                         ))
                     csv_text = runtime.export_tasks_csv(["beta", "gamma"])
                     assert "beta" in csv_text and "gamma" in csv_text and "loss" in csv_text
-                assert scan.call_count == 1
-                load.assert_not_called()
+                if operation == "export":
+                    scan.assert_not_called()
+                    assert [args.args[0] for args in load.call_args_list] == ["beta", "gamma"]
+                else:
+                    assert scan.call_count == 1
+                    load.assert_not_called()
     finally:
         runtime.shutdown()
 
@@ -6472,6 +6802,9 @@ def test_large_monitor_preview_compresses_without_changing_raw_log_or_cursor(tmp
     assert int(zipped.headers["content-length"]) < len(raw) // 10
     assert zipped.json() == plain.json()
     assert zipped.json()["content"] == content and zipped.json()["offset"] == len(raw)
+    first = client.get(endpoint, params={**params, "tail_bytes": 65536}, headers={"Accept-Encoding": "gzip"})
+    assert first.headers["content-encoding"] == "gzip" and first.json()["tail_byte_limited"]
+    assert first.json()["offset"] == len(raw) and content.endswith(first.json()["content"].lstrip("\ufffd"))
 
 
 def test_logs_endpoint_caps_large_initial_tail_by_server_byte_budget(tmp_path):

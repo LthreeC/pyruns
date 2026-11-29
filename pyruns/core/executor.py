@@ -46,6 +46,7 @@ from pyruns.core.run_inputs import materialize_config_run_input, save_run_input
 from pyruns.utils import get_logger, get_now_str
 from pyruns.utils.events import log_emitter
 from pyruns.utils.info_io import (
+    existing_workspace_script,
     ensure_run_slot,
     load_script_info,
     load_task_metadata,
@@ -1575,20 +1576,9 @@ def run_task_worker(
     if task_kind == TASK_KIND_CONFIG:
         try:
             s_info = load_script_info(workspace_dir)
-            info_script = s_info.get("script_path")
-            if info_script and os.path.exists(info_script):
+            info_script = existing_workspace_script(workspace_dir, str(s_info.get("script_path") or ""))
+            if info_script:
                 script_path = info_script
-            elif info_script and not os.path.exists(info_script):
-                script_basename = os.path.basename(info_script)
-                pyruns_parent = os.path.dirname(os.path.dirname(workspace_dir))
-                candidate = os.path.join(pyruns_parent, script_basename)
-                if os.path.exists(candidate):
-                    script_path = candidate
-                    logger.info(
-                        "script_info path stale (%s), resolved to %s",
-                        info_script,
-                        candidate,
-                    )
         except Exception as exc:
             logger.warning("Failed to read script_info.json from %s: %s", workspace_dir, exc)
 

@@ -253,15 +253,6 @@ def _shell_settings_root_for_task(task_dir: str | None = None) -> str | None:
     return os.path.dirname(os.path.dirname(os.path.abspath(task_dir)))
 
 
-def _load_shell_preferences(settings_root: str | None = None) -> tuple[str, str]:
-    """Load shell settings from the workspace root."""
-
-    settings = load_settings(settings_root) if settings_root else load_settings()
-    mode = normalize_shell_mode(settings.get("shell_mode"))
-    shell_executable = str(settings.get("shell_executable", "") or "").strip()
-    return mode, shell_executable
-
-
 def _find_shell_in_process_tree() -> DetectedShellRuntime | None:
     """Inspect the current process ancestry to find the launching shell."""
 
@@ -351,10 +342,15 @@ def get_follow_shell_runtime() -> DetectedShellRuntime:
     return _find_shell_in_process_tree() or _fallback_follow_shell()
 
 
-def get_shell_runtime_for_workspace(settings_root: str | None = None) -> ShellRuntime:
+def get_shell_runtime_for_workspace(
+    settings_root: str | None = None, *, settings: dict[str, Any] | None = None,
+) -> ShellRuntime:
     """Return the effective shell runtime configuration for one workspace."""
 
-    mode, configured_shell = _load_shell_preferences(settings_root)
+    if settings is None:
+        settings = load_settings(settings_root) if settings_root else load_settings()
+    mode = normalize_shell_mode(settings.get("shell_mode"))
+    configured_shell = str(settings.get("shell_executable", "") or "").strip()
     if mode == SHELL_MODE_CUSTOM:
         raw_executable = configured_shell or str(os.getenv(ENV_KEY_SHELL, "") or "").strip()
         resolved_path = _resolve_candidate_path(raw_executable)

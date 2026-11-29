@@ -52,7 +52,10 @@ const unauthorizedListeners = new Set<UnauthorizedListener>()
 const workspaceChangedListeners = new Set<() => void>()
 let workspaceContext = { root: '' }
 // Keep only recently viewed history in this tab. Every reuse is checked by the server.
-const logPreviews = new Map<string, TaskLogs>()
+const logPreviews = new Map<string, { logs: TaskLogs; recentRevision?: string; fullRevision?: string }>()
+const FIRST_LOG_PREVIEW_BYTES = 64 * 1024
+const LOG_HISTORY_DELAY_MS = 100
+let logPreviewEpoch = 0
 // A live HTTP reader follows one file at a time. Periodically enumerate even on
 // a validator hit, for mounts that report stale or coarse directory attributes.
 const LOG_OPTIONS_RECHECK_MS = 30_000
@@ -74,6 +77,7 @@ export function subscribeUnauthorized(listener: UnauthorizedListener) {
 
 export function setWorkspaceContext(root: string) {
   if (root !== workspaceContext.root) {
+    logPreviewEpoch++
     logPreviews.clear()
     liveLogOptions = null
   }
@@ -449,7 +453,7 @@ export const getTaskLogs = async (name: string, options: {
   tailBytes?: number
   tailLines?: number
   chunkSize?: number
-} = {}, signal?: AbortSignal) => {
+} = {}, signal?: AbortSignal, onRecent?: (logs: TaskLogs) => void) => {
   const sp = new URLSearchParams()
   if (options.logFileName) sp.set('log_file_name', options.logFileName)
   if (options.offset != null) sp.set('offset', String(options.offset))
@@ -480,19 +484,40 @@ export const getTaskLogs = async (name: string, options: {
   }
   if (options.tailLines == null || options.offset != null) return request<TaskLogs>(url, { signal })
 
-  const context = workspaceContext
+  const epoch = logPreviewEpoch
   const cached = logPreviews.get(url)
-  const logs = await request<TaskLogs>(url + '&known_preview=' + encodeURIComponent(cached?.preview_revision ?? ''), { signal })
-  if (logs.preview_unchanged && cached && logs.preview_revision === cached.preview_revision) {
-    // Run selection and the list of available files are still read on every request.
-    logs.content = cached.content
-    logs.tail_truncated = cached.tail_truncated
-    logs.tail_byte_limited = cached.tail_byte_limited
+  const progressive = onRecent !== undefined && options.tailBytes == null
+  const read = (path: string, revision?: string) =>
+    request<TaskLogs>(path + '&known_preview=' + encodeURIComponent(revision ?? ''), { signal })
+  const firstRevision = progressive ? cached?.recentRevision : cached?.fullRevision
+  let logs = await read(progressive ? url + '&tail_bytes=' + FIRST_LOG_PREVIEW_BYTES : url, firstRevision)
+  let recentRevision = progressive ? logs.preview_revision : undefined
+  let fullRevision = progressive ? undefined : logs.preview_revision
+  if (signal?.aborted || epoch !== logPreviewEpoch) return logs
+  if (cached && firstRevision && logs.preview_unchanged && logs.preview_revision === firstRevision) {
+    // Keep the body and its bounds together; the file list is freshly enumerated.
+    logs = { ...logs, content: cached.logs.content, tail_truncated: cached.logs.tail_truncated,
+      tail_byte_limited: cached.logs.tail_byte_limited, tail_limit_bytes: cached.logs.tail_limit_bytes,
+      preview_revision: cached.logs.preview_revision }
+    recentRevision = cached.recentRevision
+    fullRevision = cached.fullRevision
+  } else if (progressive && logs.tail_byte_limited) {
+    const recent = logs
+    onRecent(recent)
+    // Let the recent rows paint. A quick switch needs no multi-megabyte disk read.
+    await new Promise(resolve => setTimeout(resolve, LOG_HISTORY_DELAY_MS))
+    if (signal?.aborted || epoch !== logPreviewEpoch) return recent
+    logs = await read(url)
+    fullRevision = logs.preview_revision
+    if (!recent.log_identity || !recent.log_revision || recent.selected_log !== logs.selected_log ||
+        recent.log_identity !== logs.log_identity || recent.log_revision !== logs.log_revision || recent.offset !== logs.offset) {
+      recentRevision = undefined
+    }
   }
-  if (signal?.aborted || context !== workspaceContext) return logs
+  if (signal?.aborted || epoch !== logPreviewEpoch) return logs
   logPreviews.delete(url)
   if (logs.preview_revision && logs.content.length <= MAX_MONITOR_LOG_CHARS) {
-    logPreviews.set(url, logs)
+    logPreviews.set(url, { logs, recentRevision, fullRevision })
     for (const key of logPreviews.keys()) {
       if (logPreviews.size <= MAX_RECENT_MONITOR_LOGS) break
       logPreviews.delete(key)

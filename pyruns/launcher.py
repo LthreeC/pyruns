@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -11,26 +10,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from pyruns import ensure_config_default
 from pyruns._config import (
-    ACTIVE_WORKSPACE_FILENAME,
     CONFIG_DEFAULT_FILENAME,
     DEFAULT_ROOT_NAME,
     ENV_KEY_ROOT,
     SCRIPT_INFO_FILENAME,
     SHELL_WORKSPACE_NAME,
-    TASKS_DIR,
     WORKSPACE_KIND_SCRIPT,
     WORKSPACE_KIND_SHELL,
 )
 from pyruns.utils.info_io import (
+    ensure_workspace_tasks_dir,
+    existing_workspace_script,
     load_script_info,
     save_script_info,
-    validate_tasks_root,
     validate_workspace_directory,
     validate_workspace_file,
 )
-from pyruns.utils.config_utils import load_yaml_strict
+from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
+from pyruns.utils.config_utils import read_yaml_mapping
 from pyruns.utils.parse_utils import (
     detect_config_source_fast,
     extract_argparse_params,
@@ -389,19 +387,24 @@ def _fsync_parent_directory(path: str) -> None:
         os.close(fd)
 
 
-def _atomic_write_text(path: str, value: str) -> None:
-    """Atomically replace one small text file without exposing truncated content."""
+def _write_if_changed(path: str, content: bytes) -> None:
+    """Keep identical files in place and publish changed content atomically."""
+    try:
+        with open(path, "rb", opener=regular_file_opener) as handle:
+            if read_bounded_bytes(handle, len(content) + 1) == content:
+                return
+    except FileNotFoundError:
+        pass
 
     parent = os.path.dirname(os.path.abspath(path))
     fd, temp_path = tempfile.mkstemp(
         prefix=f".{os.path.basename(path)}.",
         suffix=".tmp",
         dir=parent,
-        text=True,
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(value)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         for attempt in range(5):
@@ -421,56 +424,11 @@ def _atomic_write_text(path: str, value: str) -> None:
                 pass
 
 
-def _atomic_copy_file(source: str, destination: str) -> None:
-    """Copy one file without ever opening the destination through a link."""
-
-    parent = os.path.dirname(os.path.abspath(destination))
-    fd, temp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(destination)}.",
-        suffix=".tmp",
-        dir=parent,
-    )
-    os.close(fd)
-    try:
-        shutil.copyfile(source, temp_path)
-        with open(temp_path, "r+b") as handle:
-            os.fsync(handle.fileno())
-        for attempt in range(5):
-            try:
-                os.replace(temp_path, destination)
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-        _fsync_parent_directory(destination)
-    finally:
-        if os.path.lexists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-
-
 def mark_workspace_active(workspace_path: str) -> str:
-    """Record the workspace most recently selected in its project root."""
-
+    """Select the workspace for this CLI process and its children."""
     normalized = normalize_path(workspace_path)
-    workspace_parent = os.path.dirname(normalized)
     validate_workspace_directory(normalized)
-    validate_workspace_directory(workspace_parent)
-    marker_path = os.path.join(workspace_parent, ACTIVE_WORKSPACE_FILENAME)
-    validate_workspace_file(
-        marker_path,
-        workspace_parent,
-        label=ACTIVE_WORKSPACE_FILENAME,
-    )
-    _atomic_write_text(marker_path, os.path.basename(normalized))
-    validate_workspace_file(
-        marker_path,
-        workspace_parent,
-        label=ACTIVE_WORKSPACE_FILENAME,
-    )
+    os.environ[ENV_KEY_ROOT] = normalized
     return normalized
 
 
@@ -479,6 +437,7 @@ def bootstrap_workspace(
     custom_yaml: str | None = None,
     *,
     preserve_default: bool = False,
+    activate: bool = True,
 ) -> str:
     """Prepare a script workspace and optionally import a selected YAML config."""
 
@@ -495,102 +454,96 @@ def bootstrap_workspace(
         script_dir,
         label=CONFIG_DEFAULT_FILENAME,
     )
-    mode, _ = detect_config_source_fast(filepath)
     resolved_custom_yaml = ""
+    config_bytes = b""
 
     if custom_yaml:
         yaml_path = resolve_config_path(custom_yaml, file_dir)
         if not yaml_path or not os.path.exists(yaml_path):
             raise FileNotFoundError(f"Custom config '{custom_yaml}' not found.")
         resolved_custom_yaml = normalize_path(yaml_path)
-        load_yaml_strict(resolved_custom_yaml)
-        if resolved_custom_yaml == config_default_path:
+        config_bytes, _ = read_yaml_mapping(resolved_custom_yaml)
+        if os.path.normcase(resolved_custom_yaml) == os.path.normcase(config_default_path):
+            preserve_default = True
             resolved_custom_yaml = ""
 
-    keep_existing_default = preserve_default and os.path.exists(config_default_path)
+    keep_existing_default = preserve_default and os.path.isfile(config_default_path)
+    existing = load_script_info(script_dir, raise_error=True)
+    if keep_existing_default:
+        saved_path = str(existing.get("script_path") or "")
+        local_path = filepath if saved_path == filepath else existing_workspace_script(script_dir, saved_path)
+        if local_path and (local_path == filepath or os.path.samefile(local_path, filepath)):
+            return mark_workspace_active(script_dir) if activate else script_dir
     argparse_params = None
-    if mode == "argparse" and not resolved_custom_yaml and not keep_existing_default:
-        argparse_params = extract_argparse_params(filepath)
-    elif (
-        mode == "pyruns_load"
-        and not resolved_custom_yaml
-        and not os.path.exists(config_default_path)
-    ):
-        raise FileNotFoundError(
-            "This script uses pyruns.load() and needs a YAML template on first launch. "
-            "Choose a YAML config in the Launcher, or run "
-            "`pyr init <script.py> --config <config.yaml>` once. "
-            f"Later `pyr ui <script.py>` will reuse `{CONFIG_DEFAULT_FILENAME}` automatically."
-        )
+    if not keep_existing_default and not resolved_custom_yaml:
+        mode, _ = detect_config_source_fast(filepath)
+        if mode == "argparse":
+            argparse_params = extract_argparse_params(filepath)
+        elif mode == "pyruns_load" and not os.path.isfile(config_default_path):
+            raise FileNotFoundError(
+                "This script uses pyruns.load() and needs a YAML template on first launch. "
+                "Choose a YAML config in the Launcher, or run "
+                "`pyr init <script.py> --config <config.yaml>` once. "
+                f"Later `pyr ui <script.py>` will reuse `{CONFIG_DEFAULT_FILENAME}` automatically."
+            )
 
-    existing = load_script_info(script_dir)
     script_info = {
+        **existing,
         "workspace_kind": WORKSPACE_KIND_SCRIPT,
         "script_name": script_base,
         "script_path": filepath,
-        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": existing.get("created_at", time.strftime("%Y-%m-%d %H:%M:%S")),
     }
-    if existing.get("last_used_template"):
-        script_info["last_used_template"] = existing["last_used_template"]
 
-    os.makedirs(script_dir, exist_ok=True)
-    validate_workspace_directory(script_dir)
-    tasks_dir = os.path.join(script_dir, TASKS_DIR)
-    validate_tasks_root(tasks_dir)
-    os.makedirs(tasks_dir, exist_ok=True)
-    validate_tasks_root(tasks_dir)
-    ensure_settings_file(pyruns_dir)
+    if not existing:
+        ensure_workspace_tasks_dir(script_dir)
+        ensure_settings_file(pyruns_dir)
 
     if resolved_custom_yaml and not keep_existing_default:
-        _atomic_copy_file(resolved_custom_yaml, config_default_path)
+        _write_if_changed(config_default_path, config_bytes)
         script_info["config_default_source"] = resolved_custom_yaml
         script_info["config_default_source_name"] = os.path.basename(resolved_custom_yaml)
-    elif mode == "argparse" and not keep_existing_default:
-        generate_config_file(script_dir, filepath, argparse_params or {})
+    elif argparse_params is not None:
+        generate_config_file(script_dir, filepath, argparse_params)
+        script_info.pop("config_default_source", None)
+        script_info.pop("config_default_source_name", None)
     elif existing.get("config_default_source"):
-        script_info["config_default_source"] = existing["config_default_source"]
-        script_info["config_default_source_name"] = existing.get(
+        script_info.setdefault(
             "config_default_source_name",
             os.path.basename(str(existing["config_default_source"])),
         )
 
-    if mode == "argparse":
-        ensure_config_default(script_dir)
-
-    _write_script_info(script_dir, script_info)
-    os.environ[ENV_KEY_ROOT] = script_dir
-    return mark_workspace_active(script_dir)
+    if script_info != existing:
+        _write_script_info(script_dir, script_info)
+    return mark_workspace_active(script_dir) if activate else script_dir
 
 
-def bootstrap_shell_workspace(run_root: str) -> str:
+def bootstrap_shell_workspace(run_root: str, *, activate: bool = True) -> str:
     """Prepare the project-level shell workspace derived from the current run root."""
 
     shell_root = shell_workspace_root_for_run_root(run_root)
     parent_root = os.path.dirname(shell_root)
     project_root = shell_project_root_for_workspace(shell_root)
 
-    validate_workspace_directory(shell_root)
-    os.makedirs(shell_root, exist_ok=True)
-    validate_workspace_directory(shell_root)
-    tasks_dir = os.path.join(shell_root, TASKS_DIR)
-    validate_tasks_root(tasks_dir)
-    os.makedirs(tasks_dir, exist_ok=True)
-    validate_tasks_root(tasks_dir)
-    ensure_settings_file(parent_root)
+    existing = load_script_info(shell_root, raise_error=True)
+    if existing.get("workspace_kind") == WORKSPACE_KIND_SHELL:
+        return mark_workspace_active(shell_root) if activate else shell_root
 
-    existing = load_script_info(shell_root)
+    ensure_workspace_tasks_dir(shell_root)
+    ensure_settings_file(parent_root)
     payload = {
+        **existing,
         "workspace_kind": WORKSPACE_KIND_SHELL,
         "script_name": SHELL_WORKSPACE_NAME,
         "script_path": "",
         "project_root": project_root,
-        "last_used_template": "",
+        "last_used_template": existing.get("last_used_template", ""),
         "created_at": existing.get("created_at", time.strftime("%Y-%m-%d %H:%M:%S")),
     }
-    _write_script_info(shell_root, payload)
+    if payload != existing:
+        _write_script_info(shell_root, payload)
 
-    os.environ[ENV_KEY_ROOT] = shell_root
-    return mark_workspace_active(shell_root)
+    return mark_workspace_active(shell_root) if activate else shell_root
 
 
 def read_workspace_summary(workspace_path: str) -> dict[str, Any]:

@@ -2247,6 +2247,24 @@ def test_windows_process_replacement_waits_for_hidden_child(monkeypatch):
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX service restart")
+def test_restart_launches_replacement_while_shared_monitor_is_stuck(tmp_path):
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, name="pyruns-update-monitor", daemon=True)
+    stuck.start()
+    marker = tmp_path / "restarted"
+    try:
+        with pytest.raises(SystemExit) as exit_status:
+            self_update._replace_current_process(
+                [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)],
+                os.environ.copy(),
+            )
+        assert exit_status.value.code == 0 and marker.exists() and stuck.is_alive()
+    finally:
+        release.set()
+        stuck.join(2)
+
+
 def test_windows_update_processes_hide_console_windows(monkeypatch):
     hidden_flags = {"creationflags": 0x08000000}
     monkeypatch.setattr(self_update, "hidden_subprocess_kwargs", lambda: hidden_flags)

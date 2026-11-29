@@ -91,6 +91,22 @@ function stream(page: Page, content: string, offset: number, identity = 'origina
   }, { content, offset, identity, reset, activity })
 }
 
+test('progress-only live output keeps a bounded announcement and readable terminal rows', async ({ page }) => {
+  const rows = await prepareMonitor(page)
+  const live = page.locator('.xterm [aria-live]')
+  const redraw = '\rstep ' + 'x'.repeat(25)
+  const burst = redraw.repeat(900) + '\rnewest-step'
+  await stream(page, burst, byteLength(initial + burst))
+  await page.clock.runFor(1500)
+  await expect(rows).toContainText('newest-step')
+  await expect(page.locator('.xterm [role=list]')).toContainText('newest-step')
+  await expect(live).toContainText('newest-step')
+  expect((await live.textContent())!.length).toBeLessThanOrEqual(16 * 1024)
+  await stream(page, '\rnext-step', byteLength(initial + burst + '\rnext-step'))
+  await page.clock.runFor(1500)
+  await expect(live).toContainText('next-step')
+})
+
 test('Monitor animates a task row while new output keeps arriving', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   const rows = await prepareMonitor(page)

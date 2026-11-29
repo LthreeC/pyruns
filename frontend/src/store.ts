@@ -7,6 +7,7 @@ import type {
   ScriptCandidate,
   SystemMetrics,
   Task,
+  TaskLogs,
   TaskPage,
   TaskSearchMatch,
   TaskSearchScope,
@@ -274,6 +275,8 @@ function resetWorkspaceScopedState(nextWorkspaceKey: string) {
     logContent: '',
     logTextVersion: 0,
     logTextEnd: 0,
+    logLineBreaks: 0,
+    logLastAppend: '',
     logOffset: 0,
     logIdentity: '',
     logRevision: '',
@@ -283,6 +286,7 @@ function resetWorkspaceScopedState(nextWorkspaceKey: string) {
     logTailTruncated: false,
     logTailByteLimited: false,
     logTailExpanded: false,
+    logHistory: 'ready',
     loading: false,
     exportIds: new Set(),
   })
@@ -377,18 +381,28 @@ function isPyrunsLifecycleChunk(text: string) {
 
 interface MonitorLogText {
   logContent: string
+  logLineBreaks: number
+  logLastAppend: string
   logTextVersion: number
   // UTF-16 coordinates in this version, independent of disk byte offsets and trimming.
   logTextEnd: number
 }
 
-export function replaceMonitorLogContent(state: MonitorLogText, logContent: string): MonitorLogText {
-  return { logContent, logTextVersion: state.logTextVersion + 1, logTextEnd: logContent.length }
+function countLineBreaks(text: string) {
+  let count = 0
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) count++
+  return count
+}
+
+export function replaceMonitorLogContent(state: Pick<MonitorLogText, 'logTextVersion'>, logContent: string): MonitorLogText {
+  return { logContent, logLineBreaks: countLineBreaks(logContent), logLastAppend: '',
+    logTextVersion: state.logTextVersion + 1, logTextEnd: logContent.length }
 }
 
 export function appendMonitorLogContent(state: MonitorLogText, chunks: string | readonly string[]): MonitorLogText {
   let content = state.logContent
-  let appendedChars = 0
+  let appended = ''
+  let breaks = state.logLineBreaks
   for (const text of typeof chunks === 'string' ? [chunks] : chunks) {
     if (!text) continue
     if (isPyrunsLifecycleChunk(text)) {
@@ -396,20 +410,38 @@ export function appendMonitorLogContent(state: MonitorLogText, chunks: string | 
       if (comparableLogText(contentTail).endsWith(comparableLogText(text))) continue
     }
     content += text
-    appendedChars += text.length
+    appended += text
+    breaks += countLineBreaks(text)
+  }
+  if (!appended) return state
+  // Count only incoming and evicted text. Scanning the entire retained tail for
+  // each carriage return makes live progress cost grow with the file preview.
+  const excessChars = content.length - MAX_MONITOR_LOG_CHARS
+  if (excessChars > 0) {
+    breaks -= countLineBreaks(content.slice(0, excessChars))
+    content = content.slice(excessChars)
+  }
+  const excessLines = breaks + (appended.endsWith('\n') ? 0 : 1) - monitorLogTailLines(currentMonitorScrollback())
+  if (excessLines > 0) {
+    let start = 0
+    for (let i = 0; i < excessLines; i++) start = content.indexOf('\n', start) + 1
+    content = content.slice(start)
+    breaks -= excessLines
   }
   return {
-    logContent: appendedChars ? trimMonitorLogContent(content) : state.logContent,
+    logContent: content, logLineBreaks: breaks, logLastAppend: appended.length <= content.length ? appended : '',
     logTextVersion: state.logTextVersion,
-    logTextEnd: state.logTextEnd + appendedChars,
+    logTextEnd: state.logTextEnd + appended.length,
   }
 }
 
-export function monitorLogAppendDelta(previous: Pick<MonitorLogText, 'logTextVersion' | 'logTextEnd'>, next: MonitorLogText) {
+export function monitorLogAppendDelta(previous: Pick<MonitorLogText, 'logTextVersion' | 'logTextEnd'>,
+  next: Pick<MonitorLogText, 'logTextVersion' | 'logTextEnd' | 'logContent' | 'logLastAppend'>) {
   const appendedChars = next.logTextEnd - previous.logTextEnd
   if (next.logTextVersion !== previous.logTextVersion || appendedChars < 0 || appendedChars > next.logContent.length) {
     return null
   }
+  if (appendedChars === next.logLastAppend.length) return next.logLastAppend
   return appendedChars ? next.logContent.slice(-appendedChars) : ''
 }
 
@@ -1377,6 +1409,7 @@ interface MonitorState extends MonitorLogText {
   logTailTruncated: boolean
   logTailByteLimited: boolean
   logTailExpanded: boolean
+  logHistory: 'ready' | 'loading' | 'partial'
   loading: boolean
   exportIds: Set<string>
   selectTask: (name: string, match?: TaskSearchMatch) => Promise<void>
@@ -1389,6 +1422,95 @@ interface MonitorState extends MonitorLogText {
   clearExport: () => void
 }
 
+function previewState(state: MonitorLogText, logs: TaskLogs) {
+  return { ...replaceMonitorLogContent(state, logs.content), logOffset: logs.offset,
+    logIdentity: logs.log_identity || '', logRevision: logs.log_revision || '', selectedLog: logs.selected_log,
+    availableLogs: logs.available_logs, logTailTruncated: Boolean(logs.tail_truncated),
+    logTailByteLimited: Boolean(logs.tail_byte_limited) }
+}
+
+async function loadMonitorSelection(name: string, file: string, expanded: boolean, match: TaskSearchMatch | null) {
+  const { getState: get, setState: set } = useMonitorStore
+  const workspace = currentWorkspaceKey()
+  if (get().workspaceKey !== workspace) return
+  const generation = ++monitorRequestSeq
+  const current = () => generation === monitorRequestSeq && workspace === currentWorkspaceKey()
+  monitorLogController?.abort()
+  const controller = new AbortController()
+  monitorLogController = controller
+  const expire = () => controller.abort(new Error('Log loading timed out. Please retry.'))
+  let timeout = setTimeout(expire, 10_000)
+  set({ selectedTaskName: name, requestedLog: file, selectedLog: match?.log_file || file,
+    availableLogs: file ? get().availableLogs : [], logMatch: match, logError: '', logGeneration: generation,
+    ...replaceMonitorLogContent(get(), ''), logOffset: 0, logIdentity: '', logRevision: '',
+    logTailTruncated: false, logTailByteLimited: false, logTailExpanded: expanded, logHistory: 'ready', loading: true })
+
+  let recent: ReturnType<typeof previewState> | undefined
+  function showRecent(logs: TaskLogs) {
+    if (!current() || controller.signal.aborted) return
+    recent = previewState(get(), logs)
+    set({ ...recent, loading: false, logHistory: 'loading' })
+    // Live reads can already resume from this offset while the older bytes travel.
+    clearTimeout(timeout)
+    timeout = setTimeout(expire, 90_000)
+  }
+  try {
+    const logs = match
+      ? await api.getTaskLogs(name, { logFileName: match.log_file, logIdentity: match.log_identity,
+        offset: match.offset ?? 0, chunkSize: 32 * 1024 }, controller.signal)
+      : await api.getTaskLogs(name, { logFileName: file || undefined,
+        tailLines: monitorPreviewTailLines(currentMonitorScrollback(), expanded) }, controller.signal, showRecent)
+    if (!current()) return
+    if (controller.signal.aborted) throw controller.signal.reason
+    if (match && (!logs.available_logs.includes(match.log_file ?? '') || logs.selected_log !== match.log_file || logs.reset)) {
+      throw new Error('This log changed. Refresh the search to locate the match again.')
+    }
+    const state = get()
+    if (recent) {
+      // A stream reset or rotation supersedes history already in flight.
+      if (state.logTextVersion !== recent.logTextVersion || state.selectedLog !== recent.selectedLog) return
+      if (state.logIdentity !== recent.logIdentity || !logs.selected_log || (recent.logIdentity && !logs.log_identity)) {
+        set({ logHistory: 'partial' })
+        return
+      }
+      if (recent.logIdentity && recent.logRevision && logs.selected_log === recent.selectedLog &&
+          logs.log_identity === recent.logIdentity && logs.log_revision === recent.logRevision && logs.offset === recent.logOffset) {
+        const delta = monitorLogAppendDelta(recent, state)
+        if (delta !== null) {
+          const text = delta ? trimMonitorLogContent(logs.content + delta) : logs.content
+          set({ ...replaceMonitorLogContent(state, text),
+            availableLogs: state.availableLogs === recent.availableLogs ? logs.available_logs : state.availableLogs,
+            logTailTruncated: Boolean(logs.tail_truncated),
+            logTailByteLimited: Boolean(logs.tail_byte_limited), logHistory: 'ready' })
+          return
+        }
+      }
+      // If the live cursor already advanced beyond this different snapshot, keep it.
+      if (state.logOffset !== recent.logOffset && (state.logIdentity !== logs.log_identity || state.logOffset > logs.offset)) {
+        set({ logHistory: 'partial' })
+        return
+      }
+    }
+    // A newer snapshot may have jumped past an in-flight stream chunk. Reconnect
+    // from its verified byte offset instead of splicing partially overlapping text.
+    const cursorChanged = recent && (state.logOffset !== logs.offset || state.logIdentity !== logs.log_identity ||
+      state.logRevision !== logs.log_revision || state.selectedLog !== logs.selected_log)
+    set({ ...previewState(state, logs), logGeneration: cursorChanged ? ++monitorRequestSeq : generation,
+      loading: false, logHistory: 'ready' })
+  } catch (err) {
+    if (!current()) return
+    if (recent) {
+      if (get().logHistory === 'loading') set({ logHistory: 'partial' })
+      return
+    }
+    set({ loading: false, logError: err instanceof Error ? err.message : String(err) })
+    throw err
+  } finally {
+    clearTimeout(timeout)
+    if (monitorLogController === controller) monitorLogController = null
+  }
+}
+
 export const useMonitorStore = create<MonitorState>((set, get) => ({
   workspaceKey: '',
   selectedTaskName: null,
@@ -1398,6 +1520,8 @@ export const useMonitorStore = create<MonitorState>((set, get) => ({
   logContent: '',
   logTextVersion: 0,
   logTextEnd: 0,
+  logLineBreaks: 0,
+  logLastAppend: '',
   logOffset: 0,
   logIdentity: '',
   logRevision: '',
@@ -1407,158 +1531,28 @@ export const useMonitorStore = create<MonitorState>((set, get) => ({
   logTailTruncated: false,
   logTailByteLimited: false,
   logTailExpanded: false,
+  logHistory: 'ready',
   loading: false,
   exportIds: new Set(),
-  async selectTask(name: string, match?: TaskSearchMatch) {
-    const requestId = ++monitorRequestSeq
-    const workspaceKey = currentWorkspaceKey()
-    if (get().workspaceKey !== workspaceKey) {
-      return
-    }
-    monitorLogController?.abort()
-    const controller = new AbortController()
-    monitorLogController = controller
-    const timeout = setTimeout(() => controller.abort(new Error('Log loading timed out. Please retry.')), 10_000)
-    const logMatch = match?.field === 'log' ? match : null
-    set({
-      selectedTaskName: name,
-      logMatch,
-      logError: '',
-      logGeneration: requestId,
-      ...replaceMonitorLogContent(get(), ''),
-      logOffset: 0,
-      logIdentity: '',
-      logRevision: '',
-      availableLogs: [],
-      requestedLog: '',
-      selectedLog: logMatch?.log_file || '',
-      logTailTruncated: false,
-      logTailByteLimited: false,
-      logTailExpanded: false,
-      loading: true,
-    })
-    try {
-      const logs = await api.getTaskLogs(name, logMatch ? {
-        logFileName: logMatch.log_file,
-        logIdentity: logMatch.log_identity,
-        offset: logMatch.offset ?? 0,
-        chunkSize: 32 * 1024,
-      } : { tailLines: monitorPreviewTailLines(currentMonitorScrollback()) }, controller.signal)
-      if (
-        requestId !== monitorRequestSeq
-        || get().selectedTaskName !== name
-        || get().workspaceKey !== workspaceKey
-        || currentWorkspaceKey() !== workspaceKey
-      ) {
-        return
-      }
-      if (logMatch && (!logs.available_logs.includes(logMatch.log_file ?? '')
-        || logs.selected_log !== logMatch.log_file || logs.reset)) {
-        throw new Error('This log changed. Refresh the search to locate the match again.')
-      }
-      set({
-        ...replaceMonitorLogContent(get(), logs.content),
-        logOffset: logs.offset,
-        logIdentity: String(logs.log_identity || ''),
-        logRevision: logs.log_revision || '',
-        availableLogs: logs.available_logs,
-        selectedLog: logs.selected_log,
-        logTailTruncated: Boolean(logs.tail_truncated),
-        logTailByteLimited: Boolean(logs.tail_byte_limited),
-      })
-    } catch (err) {
-      if (requestId !== monitorRequestSeq || get().workspaceKey !== workspaceKey) return
-      set({ logError: err instanceof Error ? err.message : String(err) })
-      throw err
-    } finally {
-      clearTimeout(timeout)
-      if (
-        requestId === monitorRequestSeq
-        && get().workspaceKey === workspaceKey
-        && currentWorkspaceKey() === workspaceKey
-      ) {
-        set({ loading: false })
-      }
-    }
+  selectTask(name, match) {
+    return loadMonitorSelection(name, '', false, match?.field === 'log' ? match : null)
   },
-  async selectLogFile(logName: string, expanded = false) {
-    const { selectedTaskName } = get()
-    if (!selectedTaskName) return
-    const requestId = ++monitorRequestSeq
-    const workspaceKey = currentWorkspaceKey()
-    if (get().workspaceKey !== workspaceKey) {
-      return
-    }
-    monitorLogController?.abort()
-    const controller = new AbortController()
-    monitorLogController = controller
-    const timeout = setTimeout(() => controller.abort(new Error('Log loading timed out. Please retry.')), 10_000)
-    set({
-      requestedLog: logName,
-      selectedLog: logName,
-      logMatch: null,
-      logError: '',
-      logGeneration: requestId,
-      ...replaceMonitorLogContent(get(), ''),
-      logOffset: 0,
-      logIdentity: '',
-      logRevision: '',
-      logTailTruncated: false,
-      logTailByteLimited: false,
-      logTailExpanded: expanded,
-      loading: true,
-    })
-    try {
-      const logs = await api.getTaskLogs(selectedTaskName, {
-        logFileName: logName,
-        tailLines: monitorPreviewTailLines(currentMonitorScrollback(), expanded),
-      }, controller.signal)
-      if (
-        requestId !== monitorRequestSeq
-        || get().selectedTaskName !== selectedTaskName
-        || get().selectedLog !== logName
-        || get().workspaceKey !== workspaceKey
-        || currentWorkspaceKey() !== workspaceKey
-      ) {
-        return
-      }
-      set({
-        ...replaceMonitorLogContent(get(), logs.content),
-        logOffset: logs.offset,
-        logIdentity: String(logs.log_identity || ''),
-        logRevision: logs.log_revision || '',
-        availableLogs: logs.available_logs,
-        selectedLog: logs.selected_log,
-        logTailTruncated: Boolean(logs.tail_truncated),
-        logTailByteLimited: Boolean(logs.tail_byte_limited),
-      })
-    } catch (err) {
-      if (requestId !== monitorRequestSeq || get().workspaceKey !== workspaceKey) return
-      set({ logError: err instanceof Error ? err.message : String(err) })
-      throw err
-    } finally {
-      clearTimeout(timeout)
-      if (
-        requestId === monitorRequestSeq
-        && get().workspaceKey === workspaceKey
-        && currentWorkspaceKey() === workspaceKey
-      ) {
-        set({ loading: false })
-      }
-    }
+  async selectLogFile(logName, expanded = false) {
+    const task = get().selectedTaskName
+    if (task) await loadMonitorSelection(task, logName, expanded, null)
   },
   appendLog(text: string) {
     set(s => appendMonitorLogContent(s, text))
   },
   clearLog() {
     set({ ...replaceMonitorLogContent(get(), ''), logOffset: 0, logIdentity: '', logRevision: '',
-      logTailTruncated: false, logTailByteLimited: false, logTailExpanded: false })
+      logTailTruncated: false, logTailByteLimited: false, logTailExpanded: false, logHistory: 'ready' })
   },
   clearTask() {
     monitorLogController?.abort()
     set({ ...replaceMonitorLogContent(get(), ''), selectedTaskName: null, logMatch: null, logError: '',
       logGeneration: ++monitorRequestSeq, logOffset: 0, logIdentity: '', logRevision: '', availableLogs: [], requestedLog: '', selectedLog: '',
-      logTailTruncated: false, logTailByteLimited: false, logTailExpanded: false, loading: false })
+      logTailTruncated: false, logTailByteLimited: false, logTailExpanded: false, logHistory: 'ready', loading: false })
   },
   toggleExport(name) {
     const ids = new Set(get().exportIds)

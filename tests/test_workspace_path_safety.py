@@ -147,15 +147,14 @@ def test_bootstrap_rejects_simulated_reparse_workspace_before_initialization(
     assert list(workspace.iterdir()) == []
 
 
-def test_active_marker_rejects_simulated_reparse_file_before_write(tmp_path, simulate_reparse):
+def test_workspace_selection_ignores_legacy_active_marker(tmp_path, simulate_reparse):
     workspace = tmp_path / DEFAULT_ROOT_NAME / "train"
     workspace.mkdir(parents=True)
     marker = workspace.parent / ACTIVE_WORKSPACE_FILENAME
     marker.write_text("keep", encoding="utf-8")
     simulate_reparse(marker)
 
-    with pytest.raises(ValueError, match="must not be a symlink"):
-        launcher.mark_workspace_active(str(workspace))
+    assert Path(launcher.mark_workspace_active(str(workspace))) == workspace
 
     assert marker.read_text(encoding="utf-8") == "keep"
     assert not list(marker.parent.glob(f".{ACTIVE_WORKSPACE_FILENAME}.*.tmp"))

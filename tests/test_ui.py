@@ -859,7 +859,7 @@ def test_react_monitor_isolates_workspace_and_resets_replaced_log_streams():
     assert "exportIds: new Set()" in store
     assert "workspaceKey !== currentWorkspaceKey()" in store
     assert "get().monitorWorkspaceKey === workspaceKey" in store
-    assert "currentWorkspaceKey() !== workspaceKey" in store
+    assert "generation === monitorRequestSeq && workspace === currentWorkspaceKey()" in store
 
     assert "generationKey?: string" in log_stream
     assert "generationKeyRef.current !== connectedGenerationKey" in log_stream
@@ -901,7 +901,7 @@ def test_react_monitor_writes_terminal_deltas_without_full_screen_repaint():
     source = FRONTEND_MONITOR.read_text(encoding="utf-8")
 
     assert "const previous = view.frame" in source
-    assert "monitorLogAppendDelta(previous, { logContent, logTextVersion, logTextEnd })" in source
+    assert "monitorLogAppendDelta(previous, { logContent, logTextVersion, logTextEnd, logLastAppend })" in source
     assert "writer.append(nextChunk)" in source
     assert "writer.queuedChars + nextChunk.length <= MAX_MONITOR_LOG_CHARS" in source
     assert "normalize_log_newlines" not in source

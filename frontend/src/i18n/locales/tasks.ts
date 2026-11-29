@@ -384,6 +384,7 @@ export default {
   'Close this search match and return to the latest log': '关闭此搜索匹配并返回最新日志',
   'Showing up to {{lines}} recent log lines.': '最多显示最近 {{lines}} 行日志。',
   'Showing the end of a large log.': '当前显示大日志的末尾。',
+  'Loading earlier output…': '正在加载较早的输出…',
   'Load more history': '加载更多历史日志',
   'Read-only logs for {{name}}': '{{name}} 的只读日志',
   'Loading log…': '正在加载日志…',

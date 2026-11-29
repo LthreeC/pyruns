@@ -3519,6 +3519,30 @@ def test_save_settings_for_root_validates_complete_batch_before_writing(tmp_path
     assert not Path(f"{path}.lock").exists()
 
 
+def test_unchanged_settings_ignore_guards_and_keep_yaml_bytes(tmp_path, monkeypatch):
+    path = tmp_path / SETTINGS_FILENAME
+    original = b"# local formatting\r\nui_port: 8123\r\nglobal_env: {TAG: demo}\r\n"
+    path.write_bytes(original)
+    guard = Path(f"{path}.lock.guard")
+    guard.touch()
+    Path(f"{path}.lock").write_bytes(b"legacy writer")
+    monkeypatch.setattr(settings, "_open_settings_lock", lambda *_: pytest.fail("unexpected write lock"))
+    monkeypatch.setattr(settings.os, "replace", lambda *_: pytest.fail("unexpected replace"))
+    assert settings.read_settings(str(tmp_path))["ui_port"] == 8123
+    settings.save_settings_for_root(str(tmp_path), {"ui_port": 8123, "global_env": {"TAG": "demo"}})
+    settings.unset_setting_for_root(str(tmp_path), "conda_env")
+    settings.unset_setting_for_root(str(tmp_path / "absent"), "conda_env")
+    assert path.read_bytes() == original
+    assert not (tmp_path / "absent").exists()
+
+
+def test_edit_settings_preserves_yaml_scalar_types(tmp_path):
+    path = tmp_path / SETTINGS_FILENAME
+    path.write_text("global_env: {VALUE: true}\n", encoding="utf-8")
+    settings.save_setting_for_root(str(tmp_path), "global_env", {"VALUE": 1})
+    assert type(yaml.safe_load(path.read_text())["global_env"]["VALUE"]) is int
+
+
 def test_settings_writes_remove_unknown_keys_and_unset_removes_override(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

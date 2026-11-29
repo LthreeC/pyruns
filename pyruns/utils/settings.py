@@ -24,7 +24,7 @@ from pyruns.utils.process_utils import get_process_create_time
 from pyruns.utils.info_io import validate_workspace_file
 from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
 from pyruns.utils.lock_owner import mark_json_lock_released, parse_json_lock_owner
-from pyruns.utils.native_lock import LOCK_PROTOCOL, NativeFileGuard
+from pyruns.utils.native_lock import LOCK_PROTOCOL, NativeFileGuard, compatible_lock_protocol
 
 from pyruns._config import (
     SETTINGS_FILENAME,
@@ -190,7 +190,9 @@ def _settings_lock_is_stale(
     # Only a guard from the same locking domain proves the previous writer
     # has stopped. Windows and WSL can lock the same inode independently.
     owner = _settings_lock_owner(snapshot[1])
-    return bool(native_guard and owner and owner.get("lock_protocol") == LOCK_PROTOCOL)
+    return bool(native_guard and owner and compatible_lock_protocol(
+        str(owner.get("lock_protocol", "")), str(owner.get("host", "")),
+    ))
 
 
 def _quarantine_settings_lock(
@@ -399,6 +401,8 @@ def _read_settings_text(path: str) -> str:
     try:
         with open(path, "rb", opener=regular_file_opener) as handle:
             raw = read_bounded_bytes(handle, MAX_CONFIG_FILE_BYTES + 1)
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise ValueError(f"Could not read settings file '{path}': {exc}") from exc
     if len(raw) > MAX_CONFIG_FILE_BYTES:
@@ -447,14 +451,14 @@ def ensure_settings_file(root_dir: str = ROOT_DIR) -> str:
         os.path.dirname(path) or ".",
         label="Settings file",
     )
+    if os.path.lexists(path):
+        return path
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     validate_workspace_file(
         path,
         os.path.dirname(path) or ".",
         label="Settings file",
     )
-    if os.path.lexists(path):
-        return path
     _atomic_create_text_file(path, SETTINGS_TEMPLATE)
     validate_workspace_file(
         path,
@@ -464,9 +468,8 @@ def ensure_settings_file(root_dir: str = ROOT_DIR) -> str:
     return path
 
 
-def load_settings(root_dir: str = ROOT_DIR) -> Dict[str, Any]:
-    """Load and cache settings from disk with defaults merged in."""
-    global _cached
+def read_settings(root_dir: str) -> Dict[str, Any]:
+    """Read a workspace's settings without changing the active process settings."""
     path = _settings_path(root_dir)
     merged = dict(SETTINGS_DEFAULTS)
     validate_workspace_file(
@@ -475,17 +478,29 @@ def load_settings(root_dir: str = ROOT_DIR) -> Dict[str, Any]:
         label="Settings file",
     )
 
-    if os.path.lexists(path):
+    try:
         text = _read_settings_text(path)
-        data = _parse_settings_mapping(text, path)
-        merged.update(
-            (key, value)
-            for key, value in data.items()
-            if key in SETTINGS_DEFAULTS and setting_numbers_are_finite(value)
-        )
+    except FileNotFoundError:
+        return merged
+    data = _parse_settings_mapping(text, path)
+    merged.update(
+        (key, value)
+        for key, value in data.items()
+        if key in SETTINGS_DEFAULTS and setting_numbers_are_finite(value)
+    )
 
-    _cached = merged
     return merged
+
+
+def cache_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+    global _cached
+    _cached = settings
+    return settings
+
+
+def load_settings(root_dir: str = ROOT_DIR) -> Dict[str, Any]:
+    """Load and cache settings from disk with defaults merged in."""
+    return cache_settings(read_settings(root_dir))
 
 
 def reload_settings(root_dir: str = ROOT_DIR) -> Dict[str, Any]:
@@ -544,157 +559,121 @@ def _render_settings_mapping(values: Dict[str, Any], edited_text: str, path: str
 
     if edited_text:
         try:
-            if _parse_settings_mapping(edited_text, path) == values:
+            if _same_setting(_parse_settings_mapping(edited_text, path), values):
                 return edited_text
         except ValueError:
             pass
     return OmegaConf.to_yaml(OmegaConf.create(values), resolve=False)
 
 
-def save_settings_for_root(root_dir: str, values: Dict[str, Any]) -> None:
-    """Persist known settings together with one exclusive, atomic replace."""
+def _read_settings_document(path: str) -> tuple[str, Dict[str, Any]]:
+    try:
+        text = _read_settings_text(path)
+    except FileNotFoundError:
+        return "", {}
+    return text, _parse_settings_mapping(text, path, allow_empty_sequence=True)
 
-    updates = dict(values)
-    if not updates:
-        return
 
+def _same_setting(left: Any, right: Any) -> bool:
+    # YAML distinguishes booleans, integers and floats, including inside lists.
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_setting(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_setting(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
+def _replace_settings(
+    path: str, text: str, loaded: Dict[str, Any], updates: Dict[str, Any], remove: str | None,
+) -> None:
+    known = {key: value for key, value in loaded.items() if key in SETTINGS_DEFAULTS}
+    edited = ""
+    if known and len(known) == len(loaded):
+        if remove is not None:
+            if not isinstance(SETTINGS_DEFAULTS[remove], (dict, list)):
+                edited = _setting_block_pattern(remove).sub("", text)
+                edited = re.sub(r"\n{3,}", "\n\n", edited).lstrip("\n")
+        elif not any(isinstance(value, (dict, list)) for value in updates.values()):
+            edited = text
+            for key, value in updates.items():
+                line = f"{key}: {_yaml_scalar_to_text(value)}"
+                pattern = _setting_block_pattern(key)
+                if pattern.search(edited):
+                    edited = pattern.sub(lambda _, line=line: line, edited)
+                else:
+                    separator = "" if edited.endswith("\n") else "\n"
+                    edited = f"{edited}{separator}{line}\n"
+    if remove is not None:
+        known.pop(remove)
+    known.update(updates)
+    rendered = _render_settings_mapping(known, edited, path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=os.path.dirname(path) or ".")
+    try:
+        _write_settings_lock(fd, rendered)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def settings_write_lock(root_dir: str) -> threading.RLock:
+    """Serialize local writers to the same project settings, including UI cache publication."""
+    return _thread_lock_for(_settings_path(root_dir))
+
+
+def _edit_settings(
+    root_dir: str, updates: Dict[str, Any], *, remove: str | None = None, update_cache: bool = True,
+) -> None:
     path = _settings_path(root_dir)
-    validate_workspace_file(
-        path,
-        os.path.dirname(path) or ".",
-        label="Settings file",
-    )
-    for key, value in updates.items():
+    directory = os.path.dirname(path) or "."
+    validate_workspace_file(path, directory, label="Settings file")
+    for key in (updates if remove is None else (remove,)):
         if key not in SETTINGS_DEFAULTS:
             raise KeyError(f"Unknown setting: {key}")
+    for key, value in updates.items():
         if not setting_numbers_are_finite(value):
             raise ValueError(f"Setting {key} must contain only finite numbers")
 
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    validate_workspace_file(
-        path,
-        os.path.dirname(path) or ".",
-        label="Settings file",
-    )
-    with _thread_lock_for(path):
-        lock_fd, lock_path, lock_owner, lock_guard = _open_settings_lock(path)
-        tmp_path = ""
-        try:
-            text = ""
-            loaded: Dict[str, Any] = {}
-            if os.path.exists(path):
-                text = _read_settings_text(path)
+    def needs_write(values: Dict[str, Any]) -> bool:
+        if remove is not None:
+            return remove in values
+        return any(key not in values or not _same_setting(values[key], value) for key, value in updates.items())
 
-                loaded = _parse_settings_mapping(text, path, allow_empty_sequence=True)
+    with settings_write_lock(root_dir):
+        _, observed = _read_settings_document(path)
+        if needs_write(observed):
+            if not os.path.isdir(directory):
+                os.makedirs(directory, exist_ok=True)
+            validate_workspace_file(path, directory, label="Settings file")
+            lock = _open_settings_lock(path)
+            try:
+                # Another process may have committed a different key (or this edit).
+                text, current = _read_settings_document(path)
+                if needs_write(current):
+                    _replace_settings(path, text, current, updates, remove)
+            finally:
+                _close_settings_lock(*lock)
+        if update_cache:
+            _cached.update(updates)
+            if remove is not None:
+                _cached[remove] = SETTINGS_DEFAULTS[remove]
 
-            has_unknown_keys = any(item_key not in SETTINGS_DEFAULTS for item_key in loaded)
-            loaded = {
-                item_key: item_value
-                for item_key, item_value in loaded.items()
-                if item_key in SETTINGS_DEFAULTS
-            }
 
-            # Try to preserve template comments for scalar edits; the complete
-            # parsed result must still match the intended mapping before writing.
-            new_text = ""
-            if loaded and not has_unknown_keys and not any(
-                isinstance(value, (dict, list)) for value in updates.values()
-            ):
-                new_text = text
-                for key, value in updates.items():
-                    val_text = _yaml_scalar_to_text(value)
-                    pattern = _setting_block_pattern(key)
-                    if pattern.search(new_text):
-                        new_text = pattern.sub(lambda _, text=f"{key}: {val_text}": text, new_text)
-                    else:
-                        separator = "" if not new_text or new_text.endswith("\n") else "\n"
-                        new_text = f"{new_text}{separator}{key}: {val_text}\n"
-            loaded.update(updates)
-            new_text = _render_settings_mapping(loaded, new_text, path)
-
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{os.path.basename(path)}.",
-                suffix=".tmp",
-                dir=os.path.dirname(path) or ".",
-                text=True,
-            )
-            _write_settings_lock(fd, new_text)
-            os.replace(tmp_path, path)
-            tmp_path = ""
-        finally:
-            # Failed writes reach finally before the path is cleared.
-            if tmp_path:  # ty: ignore[redundant-condition]
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            _close_settings_lock(lock_fd, lock_path, lock_owner, lock_guard)
-
-        _cached.update(updates)
+def save_settings_for_root(root_dir: str, values: Dict[str, Any], *, update_cache: bool = True) -> None:
+    """Merge explicit overrides, writing only when their stored values change."""
+    if values:
+        _edit_settings(root_dir, dict(values), update_cache=update_cache)
 
 
 def save_setting_for_root(root_dir: str, key: str, value: Any) -> None:
-    """Persist one known key with an exclusive, atomic replace."""
-
     save_settings_for_root(root_dir, {key: value})
 
 
 def unset_setting_for_root(root_dir: str, key: str) -> None:
     """Remove one saved override so the built-in default becomes effective."""
-
-    path = _settings_path(root_dir)
-    validate_workspace_file(
-        path,
-        os.path.dirname(path) or ".",
-        label="Settings file",
-    )
-    if key not in SETTINGS_DEFAULTS:
-        raise KeyError(f"Unknown setting: {key}")
-
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    validate_workspace_file(
-        path,
-        os.path.dirname(path) or ".",
-        label="Settings file",
-    )
-    with _thread_lock_for(path):
-        lock_fd, lock_path, lock_owner, lock_guard = _open_settings_lock(path)
-        tmp_path = ""
-        try:
-            text = ""
-            loaded: Dict[str, Any] = {}
-            if os.path.exists(path):
-                text = _read_settings_text(path)
-                loaded = _parse_settings_mapping(text, path, allow_empty_sequence=True)
-
-            has_unknown_keys = any(item_key not in SETTINGS_DEFAULTS for item_key in loaded)
-            known = {
-                item_key: item_value
-                for item_key, item_value in loaded.items()
-                if item_key in SETTINGS_DEFAULTS and item_key != key
-            }
-            new_text = ""
-            if known and not has_unknown_keys and not isinstance(SETTINGS_DEFAULTS[key], (dict, list)):
-                new_text = _setting_block_pattern(key).sub("", text)
-                new_text = re.sub(r"\n{3,}", "\n\n", new_text).lstrip("\n")
-            new_text = _render_settings_mapping(known, new_text, path)
-
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{os.path.basename(path)}.",
-                suffix=".tmp",
-                dir=os.path.dirname(path) or ".",
-                text=True,
-            )
-            _write_settings_lock(fd, new_text)
-            os.replace(tmp_path, path)
-            tmp_path = ""
-        finally:
-            # Failed writes reach finally before the path is cleared.
-            if tmp_path:  # ty: ignore[redundant-condition]
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            _close_settings_lock(lock_fd, lock_path, lock_owner, lock_guard)
-
-        _cached[key] = SETTINGS_DEFAULTS[key]
+    _edit_settings(root_dir, {}, remove=key)

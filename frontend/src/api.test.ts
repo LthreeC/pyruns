@@ -78,6 +78,55 @@ it('revalidates six large previews without downloading the log bodies again', as
   expect(validators.slice(6)).toEqual(['v1', '', ''])
 })
 
+it('publishes the recent tail before history and revalidates the complete snapshot on return', async () => {
+  setWorkspaceContext('/progressive')
+  const body = { selected_log: 'run1.log', available_logs: ['run1.log'], log_identity: 'inode',
+    log_revision: 'rev', offset: 90000, tail_truncated: true }
+  const recent = { ...body, content: 'latest', preview_revision: 'small', tail_byte_limited: true, tail_limit_bytes: 65536 }
+  const full = { ...body, content: 'earlier\nlatest', preview_revision: 'full', tail_byte_limited: false, tail_limit_bytes: 4194304 }
+  const seen = vi.fn()
+  const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(recent)).mockImplementationOnce(async () => {
+    expect(seen).toHaveBeenCalledWith(recent)
+    return Response.json(full)
+  }).mockResolvedValueOnce(Response.json({ ...recent, content: '', preview_unchanged: true,
+    available_logs: ['run1.log', 'error.log'] }))
+  vi.stubGlobal('fetch', fetchMock)
+  const read = () => getTaskLogs('alpha', { tailLines: 1000 }, undefined, seen)
+  expect(await read()).toEqual(full)
+  expect(await read()).toMatchObject({ content: full.content, tail_byte_limited: false, tail_limit_bytes: 4194304,
+    available_logs: ['run1.log', 'error.log'] })
+  expect(seen).toHaveBeenCalledTimes(1)
+  expect(fetchMock.mock.calls.map(([url]) => {
+    const query = new URL(url, 'http://localhost').searchParams
+    return [query.get('tail_bytes'), query.get('known_preview')]
+  })).toEqual([['65536', ''], [null, ''], ['65536', 'small']])
+})
+
+it('does not pair a recent validator with history read after a same-size rewrite', async () => {
+  setWorkspaceContext('/rewrite')
+  const recent = { selected_log: 'run1.log', log_identity: 'inode', log_revision: 'one', offset: 80000,
+    preview_revision: 'before', content: 'before', tail_byte_limited: true }
+  const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(recent))
+    .mockResolvedValueOnce(Response.json({ ...recent, log_revision: 'two', preview_revision: 'after', content: 'after' }))
+    .mockResolvedValueOnce(Response.json({ ...recent, content: 'small', preview_revision: 'three', tail_byte_limited: false }))
+  vi.stubGlobal('fetch', fetchMock)
+  const seen = vi.fn()
+  const read = () => getTaskLogs('alpha', { tailLines: 1000 }, undefined, seen)
+  expect((await read()).content).toBe('after')
+  expect((await read()).content).toBe('small')
+  expect(fetchMock.mock.calls[2][0]).toMatch(/known_preview=$/)
+  expect(seen).toHaveBeenCalledTimes(1)
+})
+
+it('skips the older disk read when the user leaves during the first paint', async () => {
+  const controller = new AbortController()
+  const recent = { content: 'recent', tail_byte_limited: true }
+  const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(recent))
+  vi.stubGlobal('fetch', fetchMock)
+  await getTaskLogs('abandoned', { tailLines: 1000 }, controller.signal, () => controller.abort())
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
 it('reuses the live log list only for a validated file and periodically requests the full list', async () => {
   setWorkspaceContext('/monitor')
   const clock = vi.spyOn(performance, 'now').mockReturnValue(100)

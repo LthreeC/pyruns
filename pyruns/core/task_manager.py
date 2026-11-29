@@ -179,6 +179,7 @@ class TaskManager:
         watch_task_changes: bool = False,
         reconcile_unowned_running: bool | None = None,
         include_other_devices: bool = False,
+        read_only_refresh: bool = False,
     ):
         if tasks_dir is None:
             from pyruns._config import ROOT_DIR
@@ -218,6 +219,7 @@ class TaskManager:
         self._shutdown_cleanup_done = False
         self._shutdown_cleanup_in_progress = False
         self.owns_task_lifecycle = bool(owns_task_lifecycle)
+        self.read_only_refresh = read_only_refresh
         # Read-only observers normally leave lifecycle recovery to the owning
         # manager.  One-shot CLI readers can opt into the same local stale-run
         # check without starting a scheduler thread.  ``None`` keeps this
@@ -1343,6 +1345,17 @@ class TaskManager:
         # A process may exist even though this account cannot inspect it.
         return self._pid_may_exist(pid) and get_process_create_time(pid) is None
 
+    def _recover_task_result(
+        self, task_dir: str, info: Dict[str, Any], *, persist: bool,
+    ) -> tuple[Dict[str, Any], bool]:
+        updated, recovered = recover_run_result(
+            task_dir, info, read_only=lambda: not persist or self._is_git_snapshot(info, task_dir),
+        )
+        if recovered and not persist:
+            # Continue checking the active record even if NFS caches its stat.
+            updated["_terminal_write_pending"] = True
+        return updated, recovered
+
     def _reconcile_unowned_task_info(
         self,
         task_name: str,
@@ -1350,14 +1363,17 @@ class TaskManager:
         info: Dict[str, Any],
         *,
         raise_on_error: bool = False,
+        persist: bool | None = None,
     ) -> tuple[Dict[str, Any], bool]:
+        if persist is None:
+            persist = not self.read_only_refresh
         try:
-            info, recovered = recover_run_result(task_dir, info, read_only=lambda: self._is_git_snapshot(info, task_dir))
+            info, recovered = self._recover_task_result(task_dir, info, persist=persist)
         except (OSError, ValueError) as exc:
             if raise_on_error:
                 raise
             return self._info_with_pending_terminal_write(
-                info, f"Could not persist final task metadata: {exc}",
+                info, f"Could not {'persist final task metadata' if persist else 'read final task result'}: {exc}",
             ), True
         if recovered:
             return info, True
@@ -1378,6 +1394,17 @@ class TaskManager:
                 return info, False
         elif self._running_info_has_live_owner(info):
             return info, False
+
+        if not persist:
+            # A viewer can show a verified local exit. Its observation time is
+            # not the process exit time. Only a writer finalizes the disk record.
+            observed = copy.deepcopy(info)
+            self._apply_terminal_status_to_info(
+                observed, run_index=run_slot_count(info), finish_now="",
+                final_status="cancelled" if info.get("cancel_requested_at") else "failed",
+            )
+            observed["_terminal_write_pending"] = True
+            return observed, True
 
         try:
             self._mark_failed_on_disk(
@@ -1409,6 +1436,24 @@ class TaskManager:
         pending["_load_error"] = message
         pending["_terminal_write_pending"] = True
         return pending
+
+    def persist_observed_completion(self, task_name: str) -> None:
+        """Reconcile a displayed terminal result before an explicit task mutation."""
+        if not self.read_only_refresh:
+            return
+        with self._lock:
+            task = self._tasks_by_name.get(task_name)
+            if not task or not task.get("_terminal_write_pending"):
+                return
+            task_dir = task["dir"]
+        info = load_task_metadata(task_dir, raise_error=True)
+        self._reconcile_unowned_task_info(task_name, task_dir, info, persist=True, raise_on_error=True)
+
+    def observe_task_info(self, name: str, task_dir: str, info: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve a fresh read for CLI, reports and run comparisons."""
+        if info.get("status") not in {"running", "queued"}:
+            return info
+        return self._reconcile_unowned_task_info(name, task_dir, info, persist=False, raise_on_error=True)[0]
 
     @staticmethod
     def _same_task_dir(left: str | None, right: str | None) -> bool:
@@ -1753,7 +1798,12 @@ class TaskManager:
         more often than payload hashing; changed metadata always loads payloads.
         Explicit lifecycle validation continues to use refresh_from_disk.
         """
-        with self._ui_refresh_lock:
+        # A warm viewer can serve the last snapshot while another request or
+        # watcher is doing I/O. Cold loads and explicit refreshes wait for it.
+        wait = not self.read_only_refresh or force or self._last_ui_refresh_time is None
+        if not self._ui_refresh_lock.acquire(blocking=wait):
+            return None
+        try:
             now = time.monotonic()
             with self._lock:
                 revision = self._ui_refresh_revision
@@ -1803,6 +1853,8 @@ class TaskManager:
                         self._last_discovery_refresh_time = completed
                     if payload_due:
                         self._last_payload_refresh_time = completed
+        finally:
+            self._ui_refresh_lock.release()
         if changed:
             self.trigger_update()
         return changed
@@ -1918,10 +1970,19 @@ class TaskManager:
                         task["name"], task["dir"], info, raise_on_error=raise_on_error,
                     )
                 else:
-                    info, _ = recover_run_result(
-                        task["dir"], info, read_only=lambda current=info, path=task["dir"]: self._is_git_snapshot(current, path),
+                    info, _ = self._recover_task_result(
+                        task["dir"], info, persist=not self.read_only_refresh,
                     )
 
+                # A slow config read must not block every cached task in the registry.
+                payload_fields = self._read_payload_fields(
+                    task, info, reuse=(not force_all and not raise_on_error and not payload_changed
+                                       and task.get("_info_signature") == info_signature
+                                       and task.get("task_identity") == task_identity
+                                       and task.get("_payload_signature") is not None
+                                       and task.get("status") == info.get("status")
+                                       and not task.get("_load_error")),
+                )
                 with self._lock:
                     existing = self._tasks_by_name.get(task["name"])
                     if existing is not task or task.get("_registry_revision", 0) != revision:
@@ -1931,13 +1992,7 @@ class TaskManager:
                     self._apply_info_to_task(
                         existing, info, mtime_ns=mtime_ns,
                         info_signature=info_signature,
-                        task_identity=task_identity,
-                        reuse_payload=(not force_all and not raise_on_error and not payload_changed
-                                       and existing.get("_info_signature") == info_signature
-                                       and existing.get("task_identity") == task_identity
-                                       and existing.get("_payload_signature") is not None
-                                       and existing.get("status") == info.get("status")
-                                       and not existing.get("_load_error")),
+                        task_identity=task_identity, payload_fields=payload_fields,
                     )
                     if existing.get("status") not in {"running", "queued"}:
                         self._clear_running_locked(task["name"])
@@ -2836,6 +2891,7 @@ class TaskManager:
 
     def rename_task(self, old_name: str, new_name: str) -> tuple[bool, str]:
         """Rename a task by renaming both the folder and the stored task name."""
+        self.persist_observed_completion(old_name)
         new_name = str(new_name or "")
         if not new_name:
             return False, "Task name cannot be empty"
@@ -3350,6 +3406,8 @@ class TaskManager:
 
     def delete_tasks(self, task_ids: List[str]) -> List[str]:
         """Soft-delete tasks by moving folders into .trash."""
+        for task_id in task_ids:
+            self.persist_observed_completion(task_id)
         candidates: list[Dict[str, Any]] = []
         seen: set[str] = set()
         with self._lock:
@@ -6075,7 +6133,7 @@ class TaskManager:
         mtime_ns: int | None = None,
         info_signature: tuple[int, ...] | None = None,
         task_identity: str | None = None,
-        reuse_payload: bool = False,
+        payload_fields: Dict[str, Any] | None = None,
     ) -> None:
         """Refresh under the registry lock, retaining indexes on payload-only edits."""
         registered = self._tasks_by_name.get(task.get("name", "")) is task
@@ -6083,7 +6141,7 @@ class TaskManager:
         try:
             self._apply_info_to_task_fields(
                 task, info, mtime_ns=mtime_ns, info_signature=info_signature,
-                task_identity=task_identity, reuse_payload=reuse_payload,
+                task_identity=task_identity, payload_fields=payload_fields,
             )
         finally:
             # A failed payload load can still have copied new lifecycle fields.
@@ -6097,6 +6155,20 @@ class TaskManager:
             task.get("task_order"), task_sort_key(task)[1],
         )
 
+    @staticmethod
+    def _read_payload_fields(task: Dict[str, Any], info: Dict[str, Any], *, reuse: bool = False) -> Dict[str, Any]:
+        kind = normalize_task_kind(info.get("task_kind", info.get("config_mode", task.get("task_kind", TASK_KIND_CONFIG))))
+        filename = resolve_task_config_file(info, kind, task["dir"])
+        fields: Dict[str, Any] = {"task_kind": kind, "config_file": filename}
+        error = ""
+        if not reuse or (filename, kind) != (task.get("config_file"), task.get("task_kind")):
+            loaded_kind, config, text, error, signature = read_task_payload_snapshot(
+                task["dir"], {**info, "config_file": filename}, config_view=True,
+            )
+            fields.update(task_kind=loaded_kind or kind, config=config, config_text=text, _payload_signature=signature)
+        fields["_load_error"] = "; ".join(message for message in (info.get("_load_error"), error) if message)
+        return fields
+
     @classmethod
     def _apply_info_to_task_fields(
         cls,
@@ -6106,10 +6178,11 @@ class TaskManager:
         mtime_ns: int | None = None,
         info_signature: tuple[int, ...] | None = None,
         task_identity: str | None = None,
-        reuse_payload: bool = False,
+        payload_fields: Dict[str, Any] | None = None,
     ) -> None:
         """Copy task_info.json fields used by UI and scheduler."""
-        previous_payload = (task.get("config_file"), task.get("task_kind"))
+        if payload_fields is None:
+            payload_fields = cls._read_payload_fields(task, info)
         if "track_store" in info:
             task["track_store"] = copy.deepcopy(info["track_store"])
         else:
@@ -6142,16 +6215,7 @@ class TaskManager:
                 "launch_workdir": info.get("launch_workdir"),
                 "launch_started_at": info.get("launch_started_at"),
                 "launch_run_index": info.get("launch_run_index"),
-                "task_kind": normalize_task_kind(
-                    info.get("task_kind", info.get("config_mode", task.get("task_kind", TASK_KIND_CONFIG)))
-                ),
-                "config_file": resolve_task_config_file(
-                    info,
-                    normalize_task_kind(
-                        info.get("task_kind", info.get("config_mode", task.get("task_kind", TASK_KIND_CONFIG)))
-                    ),
-                    task["dir"],
-                ),
+                **payload_fields,
                 "_config_file_explicit": bool(str(info.get("config_file", "") or "").strip()),
                 "start_times": info.get("start_times", []),
                 "finish_times": info.get("finish_times", []),
@@ -6182,20 +6246,6 @@ class TaskManager:
         # A stat here could tag old info with a newer writer's file identity,
         # causing every subsequent refresh to skip that writer's changes.
         task["_info_signature"] = info_signature
-        load_error = ""
-        # Active metadata must be read even with cached NFS attributes. A state
-        # poll can still reuse the parsed payload until its next content probe.
-        if not reuse_payload or previous_payload != (task["config_file"], task["task_kind"]):
-            loaded_kind, loaded_config, loaded_text, load_error, payload_signature = read_task_payload_snapshot(
-                task["dir"], {**info, "config_file": task["config_file"]}, config_view=True,
-            )
-            task["_payload_signature"] = payload_signature
-            task["task_kind"] = loaded_kind or task.get("task_kind", TASK_KIND_CONFIG)
-            task["config"] = loaded_config
-            task["config_text"] = loaded_text
-        task["_load_error"] = "; ".join(
-            message for message in (info.get("_load_error"), load_error) if message
-        )
         if info.get("_terminal_write_pending"):
             task["_terminal_write_pending"] = True
         else:

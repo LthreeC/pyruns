@@ -172,7 +172,6 @@ def test_compare_runs_keeps_both_reads_in_one_workspace_and_rejects_stale_reques
     client = _client(runtime)
     entered = threading.Event()
     proceed = threading.Event()
-    switch_attempted = threading.Event()
     switched = threading.Event()
     from pyruns.web import runtime as runtime_module
     load = runtime_module.load_task_metadata
@@ -186,7 +185,6 @@ def test_compare_runs_keeps_both_reads_in_one_workspace_and_rejects_stale_reques
     monkeypatch.setattr(runtime_module, "load_task_metadata", paused_read)
 
     def switch():
-        switch_attempted.set()
         runtime.reload(str(second))
         switched.set()
 
@@ -195,13 +193,12 @@ def test_compare_runs_keeps_both_reads_in_one_workspace_and_rejects_stale_reques
                               headers={"X-Pyruns-Workspace": quote(str(first), safe="")})
         assert entered.wait(5)
         changing = pool.submit(switch)
-        assert switch_attempted.wait(5)
         try:
-            assert not switched.wait(0.05)
+            assert switched.wait(3)
         finally:
             proceed.set()
         response = reading.result(timeout=10)
         changing.result(timeout=10)
-    assert response.status_code == 200, response.text
+    assert response.status_code == 409 and response.json()["code"] == "workspace_changed"
     stale = client.get("/api/tasks/same/runs/2/compare?other_run=1", headers={"X-Pyruns-Workspace": quote(str(first), safe="")})
     assert stale.status_code == 409 and stale.json()["code"] == "workspace_changed"

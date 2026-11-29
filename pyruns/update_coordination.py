@@ -698,7 +698,12 @@ class CoordinationStore:
         return request if self.request_is_active(request) else None
 
     def read_request(self) -> dict[str, Any] | None:
+        """Read an atomic snapshot. Only repairing an expired operation needs a writer."""
+        request = self.read_request_locked(allow_missing=True)
+        if request is None or not self.request_is_stale(request):
+            return request
         with self.locked():
+            # A live owner may have renewed or replaced it since our read.
             return self.current_request_locked()
 
     def write_request_locked(self, request: dict[str, Any]) -> None:

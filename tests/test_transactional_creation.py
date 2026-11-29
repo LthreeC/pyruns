@@ -21,7 +21,6 @@ import pyruns.launcher as launcher
 import pyruns.utils.info_io as info_io
 from pyruns.cli import commands
 from pyruns._config import (
-    ACTIVE_WORKSPACE_FILENAME,
     CONFIG_DEFAULT_FILENAME,
     CONFIG_FILENAME,
     DEFAULT_ROOT_NAME,
@@ -29,6 +28,43 @@ from pyruns._config import (
 )
 from pyruns.core.task_generator import TaskGenerator
 from pyruns.core.task_manager import TaskManager
+
+
+def _save_setting_after_snapshot(root, key, value, barrier):
+    from unittest.mock import patch
+    from pyruns.utils import settings
+
+    acquire = settings._open_settings_lock
+    def synchronize(path):
+        barrier.wait(timeout=10)
+        return acquire(path)
+    with patch.object(settings, "_open_settings_lock", synchronize):
+        settings.save_setting_for_root(root, key, value)
+
+
+def test_settings_writers_merge_changes_after_overlapping_reads(tmp_path):
+    from pyruns._config import SETTINGS_FILENAME
+
+    path = tmp_path / SETTINGS_FILENAME
+    path.write_text("log_level: DEBUG\n", encoding="utf-8")
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    workers = [ctx.Process(target=_save_setting_after_snapshot, args=(str(tmp_path), key, value, barrier))
+               for key, value in (("ui_port", 8173), ("conda_env", "training"))]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+    assert yaml.safe_load(path.read_text(encoding="utf-8")) == {
+        "log_level": "DEBUG", "ui_port": 8173, "conda_env": "training",
+    }
 
 
 def _create_task_in_process(tasks_root, value, barrier, result_queue):
@@ -844,11 +880,24 @@ def test_script_info_replace_failure_preserves_previous_file(tmp_path, monkeypat
     assert list(workspace.glob(f".{SCRIPT_INFO_FILENAME}.*.tmp")) == []
 
 
-def test_active_marker_replace_failure_preserves_previous_file(tmp_path, monkeypatch):
+def test_repeated_cli_shell_bootstrap_performs_no_workspace_writes(tmp_path, monkeypatch):
+    project = str(tmp_path / "_pyruns_")
+    root = launcher.bootstrap_shell_workspace(project)
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail(f"unexpected write on reopen: {args}")
+
+    monkeypatch.setattr(os, "mkdir", unexpected_write)
+    monkeypatch.setattr(os, "replace", unexpected_write)
+    monkeypatch.setattr(os, "fsync", unexpected_write)
+    assert launcher.bootstrap_shell_workspace(project) == root
+
+
+def test_template_import_replace_failure_preserves_previous_file(tmp_path, monkeypatch):
     project_root = tmp_path / "_pyruns_"
     workspace = project_root / "train"
     workspace.mkdir(parents=True)
-    marker = project_root / ACTIVE_WORKSPACE_FILENAME
+    marker = workspace / CONFIG_DEFAULT_FILENAME
     marker.write_text("old", encoding="utf-8")
     fsync_calls: list[int] = []
     real_fsync = os.fsync
@@ -858,7 +907,7 @@ def test_active_marker_replace_failure_preserves_previous_file(tmp_path, monkeyp
         return real_fsync(fd)
 
     def fail_replace(source, destination):
-        assert Path(source).parent == project_root
+        assert Path(source).parent == workspace
         assert Path(destination) == marker
         assert Path(source).read_text(encoding="utf-8") == "train"
         raise PermissionError("replace blocked")
@@ -867,20 +916,20 @@ def test_active_marker_replace_failure_preserves_previous_file(tmp_path, monkeyp
     monkeypatch.setattr(launcher.os, "replace", fail_replace)
 
     with pytest.raises(PermissionError, match="replace blocked"):
-        launcher.mark_workspace_active(str(workspace))
+        launcher._write_if_changed(str(marker), b"train")
 
     assert fsync_calls
     assert marker.read_text(encoding="utf-8") == "old"
-    assert list(project_root.glob(f".{ACTIVE_WORKSPACE_FILENAME}.*.tmp")) == []
+    assert list(workspace.glob(f".{CONFIG_DEFAULT_FILENAME}.*.tmp")) == []
 
 
-@pytest.mark.parametrize("metadata_kind", ["script_info", "active_marker"])
+@pytest.mark.parametrize("metadata_kind", ["script_info", "template"])
 def test_workspace_metadata_fsyncs_parent_after_atomic_replace(
     tmp_path,
     monkeypatch,
     metadata_kind,
 ):
-    workspace = tmp_path / ("_pyruns_/train" if metadata_kind == "active_marker" else "workspace")
+    workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True)
     synced: list[str] = []
 
@@ -895,8 +944,8 @@ def test_workspace_metadata_fsyncs_parent_after_atomic_replace(
         target = workspace / SCRIPT_INFO_FILENAME
         assert json.loads(target.read_text(encoding="utf-8"))["script_name"] == "train"
     else:
-        launcher.mark_workspace_active(str(workspace))
-        target = workspace.parent / ACTIVE_WORKSPACE_FILENAME
+        target = workspace / CONFIG_DEFAULT_FILENAME
+        launcher._write_if_changed(str(target), b"train")
         assert target.read_text(encoding="utf-8") == "train"
 
     assert len(synced) == 1

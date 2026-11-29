@@ -216,28 +216,38 @@ def load_yaml(path: str) -> DictConfig:
 
 
 def _read_yaml_text_limited(path: str) -> str:
+    return _read_yaml_bytes_limited(path).decode("utf-8-sig")
+
+
+def _read_yaml_bytes_limited(path: str) -> bytes:
     with open(path, "rb", opener=regular_file_opener) as handle:
         raw = read_bounded_bytes(handle, MAX_CONFIG_FILE_BYTES + 1)
     if len(raw) > MAX_CONFIG_FILE_BYTES:
         raise ValueError(
             f"YAML file is too large (max {MAX_CONFIG_FILE_BYTES} bytes): {path}"
         )
-    return raw.decode("utf-8-sig")
+    return raw
 
 
 def load_yaml_strict(path: str) -> DictConfig:
     """Load a mapping YAML file or raise a descriptive error."""
+    return read_yaml_mapping(path)[1]
+
+
+def read_yaml_mapping(path: str) -> tuple[bytes, DictConfig]:
+    """Return the exact bytes and parsed mapping from a single file snapshot."""
     if not os.path.exists(path):
         raise FileNotFoundError(path)
     try:
-        data = load_config_text(_read_yaml_text_limited(path))
+        raw = _read_yaml_bytes_limited(path)
+        data = load_config_text(raw.decode("utf-8-sig"))
     except (yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"Invalid YAML in '{path}': {exc}") from exc
     except UnicodeDecodeError as exc:
         raise ValueError(f"YAML file is not valid UTF-8: {path}") from exc
     if not isinstance(data, DictConfig):
         raise ValueError(f"YAML root must be a mapping: {path}")
-    return data
+    return raw, data
 
 
 def save_yaml(path: str, data: Any) -> None:

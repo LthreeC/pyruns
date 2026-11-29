@@ -21,6 +21,7 @@ from pyruns._config import (
 )
 from pyruns.utils import get_logger, get_now_str
 from pyruns.utils.info_io import (
+    existing_workspace_script,
     load_script_info,
     run_slot_count,
     save_task_info,
@@ -573,7 +574,7 @@ class TaskGenerator:
         workspace_dir = os.path.dirname(self.root_dir)
         script_info = load_script_info(workspace_dir)
         script_path = str(script_info.get("script_path", "") or "")
-        return script_path if script_path and os.path.exists(script_path) else ""
+        return existing_workspace_script(workspace_dir, script_path)
 
     @staticmethod
     def _clean_task_config(config: Dict[str, Any] | DictConfig) -> DictConfig:

@@ -824,9 +824,8 @@ def test_ui_uses_positional_workspace_target_and_rejects_old_selectors(
         "port": None,
         "open_browser": None,
     }
-    assert (tmp_path / "_pyruns_" / ".active_workspace").read_text(
-        encoding="utf-8"
-    ) == "train"
+    assert Path(os.environ[commands.ENV_KEY_ROOT]) == tmp_path / "_pyruns_" / "train"
+    assert not (tmp_path / "_pyruns_" / ".active_workspace").exists()
 
     (tmp_path / "_pyruns_" / "train").rename(tmp_path / "_pyruns_" / "named.py")
     launched.clear()
@@ -836,9 +835,8 @@ def test_ui_uses_positional_workspace_target_and_rejects_old_selectors(
         "port": None,
         "open_browser": None,
     }
-    assert (tmp_path / "_pyruns_" / ".active_workspace").read_text(
-        encoding="utf-8"
-    ) == "named.py"
+    assert Path(os.environ[commands.ENV_KEY_ROOT]) == tmp_path / "_pyruns_" / "named.py"
+    assert not (tmp_path / "_pyruns_" / ".active_workspace").exists()
 
     removed = _run_cli(tmp_path, "ui", "--shell")
     assert removed.returncode == 2
@@ -847,6 +845,24 @@ def test_ui_uses_positional_workspace_target_and_rejects_old_selectors(
     old_workspace_form = _run_cli(tmp_path, "-w", "train", "ui")
     assert old_workspace_form.returncode == 2
     assert "ui does not use -w/--workspace" in old_workspace_form.stderr
+
+
+def test_ui_reuses_argparse_template_and_dev_can_regenerate_it(tmp_path, monkeypatch):
+    from pyruns.cli import commands
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(commands, "_launch_ui", lambda **kwargs: 0)
+    script = tmp_path / "train.py"
+    script.write_text("import argparse\np = argparse.ArgumentParser()\np.add_argument('--epochs', default=3)\n")
+    assert main(["ui", str(script), "--no-browser"]) == 0
+    template = tmp_path / "_pyruns_" / "train" / "config_default.yaml"
+    template.write_text("epochs: 99\n")
+    assert main(["ui", str(script), "--no-browser"]) == 0
+    assert yaml.safe_load(template.read_text()) == {"epochs": 99}
+    server = SimpleNamespace(pid=os.getpid(), wait=lambda: 0)
+    monkeypatch.setattr(commands.subprocess, "Popen", lambda *args, **kwargs: server)
+    assert main(["dev", str(script), "--no-browser"]) == 0
+    assert yaml.safe_load(template.read_text()) == {"epochs": 3}
 
 
 def test_bare_ui_reuses_nearest_project_from_nested_directory(tmp_path, monkeypatch):
@@ -914,9 +930,8 @@ def test_ui_treats_an_existing_workspace_ending_in_py_as_a_workspace(
         "port": None,
         "open_browser": False,
     }
-    assert (tmp_path / "_pyruns_" / ".active_workspace").read_text(
-        encoding="utf-8"
-    ) == "archive.py"
+    assert Path(os.environ[commands.ENV_KEY_ROOT]) == dotted_workspace
+    assert not (tmp_path / "_pyruns_" / ".active_workspace").exists()
 
 
 @pytest.mark.parametrize(
@@ -3072,7 +3087,7 @@ def test_show_json_encodes_yaml_dates_as_iso_8601(tmp_path):
 
 @pytest.mark.parametrize("status", ["queued", "running"])
 @pytest.mark.parametrize("rule", ["off", "2-20-70-15-2"])
-def test_show_hides_internal_gpu_disable_but_keeps_explicit_rules(tmp_path, monkeypatch, capsys, status, rule):
+def test_show_hides_internal_gpu_disable_but_keeps_explicit_rules(tmp_path, capsys, status, rule):
     from pyruns.cli import commands
     from pyruns.core.task_generator import TaskGenerator
 
@@ -3081,16 +3096,16 @@ def test_show_hides_internal_gpu_disable_but_keeps_explicit_rules(tmp_path, monk
     update_task_info(task["dir"], lambda info: info.update({
         "status": status, "_attempt_id": "current-attempt", "_gpu_wait_override": override,
     }))
-    monkeypatch.setattr(commands, "_resolve_task_run_reference", lambda *_: (task, None))
     args = SimpleNamespace(task="tracked", run=None)
 
-    assert commands.cmd_show(SimpleNamespace(json_output=False), args, None) == 0
-    human = capsys.readouterr().out
+    with commands._task_manager(str(tmp_path), lazy_scan=None, read_only_refresh=True) as manager:
+        assert commands.cmd_show(SimpleNamespace(json_output=False), args, manager) == 0
+        human = capsys.readouterr().out
+        assert commands.cmd_show(SimpleNamespace(json_output=True), args, manager) == 0
     if rule == "off":
         assert "GPU rule:" not in human
     else:
         assert f"GPU rule:   {rule}" in human
-    assert commands.cmd_show(SimpleNamespace(json_output=True), args, None) == 0
     record = json.loads(capsys.readouterr().out)
     assert record["gpu_wait_rule"] == (None if rule == "off" else rule)
     assert load_task_info(task["dir"])["_gpu_wait_override"] == override

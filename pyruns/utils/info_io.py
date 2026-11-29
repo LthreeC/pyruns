@@ -24,6 +24,7 @@ from pyruns._config import (
     QUEUE_LOG_FILENAME,
     RUN_LOGS_DIR,
     SCRIPT_INFO_FILENAME,
+    TASKS_DIR,
     TASK_INFO_FILENAME,
 )
 from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
@@ -351,6 +352,16 @@ def validate_tasks_root(tasks_dir: str) -> None:
             f"Tasks directory must not be a symlink, junction, or reparse point: {tasks_dir}"
         )
     validate_workspace_directory(os.path.dirname(absolute))
+
+
+def ensure_workspace_tasks_dir(workspace: str) -> str:
+    """Open the tasks directory, creating it on first use."""
+    tasks_dir = os.path.join(workspace, TASKS_DIR)
+    validate_tasks_root(tasks_dir)
+    if not os.path.isdir(tasks_dir):
+        os.makedirs(tasks_dir, exist_ok=True)
+        validate_tasks_root(tasks_dir)
+    return tasks_dir
 
 
 @lru_cache(maxsize=1024)
@@ -779,7 +790,16 @@ def save_task_info(task_dir: str, info: Dict[str, Any]) -> None:
         _save_full_task_info_unlocked(info_path, task_dir, payload)
 
 
-def load_script_info(run_root: str) -> Dict[str, Any]:
+def existing_workspace_script(run_root: str, saved_path: str) -> str:
+    """Resolve a saved script after a project is mounted at another path."""
+    if not saved_path or os.path.isfile(saved_path):
+        return saved_path
+    basename = os.path.basename(saved_path.replace("\\", "/"))
+    candidate = os.path.join(os.path.dirname(os.path.dirname(run_root)), basename)
+    return candidate if os.path.isfile(candidate) else ""
+
+
+def load_script_info(run_root: str, *, raise_error: bool = False) -> Dict[str, Any]:
     """Load script_info.json from the run root directory."""
     script_info_path = os.path.join(run_root, SCRIPT_INFO_FILENAME)
     try:
@@ -788,14 +808,16 @@ def load_script_info(run_root: str) -> Dict[str, Any]:
             run_root,
             label=SCRIPT_INFO_FILENAME,
         )
-        if not os.path.exists(script_info_path):
-            return {}
         return _load_json_object(
             script_info_path,
             max_bytes=MAX_SCRIPT_INFO_BYTES,
             label=SCRIPT_INFO_FILENAME,
         )
-    except Exception:
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        if raise_error:
+            raise ValueError(f"Could not read {script_info_path}: {exc}") from exc
         return {}
 
 
