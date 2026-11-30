@@ -4985,10 +4985,14 @@ def test_blocked_settings_save_is_bound_to_its_project(tmp_path, monkeypatch, sh
         save(*args, **kwargs)
 
     monkeypatch.setattr(runtime_module, "save_settings_for_root", blocked_save)
+    monkeypatch.setattr(runtime_module, "WORKSPACE_IO_JOIN_SECONDS", 0.1)
     with ThreadPoolExecutor(2) as pool:
         pending = pool.submit(runtime.update_runtime_settings, {"conda_env": "training-a"})
         try:
             assert entered.wait(3)
+            rejected = pool.submit(runtime.update_runtime_settings, {"conda_env": "training-b"})
+            with pytest.raises(runtime_module.WorkspaceBusyError, match="Settings are still saving"):
+                rejected.result(2)
             assert Path(pool.submit(runtime.change_run_root, str(b)).result(2)["run_root"]) == b
             assert runtime.settings["conda_env"] != "training-a"
         finally:
@@ -6025,6 +6029,103 @@ def test_slow_manager_scan_keeps_workspace_and_cached_list_responsive(tmp_path, 
         assert runtime.get_task("visible", refresh=False)["config"]["model"] == "changed"
     finally:
         release.set()
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("operation", ["manager", "refresh", "templates"])
+def test_followers_of_a_blocked_workspace_read_can_retry(tmp_path, monkeypatch, operation):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyruns.web import runtime as runtime_module
+
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "visible")
+    runtime = PyrunsRuntime(str(workspace))
+    runtime.detached_task_runs = True
+    monkeypatch.setattr(runtime_module, "WORKSPACE_IO_JOIN_SECONDS", 0.1)
+    entered, release = threading.Event(), threading.Event()
+
+    route = "/api/tasks?summary=true&force_refresh=true"
+    owner, method = runtime, "_task_manager_factory"
+    if operation == "refresh":
+        runtime.ensure_tasks_loaded()
+        owner, method = runtime.task_manager, "refresh_from_disk"
+    elif operation == "templates":
+        route = "/api/templates"
+        owner, method = runtime, "_read_template_options"
+    read = getattr(owner, method)
+
+    def paused(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(owner, method, paused)
+    try:
+        with TestClient(create_app(runtime)) as client, ThreadPoolExecutor(2) as pool:
+            ongoing = pool.submit(client.get, route)
+            try:
+                assert entered.wait(3)
+                blocked = pool.submit(client.get, route).result(2)
+                assert blocked.status_code == 503 and "still" in blocked.json()["detail"]
+                assert not ongoing.done()
+                assert client.get("/api/system/info").status_code == 200
+                if operation == "refresh":
+                    assert client.get("/api/tasks?summary=true").json()["items"][0]["name"] == "visible"
+                if operation == "manager":
+                    created = client.post("/api/generator/create", json={
+                        "name_prefix": "created", "mode": "yaml", "yaml_text": "epochs: 1", "append_timestamp": False,
+                    })
+                    assert created.status_code == 200 and created.json()["count"] == 1
+                    assert (workspace / TASKS_DIR / "created" / TASK_INFO_FILENAME).is_file()
+            finally:
+                release.set()
+            assert ongoing.result(3).status_code == 200
+            assert client.get(route).status_code == 200
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("route, method", [
+    ("/api/workspace", "get_workspace_info"),
+    ("/api/templates", "list_templates"),
+    ("/api/tasks", "list_tasks"),
+])
+def test_workspace_read_deadline_covers_the_first_request(tmp_path, monkeypatch, route, method):
+    from pyruns.web import app as web_app
+
+    workspace = _make_workspace(tmp_path, "main")
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    entered, release, finished = (threading.Event() for _ in range(3))
+    read = getattr(runtime, method)
+    calls = []
+
+    def blocked(**kwargs):
+        calls.append(method)
+        entered.set()
+        try:
+            assert release.wait(5)
+            return read(**kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(runtime, method, blocked)
+    monkeypatch.setattr(web_app, "WORKSPACE_READ_TIMEOUT_SEC", 0.3)
+    monkeypatch.setattr(web_app, "MAX_WORKSPACE_READS", 1)
+    try:
+        with TestClient(create_app(runtime)) as client:
+            try:
+                assert client.get(route).status_code == 504
+                assert entered.is_set() and not finished.is_set()
+                for _ in range(3):
+                    assert client.get(route).status_code == 503
+                assert calls == [method]
+                assert client.get("/api/system/info").status_code == 200
+            finally:
+                release.set()
+            assert finished.wait(3)
+            assert client.get(route).status_code == 200
+    finally:
         runtime.shutdown()
 
 
@@ -7086,9 +7187,9 @@ def test_slow_template_catalog_releases_workspace_and_rejects_stale_results(tmp_
             future = runtime._template_scan[1]
             original_result = future.result
 
-            def joined_result():
+            def joined_result(timeout=None):
                 joined.set()
-                return original_result()
+                return original_result(timeout=timeout)
 
             monkeypatch.setattr(future, "result", joined_result)
             same_read = pool.submit(runtime.list_templates)
@@ -8574,6 +8675,41 @@ def test_logs_websocket_ignores_emitter_for_another_run_log(tmp_path, log_stream
     assert payload["type"] == "chunk"
     assert payload["log_file_name"] == "run1.log"
     assert payload["content"].replace("\r", "") == "current run\n"
+
+
+def test_cancelled_log_read_does_not_hold_event_loop_shutdown(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "alpha", log_text="first\n")
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    entered, release, finished = (threading.Event() for _ in range(3))
+    read = runtime.get_task_logs
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        try:
+            assert release.wait(8)
+            return read(*args, **kwargs)
+        finally:
+            finished.set()
+
+    def close_client():
+        with TestClient(create_app(runtime)) as client:
+            with client.websocket_connect("/api/tasks/alpha/logs/stream"):
+                assert entered.wait(3)
+
+    monkeypatch.setattr(runtime, "get_task_logs", blocked)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                pool.submit(close_client).result(4)
+                assert not finished.is_set()
+            finally:
+                release.set()
+        assert finished.wait(3)
+    finally:
+        runtime.shutdown()
 
 
 def test_logs_websocket_initial_lookup_does_not_block_http(tmp_path, monkeypatch):

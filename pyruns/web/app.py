@@ -56,6 +56,7 @@ from pyruns.web.runtime import (
     PyrunsRuntime,
     TaskEnvConflictError,
     TaskNotesConflictError,
+    WorkspaceBusyError,
     WorkspaceChangedError,
     expected_workspace,
     workspace_open_deadline,
@@ -109,6 +110,8 @@ MAX_TASK_NOTES_CHARS = 1_000_000
 MAX_ENVIRONMENT_ITEMS = 1_024
 MAX_UI_WORKERS = 32
 WORKSPACE_OPEN_TIMEOUT_SEC = 15.0
+WORKSPACE_READ_TIMEOUT_SEC = 15.0
+MAX_WORKSPACE_READS = 8
 STOP_REQUEST_TIMEOUT_SEC = 15.0
 MAX_PARALLEL_STOP_REQUESTS = 4
 MAX_QUERY_CHARS = 2_048
@@ -127,10 +130,10 @@ LOG_STREAM_DROPPED_NOTICE = (
 )
 _LOCAL_WEB_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ASGI_TEST_HOST = "testserver"
-_StreamWorkResult = TypeVar("_StreamWorkResult")
+_WorkResult = TypeVar("_WorkResult")
 
 
-async def _finish_stream_work(work: Awaitable[_StreamWorkResult]) -> tuple[_StreamWorkResult, bool]:
+async def _finish_stream_work(work: Awaitable[_WorkResult]) -> tuple[_WorkResult, bool]:
     """Finish owned work even if its caller is cancelled, then report cancellation.
 
     A cancelled thread cannot be stopped after it acquires a reactive watch.
@@ -164,11 +167,11 @@ async def _close_stream_socket(websocket: WebSocket, code: int = 1000, reason: s
 
 async def _acquire_task_event_context(runtime: PyrunsRuntime, workspace_root: str | None = None) -> tuple[str, TaskManager]:
     context, cancelled = await _finish_stream_work(
-        asyncio.to_thread(runtime.get_task_event_stream_context, **({"workspace_root": workspace_root} if workspace_root is not None else {}))
+        run_in_threadpool(runtime.get_task_event_stream_context, **({"workspace_root": workspace_root} if workspace_root is not None else {}))
     )
     if cancelled:
         root, manager = context
-        await _finish_stream_work(asyncio.to_thread(runtime.release_task_event_stream_context, root, manager))
+        await _finish_stream_work(run_in_threadpool(runtime.release_task_event_stream_context, root, manager))
         raise asyncio.CancelledError
     return context
 
@@ -183,7 +186,7 @@ class _TaskLogDownloadResponse(StreamingResponse):
             remaining = download.size
             while remaining > 0:
                 chunk, cancelled = await _finish_stream_work(
-                    asyncio.to_thread(download.handle.read, min(64 * 1024, remaining))
+                    run_in_threadpool(download.handle.read, min(64 * 1024, remaining))
                 )
                 if cancelled:
                     raise asyncio.CancelledError
@@ -203,7 +206,7 @@ class _TaskLogDownloadResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await _finish_stream_work(asyncio.to_thread(self.download.handle.close))
+            await _finish_stream_work(run_in_threadpool(self.download.handle.close))
 
 
 def _compact_monitor_task(task: dict[str, Any]) -> dict[str, Any]:
@@ -724,10 +727,12 @@ def create_app(
             yield
         finally:
             if update_coordinator is not None:
-                await run_in_threadpool(update_coordinator.quiesce)
+                # The join is bounded and must run even if disk reads fill the worker pool.
+                update_coordinator.quiesce()
 
     app = FastAPI(title="Pyruns API", version=__version__, lifespan=lifespan)
     monitor_log_positions = _MonitorLogPositions()
+    workspace_read_slots = threading.BoundedSemaphore(MAX_WORKSPACE_READS)
     active_stops: set[tuple[str, str]] = set()
     stop_requests_lock = threading.Lock()
     app.state.runtime = runtime or PyrunsRuntime()
@@ -769,6 +774,10 @@ def create_app(
     @app.exception_handler(WorkspaceChangedError)
     async def workspace_changed_error(_request: Request, exc: WorkspaceChangedError) -> JSONResponse:
         return JSONResponse({"detail": str(exc), "code": "workspace_changed"}, status_code=409)
+
+    @app.exception_handler(WorkspaceBusyError)
+    async def workspace_busy(_request: Request, exc: WorkspaceBusyError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.middleware("http")
     async def protect_local_server(request: Request, call_next):
@@ -951,6 +960,28 @@ def create_app(
     def include_workspace_templates(request: Request) -> bool:
         return request.headers.get("X-Pyruns-Include-Templates") != "false"
 
+    async def run_workspace_read(
+        operation: Callable[..., _WorkResult], *args: Any, **kwargs: Any,
+    ) -> _WorkResult:
+        def read() -> _WorkResult:
+            # Cancellation can leave the worker waiting in the kernel. Release the slot in the worker.
+            if not workspace_read_slots.acquire(blocking=False):
+                raise WorkspaceBusyError("Several workspace reads are still in progress. Try again shortly.")
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                workspace_read_slots.release()
+
+        return await run_in_threadpool(read)
+
+    async def read_workspace(operation: Callable[..., _WorkResult], **kwargs: Any) -> _WorkResult:
+        try:
+            return await asyncio.wait_for(
+                run_workspace_read(operation, **kwargs), timeout=WORKSPACE_READ_TIMEOUT_SEC,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise HTTPException(504, "Reading the workspace timed out. Try again when storage responds.") from exc
+
     async def open_workspace(request: Request, operation: Callable, *args: str | None) -> dict[str, Any]:
         binding = workspace_open_deadline.set(time.monotonic() + WORKSPACE_OPEN_TIMEOUT_SEC)
         try:
@@ -968,8 +999,8 @@ def create_app(
             workspace_open_deadline.reset(binding)
 
     @app.get("/api/workspace")
-    def get_workspace(request: Request) -> dict[str, Any]:
-        return get_runtime().get_workspace_info(include_templates=include_workspace_templates(request))
+    async def get_workspace(request: Request) -> dict[str, Any]:
+        return await read_workspace(get_runtime().get_workspace_info, include_templates=include_workspace_templates(request))
 
     @app.post("/api/workspace/run-root")
     async def set_run_root(payload: RunRootRequest, request: Request) -> dict[str, Any]:
@@ -997,8 +1028,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/templates")
-    def get_templates() -> dict[str, Any]:
-        return {"items": get_runtime().list_templates()}
+    async def get_templates() -> dict[str, Any]:
+        return {"items": await read_workspace(get_runtime().list_templates)}
 
     @app.get("/api/templates/content")
     def get_template_content(value: str = Query(min_length=1, max_length=MAX_PATH_CHARS)) -> dict[str, Any]:
@@ -1183,7 +1214,7 @@ def create_app(
                     pass
                 updates.put_nowait(page)
 
-            pending = asyncio.create_task(asyncio.to_thread(
+            pending = asyncio.create_task(run_workspace_read(
                 runtime.search_tasks, query=query, status=status, offset=offset,
                 sources=selected_sources,
                 limit=limit, sort_mode=sort, search_field=search_field, cancelled=cancelled,
@@ -1206,6 +1237,8 @@ def create_app(
                         yield json.dumps({"type": "error", "status": 409 if isinstance(exc, WorkspaceChangedError) else 422,
                                           **({"code": "workspace_changed"} if isinstance(exc, WorkspaceChangedError) else {}),
                                           "detail": str(exc)}) + "\n"
+                    except WorkspaceBusyError as exc:
+                        yield json.dumps({"type": "error", "status": 503, "detail": str(exc)}) + "\n"
                     finally:
                         cancelled.set()
                         if not pending.done():
@@ -1228,7 +1261,7 @@ def create_app(
                 if not pending.done():
                     pending.cancel()
         else:
-            page = await run_in_threadpool(
+            page = await read_workspace(
                 runtime.list_tasks, query=query, status=status, offset=offset, sources=selected_sources,
                 limit=limit, refresh=refresh, force_refresh=force_refresh,
                 summary=summary, compact=compact, sort_mode=sort, search_field=search_field,
@@ -1533,7 +1566,7 @@ def create_app(
         expected_workspace: Annotated[str | None, Query(max_length=MAX_PATH_CHARS)] = None,
     ) -> Response:
         try:
-            download, cancelled = await _finish_stream_work(asyncio.to_thread(
+            download, cancelled = await _finish_stream_work(run_in_threadpool(
                 get_runtime().open_task_log_download, task_name, log_file_name,
                 log_identity=log_identity, expected_workspace_root=expected_workspace,
             ))
@@ -1544,7 +1577,7 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if cancelled:
-            await _finish_stream_work(asyncio.to_thread(download.handle.close))
+            await _finish_stream_work(run_in_threadpool(download.handle.close))
             raise asyncio.CancelledError
         return _TaskLogDownloadResponse(download)
 
@@ -1565,6 +1598,9 @@ def create_app(
             stream_root, stream_manager = await _acquire_task_event_context(runtime, expected_workspace)
         except WorkspaceChangedError:
             await _close_stream_socket(websocket, 4409, "Workspace changed")
+            return
+        except WorkspaceBusyError:
+            await _close_stream_socket(websocket, 1013, "Workspace is still loading")
             return
 
         loop = asyncio.get_running_loop()
@@ -1600,7 +1636,7 @@ def create_app(
             revision = 0
             # The workspace may switch after context acquisition but before
             # on_change is registered. Validate after subscribing as well.
-            if not await asyncio.to_thread(runtime.workspace_stream_is_current, stream_root, stream_manager):
+            if not await run_in_threadpool(runtime.workspace_stream_is_current, stream_root, stream_manager):
                 await _close_stream_socket(websocket, 4409, "Workspace changed")
                 disconnected.set()
                 return
@@ -1613,7 +1649,7 @@ def create_app(
                 except asyncio.TimeoutError:
                     payload = {"type": "heartbeat", "revision": revision}
 
-                if not await asyncio.to_thread(runtime.workspace_stream_is_current, stream_root, stream_manager):
+                if not await run_in_threadpool(runtime.workspace_stream_is_current, stream_root, stream_manager):
                     await _close_stream_socket(websocket, 4409, "Workspace changed")
                     disconnected.set()
                     return
@@ -1648,7 +1684,7 @@ def create_app(
             _, cancelled = await _finish_stream_work(asyncio.gather(sender, receiver, return_exceptions=True))
             stream_manager.off_change(on_change)
             _, release_cancelled = await _finish_stream_work(
-                asyncio.to_thread(runtime.release_task_event_stream_context, stream_root, stream_manager)
+                run_in_threadpool(runtime.release_task_event_stream_context, stream_root, stream_manager)
             )
             if cancelled or release_cancelled:
                 raise asyncio.CancelledError
@@ -1684,13 +1720,17 @@ def create_app(
 
         try:
             # A cold lookup can read task metadata from a remote filesystem.
-            stream_root, stream_task_dir = await asyncio.to_thread(load_stream_context)
+            stream_root, stream_task_dir = await run_workspace_read(load_stream_context)
         except KeyError:
             await _close_stream_socket(websocket, 4404, "Task not found")
             return
         except WorkspaceChangedError:
             await websocket.accept()
             await _close_stream_socket(websocket, 4409, "Workspace changed")
+            return
+        except WorkspaceBusyError:
+            await websocket.accept()
+            await _close_stream_socket(websocket, 1013, "Workspace is still loading")
             return
         except ValueError:
             await websocket.accept()
@@ -1845,7 +1885,9 @@ def create_app(
                 last_health_at = now
 
         async def read_logs(**kwargs):
-            payload = await asyncio.to_thread(runtime.get_task_logs, task_name, strict=True, **kwargs)
+            # A cancelled log read can still be blocked in the kernel. Keep it
+            # out of the default executor that asyncio.run joins on shutdown.
+            payload = await run_workspace_read(runtime.get_task_logs, task_name, strict=True, **kwargs)
             await mark_healthy()
             return payload
 
@@ -1869,7 +1911,7 @@ def create_app(
             while not disconnected.is_set():
                 tail_wakeup.clear()
                 try:
-                    if not await asyncio.to_thread(runtime.workspace_stream_is_current, stream_root):
+                    if not await run_in_threadpool(runtime.workspace_stream_is_current, stream_root):
                         disconnected.set()
                         break
                     if not stream_initialized:
@@ -1950,7 +1992,7 @@ def create_app(
                     elif stream_log_name:
                         observed = (stream_log_name, stream_offset, stream_identity)
                         try:
-                            current = await asyncio.to_thread(read_log_state, stream_log_name)
+                            current = await run_workspace_read(read_log_state, stream_log_name)
                             current_identity, current_size = current.identity, current.size
                         except ValueError:
                             disconnected.set()
@@ -2022,7 +2064,7 @@ def create_app(
                         if emitter_quiet or replaying_backlog:
                             switched_log = False
                             if stream_log_name == QUEUE_LOG_FILENAME and current_size <= stream_offset:
-                                latest_task = await asyncio.to_thread(runtime.get_task, task_name, summary=True)
+                                latest_task = await run_workspace_read(runtime.get_task, task_name, summary=True)
                                 if latest_task is None:
                                     disconnected.set()
                                     break
@@ -2035,7 +2077,7 @@ def create_app(
                                     selected_log = str(queue_payload.get("selected_log") or stream_log_name)
                                     if selected_log != stream_log_name:
                                         observed = (stream_log_name, stream_offset, stream_identity)
-                                        queued = await asyncio.to_thread(read_log_state, stream_log_name)
+                                        queued = await run_workspace_read(read_log_state, stream_log_name)
                                         if observed != (stream_log_name, stream_offset, stream_identity):
                                             await wait_for_tail()
                                             continue

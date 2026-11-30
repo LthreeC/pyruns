@@ -1796,6 +1796,7 @@ class TaskManager:
         payload_interval: float = 4.0,
         force: bool = False,
         background: bool = False,
+        wait_timeout: float | None = None,
     ) -> bool | None:
         """Share one disk reconciliation between UI requests and the scheduler.
 
@@ -1806,7 +1807,10 @@ class TaskManager:
         # A warm viewer can serve the last snapshot while another request or
         # watcher is doing I/O. Cold loads and explicit refreshes wait for it.
         wait = not self.read_only_refresh or force or self._last_ui_refresh_time is None
-        if not self._ui_refresh_lock.acquire(blocking=wait):
+        if wait and wait_timeout is not None:
+            if not self._ui_refresh_lock.acquire(timeout=wait_timeout):
+                raise TimeoutError("Task list refresh is still in progress. Try again shortly.")
+        elif not self._ui_refresh_lock.acquire(blocking=wait):
             return None
         try:
             now = time.monotonic()

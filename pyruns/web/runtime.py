@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -110,6 +110,7 @@ MAX_MONITOR_LOG_TAIL_BYTES = _cfg.MAX_MONITOR_CHUNK_SIZE
 EXPORT_LOG_TAIL_BYTES = 64 * 1024
 MAX_JSON_EXPORT_BYTES = 32 * 1024 * 1024
 MAX_OPENING_WORKSPACES = 4
+WORKSPACE_IO_JOIN_SECONDS = 1.0
 # Larger batches reduce ripgrep startup costs for log-only requests.
 # Streaming searches use smaller batches for early results. Match limits are
 # consumed in task/field/file order independently of these execution batches.
@@ -171,6 +172,10 @@ def _comparison_metric_rows(left: Any, right: Any) -> List[Dict[str, Any]]:
 
 class WorkspaceChangedError(RuntimeError):
     """Raised when a request or stream outlives its source workspace."""
+
+
+class WorkspaceBusyError(RuntimeError):
+    """An existing filesystem operation is still in progress."""
 
 
 class LogFileChangedError(ValueError):
@@ -1079,7 +1084,9 @@ class PyrunsRuntime:
                 updates[key] = self._clean_setting_text(value)
 
         writer = settings_write_lock(root)
-        with writer:
+        if not writer.acquire(timeout=WORKSPACE_IO_JOIN_SECONDS):
+            raise WorkspaceBusyError("Settings are still saving. Try again shortly.")
+        try:
             save_settings_for_root(root, updates, update_cache=False)
             settings = read_settings(root)
             with self._workspace_lock, self._lock:
@@ -1092,6 +1099,8 @@ class PyrunsRuntime:
                         self._conda_envs_cache = None
                     self.settings = cache_settings(settings)
                 self._check_read_epoch(epoch)
+        finally:
+            writer.release()
         result = self.get_runtime_info(refresh_providers=refresh_providers)
         self._check_read_epoch(epoch)
         return result
@@ -1118,7 +1127,10 @@ class PyrunsRuntime:
                 with self._workspace_lock:
                     if self._template_scan is pending:
                         self._template_scan = None
-        result = future.result()
+        try:
+            result = future.result(timeout=WORKSPACE_IO_JOIN_SECONDS)
+        except FutureTimeout as exc:
+            raise WorkspaceBusyError("Templates are still loading. Try again shortly.") from exc
         with self._workspace_lock:
             if epoch != self._workspace_epoch:
                 raise WorkspaceChangedError("Workspace changed; reload the workspace before retrying.")
@@ -1335,7 +1347,10 @@ class PyrunsRuntime:
                 building = self._manager_load
                 tasks_dir = self.tasks_dir
         if pending is not None:
-            return pending.result()
+            try:
+                return pending.result(timeout=WORKSPACE_IO_JOIN_SECONDS)
+            except FutureTimeout as exc:
+                raise WorkspaceBusyError("Tasks are still loading. Try again shortly.") from exc
         try:
             manager = self._task_manager_factory(tasks_dir)
             with self._lock:
@@ -1378,7 +1393,10 @@ class PyrunsRuntime:
             loaded = self._tasks_loaded and (bound is None or bound is self._task_manager)
         manager = self.task_manager
         if not loaded or full_refresh or force_refresh:
-            manager.refresh_ui_snapshot(force=force_refresh or not loaded)
+            try:
+                manager.refresh_ui_snapshot(force=force_refresh or not loaded, wait_timeout=WORKSPACE_IO_JOIN_SECONDS)
+            except TimeoutError as exc:
+                raise WorkspaceBusyError(str(exc)) from exc
         with self._workspace_lock:
             if bound is None and epoch != self._workspace_epoch:
                 raise WorkspaceChangedError("Workspace changed while reading tasks.")
@@ -2527,8 +2545,8 @@ class PyrunsRuntime:
             manager.invalidate_ui_snapshot()
             manager.add_tasks(tasks)
             recent = self.list_tasks(limit=12, refresh=False, summary=True).items
-        except WorkspaceChangedError:
-            # The task files already belong to the original workspace.
+        except (WorkspaceChangedError, WorkspaceBusyError):
+            # The task files are committed. The optional recent list can refresh later.
             pass
         finally:
             expected_workspace.reset(token)
