@@ -578,7 +578,11 @@ export default function ManagerPage() {
       } else {
         updatedTask = (await api.cancelTask(task.name)).task
       }
-      await fetchTasks()
+      if (action === 'cancel') {
+        void fetchTasks().catch(() => {})
+      } else {
+        await fetchTasks()
+      }
       const waitingForGpu = updatedTask?.status === 'queued' && Boolean(updatedTask.gpu_wait)
       const queued = updatedTask?.status === 'queued'
       notify({

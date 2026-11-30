@@ -2949,7 +2949,7 @@ def dispatch(context: Any, args: Any) -> int:
     if handler == "run" and args.dry_run:
         return cmd_run_dry_run(context, args, workspace)
 
-    lazy_scan = None if handler in {"run"} else False
+    lazy_scan = None if handler in {"run", "stop"} else False
     with _task_manager(
         workspace,
         lazy_scan=lazy_scan,
@@ -2957,7 +2957,7 @@ def dispatch(context: Any, args: Any) -> int:
         # performs the ownership check and reconciles an expired local runner so
         # it can return the expected cancellation result.
         reconcile_unowned_running=handler != "stop",
-        read_only_refresh=handler in {"ls", "status", "show", "log", "diff", "wait", "export"},
+        read_only_refresh=handler in {"ls", "status", "show", "log", "diff", "wait", "stop", "export"},
     ) as manager:
         if handler == "add":
             return cmd_add(context, args, manager, workspace)

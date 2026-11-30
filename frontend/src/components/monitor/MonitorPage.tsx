@@ -1619,13 +1619,15 @@ export default function MonitorPage() {
       }
 
       if (stillSelected) {
-        await selectTask(currentTaskName).catch(err => {
+        const refreshLog = selectTask(currentTaskName).catch(err => {
           notify({ tone: 'error', title: t("Task changed, but its log could not refresh"), detail: errorMessage(err) })
         })
+        if (action !== 'cancel') await refreshLog
       }
-      await fetchMonitorTasks({ workspaceKey: requestedWorkspaceKey }).catch(() => {
+      const refreshTasks = fetchMonitorTasks({ workspaceKey: requestedWorkspaceKey }).catch(() => {
         // The action response already updated the selected task; polling will retry the sidebar.
       })
+      if (action !== 'cancel') await refreshTasks
       notify({
         tone: 'success',
         title: action === 'run' ? t("Task started") : t(taskStopFeedback(task)),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import logging
 import os
 import secrets
 import signal
@@ -15,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -41,6 +43,7 @@ from pyruns.update_release import (
 from pyruns.utils.process_utils import hidden_subprocess_kwargs
 
 
+logger = logging.getLogger(__name__)
 UI_PRODUCTION_RESTART_ENV = "PYRUNS_UI_PRODUCTION_RESTART"
 UI_TOKEN_ENV = "PYRUNS_UI_TOKEN"
 UI_UPDATE_RESULT_ENV = "PYRUNS_UI_UPDATE_RESULT"
@@ -50,6 +53,8 @@ PYPI_MAX_RESPONSE_BYTES = 1_048_576
 INSTALLED_VERSION_CHECK_SECONDS = 5.0
 SCHEDULED_OPERATION_RETRY_SECONDS = 10.0
 SHARED_PROBE_WAIT_SECONDS = 1.0
+SHARED_UPGRADE_PROBE_TIMEOUT_SECONDS = 5.0
+SHARED_RETIREMENT_WAIT_SECONDS = 0.5
 SHARED_COORDINATION_PENDING = "Shared Pyruns update coordination has not responded yet."
 PIP_UPGRADE_TIMEOUT_SECONDS = 300.0
 UPDATE_STATUS_REPORT_SECONDS = 5.0
@@ -73,6 +78,22 @@ class ActiveTasksError(RuntimeError):
 
 class UpdateCheckError(RuntimeError):
     """Raised when Pyruns cannot establish that every managed workspace is idle."""
+
+
+def _retire_shared_record(retire: Callable[[], None]) -> None:
+    """Give a compatibility heartbeat time to retire without delaying restart."""
+    def run() -> None:
+        try:
+            retire()
+        except (OSError, UpdateCoordinationError, ValueError) as exc:
+            logger.debug("Could not retire the shared UI record: %s", exc)
+
+    worker = threading.Thread(target=run, name="pyruns-update-retirement", daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=SHARED_RETIREMENT_WAIT_SECONDS)
+    except RuntimeError as exc:
+        logger.debug("Could not start retirement of the shared UI record: %s", exc)
 
 
 class LatestVersionCheckError(RuntimeError):
@@ -101,6 +122,7 @@ class UiUpdateCoordinator:
         self._shutdown_callback = shutdown_callback
         self._lock = threading.RLock()
         self._instance_lock = threading.Lock()
+        self._upgrade_probe_lock = threading.Lock()
         self._shared_probe_at: float | None = None
         self._requested = False
         self._shutdown_triggered = False
@@ -217,7 +239,7 @@ class UiUpdateCoordinator:
     def installed_upgrade_version(self) -> str:
         if not self._current_version:
             return ""
-        installed = self.refresh_installed_version(force=True)
+        _, installed, _ = self._probe_upgrade(check_legacy=False)
         if _reaches_upgrade_target(installed, self._current_version, ""):
             return installed
         return ""
@@ -501,18 +523,13 @@ class UiUpdateCoordinator:
         if requested:
             return self._strict_active_count(restart_only=True) == 0
         if operation == "upgrade":
-            store = self._store
-            request = self._read_update_request(store) if store is not None else None
-            if (
-                store is not None and request is not None and store.request_is_active(request)
-                and not store.request_is_isolated(request) and not store.request_is_stale(request)
-            ):
+            request, installed, legacy_active = self._probe_upgrade()
+            if legacy_active and request is not None:
                 with self._lock:
                     if not self._can_accept_operation(scheduled):
                         return False
                     self._join_request(request)
                 return self._strict_active_count(restart_only=False) == 0
-            installed = self.refresh_installed_version(force=True)
             if _reaches_upgrade_target(installed, self._current_version, target_version):
                 operation, target_version = "restart", installed
             elif request is not None and request.get("stage") == "completed":
@@ -522,6 +539,37 @@ class UiUpdateCoordinator:
                     if _reaches_upgrade_target(installed, self._current_version, target_version):
                         operation, target_version = "restart", installed
         return self._prepare_local_operation(operation, target_version, scheduled=scheduled)
+
+    def _probe_upgrade(self, *, check_legacy: bool = True) -> tuple[dict[str, Any] | None, str, bool]:
+        """Read installation state without letting a stuck probe monopolize Update."""
+        if not self._upgrade_probe_lock.acquire(blocking=False):
+            raise UpdateCheckError("The shared installation check is still in progress. Try again shortly.")
+        outcome: Future[tuple[dict[str, Any] | None, str, bool]] = Future()
+
+        def probe() -> None:
+            try:
+                store = self._store if check_legacy else None
+                request = self._read_update_request(store) if store is not None else None
+                legacy_active = (
+                    store is not None and request is not None and store.request_is_active(request)
+                    and not store.request_is_isolated(request) and not store.request_is_stale(request)
+                )
+                installed = "" if legacy_active else self.refresh_installed_version(force=True)
+                outcome.set_result((request, installed, legacy_active))
+            except BaseException as exc:
+                outcome.set_exception(exc)
+            finally:
+                self._upgrade_probe_lock.release()
+
+        try:
+            threading.Thread(target=probe, name="pyruns-upgrade-probe", daemon=True).start()
+        except RuntimeError as exc:
+            self._upgrade_probe_lock.release()
+            raise UpdateCheckError("Could not start the shared installation check.") from exc
+        try:
+            return outcome.result(timeout=SHARED_UPGRADE_PROBE_TIMEOUT_SECONDS)
+        except FutureTimeout as exc:
+            raise UpdateCheckError("The shared installation check timed out. Try again when storage responds.") from exc
 
     @staticmethod
     def _read_update_request(store: CoordinationStore) -> dict[str, Any] | None:
@@ -735,12 +783,25 @@ class UiUpdateCoordinator:
             if self._background_attach and not self._request_id:
                 self._remove_instance()
 
+    def _retire_instance(self, request_id: str = "") -> None:
+        """Keep retirement ordered with heartbeat writes without waiting on shared I/O."""
+        if self._store is None:
+            return
+
+        def retire() -> None:
+            if request_id:
+                self._write_instance(phase="handoff", active_count=0, request_id=request_id)
+            else:
+                self._remove_instance()
+
+        _retire_shared_record(retire)
+
     def handoff(self) -> dict[str, Any]:
         """Stop monitoring and leave a waiter/updater lease for process replacement."""
 
         if self._request_id:
             self._stop_monitor()
-            self._write_instance(phase="handoff", active_count=0, request_id=self._request_id)
+            self._retire_instance(self._request_id)
         else:
             self.close()
         return {
@@ -771,7 +832,7 @@ class UiUpdateCoordinator:
     def close(self) -> None:
         self._stop_monitor()
         if not self._background_attach or self._request_id:
-            self._remove_instance()
+            self._retire_instance()
 
     def _remove_instance(self) -> None:
         if self._store is not None:
@@ -888,9 +949,9 @@ def _replace_current_process(command: list[str], environment: dict[str, str]) ->
         except OSError as exc:
             raise RuntimeError(f"Could not start the replacement Pyruns process: {exc}") from exc
         raise SystemExit(exit_code)
-    if any(t.name in {"pyruns-update-monitor", "pyruns-installed-version"} for t in threading.enumerate()):
-        # Linux exec waits for every old thread. A monitor still alive after
-        # shutdown's bounded join may be inside an uninterruptible NFS call.
+    if threading.active_count() > 1:
+        # Linux exec waits for every old thread. A disk worker still alive
+        # after shutdown may be inside an uninterruptible NFS call.
         with subprocess.Popen(command, env=environment, start_new_session=True) as child:
             def forward(signum, _frame):
                 child.send_signal(signum)
@@ -1229,33 +1290,39 @@ def wait_for_coordinated_update(
     next_release_check = 0.0
     release_deadline: float | None = None
     while True:
+        now = time.monotonic()
+        if target_version and now >= next_release_check:
+            next_release_check = now + UPDATE_HEARTBEAT_SECONDS
+            # Only a complete, published release can bypass an older in-place update.
+            visible = _visible_upgrade_result(previous_version, target_version, published_only=True)
+            if visible is not None:
+                result = visible
+                break
         request = None
         try:
-            # Followers only observe request.json and publish their own record.
-            # Do not wait on the publisher's guard before checking the release.
             request = store.read_request(allow_missing=True)
-            if request is not None and request.get("request_id") == request_id:
+        except (OSError, UpdateCoordinationError, ValueError):
+            pass
+        if request is not None and request.get("request_id") != request_id:
+            request = None
+        if request is not None:
+            if not target_version:
+                target_version = str(request.get("target_version", "") or "")
+                if target_version:
+                    next_release_check = time.monotonic() + UPDATE_HEARTBEAT_SECONDS
+                    visible = _visible_upgrade_result(previous_version, target_version, published_only=True)
+                    if visible is not None:
+                        result = visible
+                        break
+            try:
                 store.write_record(
                     "instances", instance_id, _coordinated_instance_payload(
                         instance_id=instance_id, request_id=request_id,
                         phase="waiting", version=previous_version,
                     ),
                 )
-        except (OSError, UpdateCoordinationError, ValueError):
-            pass
-        if request is not None and request.get("request_id") != request_id:
-            request = None
-        if request is not None and not target_version:
-            target_version = str(request.get("target_version", "") or "")
-        now = time.monotonic()
-        if target_version and now >= next_release_check:
-            next_release_check = now + UPDATE_HEARTBEAT_SECONDS
-            # Metadata in a mutable installation can appear before pip has
-            # completed. Only a published release may bypass that wait.
-            visible = _visible_upgrade_result(previous_version, target_version, published_only=True)
-            if visible is not None:
-                result = visible
-                break
+            except (OSError, UpdateCoordinationError, ValueError):
+                pass
         if request is not None and store.request_is_isolated(request) and store.request_is_stale(request):
             # Confirm the observation without repairing the writer's record.
             try:
@@ -1335,7 +1402,7 @@ def wait_for_coordinated_update(
             print("[pyruns] Still waiting for the shared Pyruns update to finish.", flush=True)
             next_report = now + UPDATE_STATUS_REPORT_SECONDS
         time.sleep(0.2)
-    store.remove_record("instances", instance_id)
+    _retire_shared_record(lambda: store.remove_record("instances", instance_id))
     return result
 
 

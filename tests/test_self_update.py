@@ -88,6 +88,29 @@ def test_slow_shared_update_probe_does_not_hold_local_update_state(tmp_path, mon
         coordinator.close()
 
 
+def test_stuck_upgrade_probe_returns_and_cannot_schedule_a_late_update(tmp_path, monkeypatch):
+    coordinator = self_update.UiUpdateCoordinator(lambda: None, shared=True, state_dir=str(tmp_path))
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled_probe(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(self_update, "SHARED_UPGRADE_PROBE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(coordinator._store, "read_request", stalled_probe)
+    try:
+        with pytest.raises(self_update.UpdateCheckError, match="timed out"):
+            coordinator.prepare(_Runtime(0))
+        assert entered.is_set() and not coordinator.requested
+        with pytest.raises(self_update.UpdateCheckError, match="still in progress"):
+            coordinator.prepare(_Runtime(0))
+        assert coordinator.prepare_restart(_Runtime(0))
+    finally:
+        release.set()
+        coordinator.close()
+
+
 @pytest.mark.parametrize("installed", [True, False])
 def test_isolated_upgrade_does_not_wait_for_active_runners(tmp_path, monkeypatch, installed):
     class DetachedRuntime(_Runtime):
@@ -546,8 +569,6 @@ def test_update_coordinator_uses_strict_runtime_count_before_shutdown():
 
 @pytest.mark.parametrize("action", ["close", "handoff"])
 def test_ui_retirement_preserves_final_state_after_pending_monitor_write(tmp_path, monkeypatch, action):
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-
     shutdowns = []
     coordinator = self_update.UiUpdateCoordinator(
         lambda: shutdowns.append("shutdown"),
@@ -559,34 +580,41 @@ def test_ui_retirement_preserves_final_state_after_pending_monitor_write(tmp_pat
         coordinator._join_request(legacy.read_request())
     store = coordinator._store
     assert store is not None
-    entered, release, join_attempted = threading.Event(), threading.Event(), threading.Event()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     monitor = threading.Thread(target=coordinator._monitor_tick, daemon=True)
     coordinator._monitor = monitor
     original_write = store.write_record
+    original_remove = store.remove_record
     original_join = monitor.join
 
     def delayed_write(group, identifier, payload):
         if threading.current_thread() is monitor:
             entered.set()
             assert release.wait(5), "pending monitor write was not released"
-        return original_write(group, identifier, payload)
+        original_write(group, identifier, payload)
+        if payload["phase"] == "handoff":
+            finished.set()
+
+    def remove(group, identifier):
+        original_remove(group, identifier)
+        finished.set()
 
     monkeypatch.setattr(store, "write_record", delayed_write)
+    monkeypatch.setattr(store, "remove_record", remove)
     # Model the bounded monitor join expiring while its record write is pending.
-    monkeypatch.setattr(monitor, "join", lambda timeout: join_attempted.set())
+    monkeypatch.setattr(monitor, "join", lambda timeout: None)
     monitor.start()
     try:
         assert entered.wait(3)
         with ThreadPoolExecutor(max_workers=1) as executor:
             retired = executor.submit(getattr(coordinator, action))
             try:
-                assert join_attempted.wait(3)
-                with pytest.raises(FutureTimeout):
-                    retired.result(timeout=0.1)
+                retired.result(timeout=2)
+                assert not finished.is_set()
             finally:
                 release.set()
                 original_join(timeout=3)
-            retired.result(timeout=3)
+            assert finished.wait(3)
         assert not monitor.is_alive()
         records = [json.loads(path.read_bytes()) for path in Path(store.instances_dir).glob("*.json")]
         assert [record["phase"] for record in records] == ([] if action == "close" else ["handoff"])
@@ -810,10 +838,28 @@ def test_waiter_reloads_verified_release_even_after_request_replacement(tmp_path
     )
     monkeypatch.setattr(self_update, "selected_release", lambda _fallback: ("0.4.1", tmp_path / "release"))
     monkeypatch.setattr(self_update.time, "sleep", lambda _seconds: pytest.fail("the verified release is visible"))
-    result = self_update.wait_for_coordinated_update(
-        state_dir=store.state_dir, request_id="c" * 32, instance_id="d" * 32,
-        previous_version="0.3.0", target_version="0.4.0",
-    )
+    release, removal_started, removal_finished = threading.Event(), threading.Event(), threading.Event()
+
+    def blocked_remove(*_args):
+        removal_started.set()
+        try:
+            assert release.wait(5)
+        finally:
+            removal_finished.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CoordinationStore, "read_request", lambda *_args, **_kwargs: pytest.fail("legacy read"))
+        patch.setattr(CoordinationStore, "remove_record", blocked_remove)
+        patch.setattr(self_update, "SHARED_RETIREMENT_WAIT_SECONDS", 0.1)
+        try:
+            result = self_update.wait_for_coordinated_update(
+                state_dir=store.state_dir, request_id="c" * 32, instance_id="d" * 32,
+                previous_version="0.3.0", target_version="0.4.0",
+            )
+            assert removal_started.is_set() and not removal_finished.is_set()
+        finally:
+            release.set()
+            assert removal_finished.wait(5)
     assert result["ok"] is True and result["installed_version"] == "0.4.1"
     assert store.read_request()["result"] == {"ok": False}
 
@@ -1432,9 +1478,12 @@ def test_windows_process_replacement_waits_for_hidden_child(monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX service restart")
-def test_restart_launches_replacement_while_shared_monitor_is_stuck(tmp_path):
+@pytest.mark.parametrize("thread_name", [
+    "pyruns-update-monitor", "pyruns-update-retirement", "pyruns-upgrade-probe", "pyruns-stop", "AnyIO worker thread",
+])
+def test_restart_launches_replacement_while_disk_io_is_stuck(tmp_path, thread_name):
     release = threading.Event()
-    stuck = threading.Thread(target=release.wait, name="pyruns-update-monitor", daemon=True)
+    stuck = threading.Thread(target=release.wait, name=thread_name, daemon=True)
     stuck.start()
     marker = tmp_path / "restarted"
     try:

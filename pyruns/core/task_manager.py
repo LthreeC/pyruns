@@ -16,6 +16,7 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -102,6 +103,7 @@ from pyruns.utils.task_files import (
 
 logger = get_logger(__name__)
 _STOP_TASK_STATE_TIMEOUT_SEC = 1.0
+stop_request_deadline: ContextVar[float] = ContextVar("stop_request_deadline", default=math.inf)
 _ACTIVE_DELETE_SETTLE_TIMEOUT_SEC = 15.0
 _REACTIVE_DISK_REFRESH_INTERVAL_SEC = 1.0
 _TASK_PAGE_CACHE_SIZE = 8
@@ -3091,8 +3093,16 @@ class TaskManager:
             request_context["action"] = f"reconcile_{status}"
             request_context["finalized_run_slot"] = finalized_run_slot
 
+        def _prepare_request(info: Dict[str, Any]) -> None:
+            deadline = stop_request_deadline.get()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Stop request expired before it was recorded")
+            _request(info)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Stop request expired before it was recorded")
+
         try:
-            updated = update_task_metadata(task_dir, _request)
+            updated = update_task_metadata(task_dir, _prepare_request)
         except (FileNotFoundError, TaskStateConflict):
             return False
 

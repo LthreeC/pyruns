@@ -3857,6 +3857,69 @@ def test_stop_reaches_detached_runner(tmp_path):
     assert payload["stopped"][0]["status"] == "cancelled"
 
 
+def test_stop_timeout_covers_blocked_publication_and_keeps_other_work_alive(tmp_path):
+    release = tmp_path / "release-work"
+    script = tmp_path / "job.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1] + '.ready').touch()\n"
+        "print(sys.argv[1] + ' started', flush=True)\n"
+        "deadline = time.monotonic() + 45\n"
+        "while not Path('release-work').exists() and time.monotonic() < deadline: time.sleep(0.02)\n"
+        "assert Path('release-work').exists()\n"
+        "print(sys.argv[1] + ' completed', flush=True)\n",
+        encoding="utf-8",
+    )
+    target = _legacy_argv_task(tmp_path, "selected", [sys.executable, str(script), "selected"])
+    other = _legacy_argv_task(tmp_path, "unrelated", [sys.executable, str(script), "unrelated"])
+    source = tmp_path / "stop-fault"
+    source.mkdir()
+    entered = source / "entered"
+    (source / "sitecustomize.py").write_text(
+        "import os, sys, time\n"
+        "if len(sys.argv) > 3 and sys.argv[2] == 'pyr' and 'stop' in sys.argv[3:]:\n"
+        "    from pathlib import Path\n"
+        "    from pyruns.utils.revision_file import RevisionFile\n"
+        "    original_publish = RevisionFile._publish\n"
+        "    def delayed_publish(self, *args, **kwargs):\n"
+        "        if Path(self.path).parent.name == 'selected':\n"
+        "            Path(os.environ['PYRUNS_TEST_STOP_FAULT']).touch()\n"
+        "            time.sleep(30)\n"
+        "        return original_publish(self, *args, **kwargs)\n"
+        "    RevisionFile._publish = delayed_publish\n",
+        encoding="utf-8",
+    )
+    try:
+        submitted = _run_cli(tmp_path, "-w", "shell", "run", "selected", "unrelated", "-j", "2", "-d")
+        assert submitted.returncode == 0, submitted.stderr
+        for name in ("selected", "unrelated"):
+            deadline = time.monotonic() + 12
+            while not (tmp_path / f"{name}.ready").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (tmp_path / f"{name}.ready").exists()
+        before = load_task_info(other["dir"])
+        stalled = _run_cli(
+            tmp_path, "-w", "shell", "stop", "selected", "--timeout", "2", timeout=6,
+            env_overrides={
+                "PYTHONPATH": os.pathsep.join((str(source), str(PROJECT_ROOT))),
+                "PYRUNS_TEST_STOP_FAULT": str(entered),
+            },
+        )
+        assert entered.exists(), stalled.stderr
+        assert stalled.returncode == 1 and "timed out waiting for Stop" in stalled.stderr
+        assert not load_task_info(target["dir"]).get("cancel_requested_at")
+        stopped = _run_cli(tmp_path, "-w", "shell", "stop", "selected", "--timeout", "10")
+        assert stopped.returncode == 0, stopped.stderr
+        assert load_task_info(other["dir"])["status"] == "running"
+    finally:
+        release.touch()
+    completed = _wait_status(Path(other["dir"]), {"completed"})
+    assert completed["pids"] == before["pids"]
+    assert completed["exit_codes"] == [0]
+    assert "unrelated completed" in (Path(other["dir"]) / RUN_LOGS_DIR / "run1.log").read_text(encoding="utf-8")
+
+
 def test_stop_unstarted_batch_task_keeps_other_submitted_runs_alive(tmp_path):
     release = tmp_path / "release-first"
     first = _legacy_argv_task(tmp_path, "first", [
@@ -3936,7 +3999,7 @@ def test_stop_reconciles_tasks_from_expired_local_runner(
         "--json",
         task["name"],
         "--timeout",
-        "0.2",
+        "4",
     )
 
     assert stopped.returncode == return_code, stopped.stdout + stopped.stderr
@@ -3980,7 +4043,7 @@ def test_stop_only_requests_cancellation_from_live_foreign_runner(tmp_path):
         "stop",
         task["name"],
         "--timeout",
-        "0.1",
+        "4",
     )
 
     assert stopped.returncode == 1

@@ -16,7 +16,9 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import copy_context
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Literal, TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -41,7 +43,7 @@ from pyruns._config import (
     MAX_MONITOR_SCROLLBACK,
     QUEUE_LOG_FILENAME,
 )
-from pyruns.core.task_manager import TaskStateConflict
+from pyruns.core.task_manager import TaskStateConflict, stop_request_deadline
 from pyruns.utils.events import log_emitter
 from pyruns.utils.file_io import map_disk_reads
 from pyruns.utils.info_io import MAX_RUN_HISTORY_SLOTS, is_standard_log_name, stat_task_log, stat_task_run_log
@@ -107,6 +109,8 @@ MAX_TASK_NOTES_CHARS = 1_000_000
 MAX_ENVIRONMENT_ITEMS = 1_024
 MAX_UI_WORKERS = 32
 WORKSPACE_OPEN_TIMEOUT_SEC = 15.0
+STOP_REQUEST_TIMEOUT_SEC = 15.0
+MAX_PARALLEL_STOP_REQUESTS = 4
 MAX_QUERY_CHARS = 2_048
 MAX_PATH_CHARS = 32_768
 MAX_LOG_TAIL_LINES = MAX_MONITOR_SCROLLBACK
@@ -724,6 +728,8 @@ def create_app(
 
     app = FastAPI(title="Pyruns API", version=__version__, lifespan=lifespan)
     monitor_log_positions = _MonitorLogPositions()
+    active_stops: set[tuple[str, str]] = set()
+    stop_requests_lock = threading.Lock()
     app.state.runtime = runtime or PyrunsRuntime()
     reload_token = os.getenv(_UI_TOKEN_ENV) if access_token is None else None
     app.state.access_token = str(access_token or reload_token or secrets.token_urlsafe(32))
@@ -1367,9 +1373,51 @@ def create_app(
         return {"ok": True, "task": task}
 
     @app.post("/api/tasks/{task_name}/cancel")
-    def cancel_task(task_name: str, include_tracks: bool = True, local_only: bool = False) -> dict[str, Any]:
+    async def cancel_task(task_name: str, include_tracks: bool = True, local_only: bool = False) -> dict[str, Any]:
+        runtime = get_runtime()
+        runtime_root = getattr(runtime, "root_dir", "")
+        root = os.fspath(runtime_root) if isinstance(runtime_root, (str, os.PathLike)) else ""
+        key = (root, task_name)
+        context = copy_context()
+        if root and expected_workspace.get() is None:
+            context.run(expected_workspace.set, root)
+        context.run(stop_request_deadline.set, time.monotonic() + STOP_REQUEST_TIMEOUT_SEC)
+        with stop_requests_lock:
+            if key in active_stops:
+                raise HTTPException(409, "A Stop request for this task is still in progress.")
+            if len(active_stops) >= MAX_PARALLEL_STOP_REQUESTS:
+                raise HTTPException(503, "Several Stop requests are still in progress. Try again shortly.")
+            active_stops.add(key)
+
+        pending: Future[dict[str, Any]] = Future()
+
+        def stop() -> None:
+            try:
+                if not pending.set_running_or_notify_cancel():
+                    return
+                task = context.run(runtime.cancel_task, task_name, include_tracks=include_tracks, local_only=local_only)
+                pending.set_result(task)
+            except Exception as exc:
+                pending.set_exception(exc)
+            finally:
+                with stop_requests_lock:
+                    active_stops.discard(key)
+
         try:
-            task = get_runtime().cancel_task(task_name, include_tracks=include_tracks, local_only=local_only)
+            # A kernel I/O wait can outlive the request. Keep it out of the
+            # shared API thread pool and allow at most one worker for this task.
+            threading.Thread(target=stop, name="pyruns-stop", daemon=True).start()
+        except RuntimeError as exc:
+            with stop_requests_lock:
+                active_stops.discard(key)
+            raise HTTPException(503, "Could not start the Stop request. Try again shortly.") from exc
+        result = asyncio.wrap_future(pending)
+        try:
+            task = await asyncio.wait_for(result, timeout=STOP_REQUEST_TIMEOUT_SEC)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise HTTPException(
+                504, "Stop timed out. A recorded request may still take effect. Refresh the task before retrying.",
+            ) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Task '{task_name}' not found") from exc
         except ValueError as exc:
@@ -2205,7 +2253,7 @@ def create_app(
                     "operation": "restart",
                 }
             return check_latest_version(__version__)
-        except LatestVersionCheckError as exc:
+        except (LatestVersionCheckError, UpdateCheckError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post("/api/system/update", status_code=202)

@@ -894,7 +894,8 @@ def test_react_monitor_uses_realtime_task_events_and_preserves_current_selection
     assert "const stillSelected = workspaceKeyRef.current === requestedWorkspaceKey" in monitor
     assert "&& selectedTaskNameRef.current === currentTaskName" in monitor
     assert "if (stillSelected) {" in monitor
-    assert "await selectTask(currentTaskName)" in monitor
+    assert "const refreshLog = selectTask(currentTaskName)" in monitor
+    assert "if (action !== 'cancel') await refreshLog" in monitor
 
 
 def test_react_monitor_writes_terminal_deltas_without_full_screen_repaint():

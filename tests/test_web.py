@@ -210,6 +210,31 @@ def test_system_update_check_reports_latest_pypi_version(monkeypatch):
     assert "Check the network and try again" in failed.json()["detail"]
 
 
+def test_blocked_update_check_does_not_block_manual_restart(monkeypatch):
+    from pyruns.web import self_update
+
+    runtime = _RouteRuntime({"active_task_count": 0})
+    coordinator = self_update.UiUpdateCoordinator(lambda: None, current_version=__version__)
+    release = threading.Event()
+
+    def blocked_version(fallback):
+        assert release.wait(5)
+        return fallback
+
+    monkeypatch.setattr(coordinator, "_installed_version", blocked_version)
+    monkeypatch.setattr(self_update, "SHARED_UPGRADE_PROBE_TIMEOUT_SECONDS", 0.1)
+    client = TestClient(create_app(runtime, update_coordinator=coordinator))
+    try:
+        response = client.get("/api/system/update/check")
+        assert response.status_code == 503 and "timed out" in response.json()["detail"]
+        repeated = client.get("/api/system/update/check")
+        assert repeated.status_code == 503 and "in progress" in repeated.json()["detail"]
+        assert client.post("/api/system/restart").status_code == 202
+    finally:
+        release.set()
+        coordinator.close()
+
+
 def test_system_update_requires_idle_runtime_then_gates_task_starts():
     from pyruns.web.self_update import UiUpdateCoordinator
 
@@ -6060,6 +6085,59 @@ def test_run_and_cancel_task_endpoints_delegate_to_runtime(tmp_path, include_tra
     assert cancel_response.json()["task"]["status"] == "cancelled"
     expected_tracks = [{"loss": values}] if include_tracks else []
     assert run_response.json()["task"]["tracks"] == cancel_response.json()["task"]["tracks"] == expected_tracks
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_stop_timeout_keeps_other_requests_responsive_and_preserves_its_run(tmp_path, monkeypatch, published):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyruns.core import task_manager as manager_module
+    from pyruns.utils.info_io import load_task_metadata
+    from pyruns.web import app as web_app
+
+    workspace = _make_workspace(tmp_path, "main")
+    for name in ("blocked", "other"):
+        _add_task(workspace, name)
+        update_task_info(str(workspace / TASKS_DIR / name), lambda info: info.update(
+            status="queued", runner_id="other-host:123:runner", runner_host="other-host",
+            lease_until=time.time() + 60,
+        ))
+    target = workspace / TASKS_DIR / "blocked"
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    update = manager_module.update_task_metadata
+
+    def stall(path, change, **kwargs):
+        if Path(path) != target or change.__name__ != "_prepare_request":
+            return update(path, change, **kwargs)
+        result = update(path, change, **kwargs) if published else None
+        entered.set()
+        try:
+            assert release.wait(6)
+            return result if published else update(path, change, **kwargs)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(web_app, "STOP_REQUEST_TIMEOUT_SEC", 0.5)
+    monkeypatch.setattr(manager_module, "update_task_metadata", stall)
+    try:
+        with TestClient(create_app(runtime)) as client, ThreadPoolExecutor(2) as pool:
+            stop = pool.submit(client.post, "/api/tasks/blocked/cancel?include_tracks=false")
+            try:
+                assert entered.wait(3)
+                assert stop.result(3).status_code == 504
+                assert client.post("/api/tasks/blocked/cancel").status_code == 409
+                assert pool.submit(client.get, "/api/tasks?refresh=false").result(2).status_code == 200
+                other = pool.submit(client.post, "/api/tasks/other/cancel?include_tracks=false").result(3)
+                assert other.status_code == 200
+                if not published:
+                    update(str(target), lambda info: info.update(run_index=2, _attempt_id="next-run"))
+            finally:
+                release.set()
+            assert done.wait(4)
+        assert bool(load_task_metadata(str(target)).get("cancel_requested_at")) is published
+    finally:
+        runtime.shutdown()
 
 
 @pytest.mark.parametrize("lease_offset", [-60, 60])

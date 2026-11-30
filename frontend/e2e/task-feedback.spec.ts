@@ -211,10 +211,22 @@ test('Manager and Monitor allow retrying a pending local stop', async ({ page })
     config: {}, env: {}, records: [], tracks: [], _load_error: 'Temporary read error',
   }
   let requests = 0
-  await page.route('**/api/tasks?*', route => route.fulfill({ json: {
-    items: [task], total: 1, offset: 0, limit: 50, has_more: false,
-    status_counts: { [task.status]: 1 },
-  } }))
+  let listBlocked = false
+  let logsBlocked = false
+  let releaseList = () => {}
+  let releaseLogs = () => {}
+  const pendingList = new Promise<void>(resolve => { releaseList = resolve })
+  const pendingLogs = new Promise<void>(resolve => { releaseLogs = resolve })
+  await page.route('**/api/tasks?*', async route => {
+    if (requests === 1) {
+      listBlocked = true
+      await pendingList
+    }
+    return route.fulfill({ json: {
+      items: [task], total: 1, offset: 0, limit: 50, has_more: false,
+      status_counts: { [task.status]: 1 },
+    } })
+  })
   await page.route('**/api/tasks/local-run?*', route => route.fulfill({ json: task }))
   await page.route('**/api/tasks/local-run/cancel?*', route => {
     expect(new URL(route.request().url()).searchParams.get('local_only')).toBe('true')
@@ -225,10 +237,16 @@ test('Manager and Monitor allow retrying a pending local stop', async ({ page })
     }
     return route.fulfill({ json: { ok: true, task } })
   })
-  await page.route('**/api/tasks/local-run/logs?*', route => route.fulfill({ json: {
-    task_name: task.name, content: 'hello\n', offset: 6, selected_log: 'run1.log',
-    available_logs: ['run1.log'], log_identity: 'log-1',
-  } }))
+  await page.route('**/api/tasks/local-run/logs?*', async route => {
+    if (requests === 2) {
+      logsBlocked = true
+      await pendingLogs
+    }
+    return route.fulfill({ json: {
+      task_name: task.name, content: 'hello\n', offset: 6, selected_log: 'run1.log',
+      available_logs: ['run1.log'], log_identity: 'log-1',
+    } })
+  })
   await page.routeWebSocket('**/api/tasks/events?*', socket => socket.send(JSON.stringify({ type: 'ready' })))
   await page.routeWebSocket('**/api/tasks/local-run/logs/stream?*', () => {})
 
@@ -239,18 +257,28 @@ test('Manager and Monitor allow retrying a pending local stop', async ({ page })
   await expect(card).toHaveAttribute('data-task-tone', 'running')
   await retryCard.click()
   await page.getByRole('button', { name: 'Stop Task', exact: true }).click()
-  await expect.poll(() => requests).toBe(1)
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(retryCard).toBeEnabled()
+  try {
+    await expect.poll(() => requests).toBe(1)
+    await expect.poll(() => listBlocked).toBe(true)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(retryCard).toBeEnabled()
+  } finally {
+    releaseList()
+  }
 
   await page.goto('/monitor')
   const header = page.locator('.monitor-header')
   await expect(header.getByText('Running', { exact: true })).toBeVisible()
   await header.getByRole('button', { name: 'Stop', exact: true }).click()
   await page.getByRole('button', { name: 'Stop Task', exact: true }).click()
-  await expect.poll(() => requests).toBe(2)
-  await expect(header.getByText('Cancelled', { exact: true })).toBeVisible()
-  await expect(header.getByRole('button', { name: 'Run', exact: true })).toBeEnabled()
+  try {
+    await expect.poll(() => requests).toBe(2)
+    await expect.poll(() => logsBlocked).toBe(true)
+    await expect(header.getByText('Cancelled', { exact: true })).toBeVisible()
+    await expect(header.getByRole('button', { name: 'Run', exact: true })).toBeEnabled()
+  } finally {
+    releaseLogs()
+  }
 })
 
 test('source checkboxes filter both task views and allow an empty selection', async ({ page }, testInfo) => {

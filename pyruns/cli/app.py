@@ -7,6 +7,7 @@ import difflib
 import math
 import os
 import shutil
+import subprocess
 import sys
 import textwrap
 from dataclasses import dataclass
@@ -1074,7 +1075,7 @@ def build_parser(
             "-w train stop seed1 seed2 --timeout 30",
             notes=(
                 "Only active queued or running tasks can be stopped.",
-                "The default cancellation wait is 15 seconds; this command does not delete the task.",
+                "The default timeout is 15 seconds, including workspace lookup and saving the request.",
                 "Timeout or Ctrl+C stops waiting; cancellation requests already sent remain active.",
                 "Exit status is 0 only when every target ends as cancelled, 1 on failure or timeout, 130 if interrupted.",
             ),
@@ -1085,7 +1086,7 @@ def build_parser(
         "--timeout",
         type=_non_negative_float,
         default=15.0,
-        help="seconds to wait for cancellation; zero means forever",
+        help="seconds for the entire Stop operation; zero means forever",
     )
 
     remove = command(
@@ -1436,7 +1437,44 @@ def build_parser(
     return parser, command_parsers
 
 
-def _main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
+def _run_timed_stop(argv: list[str], program: str, timeout: float) -> int:
+    """Supervise Stop separately so the caller can return during a kernel I/O wait."""
+    from pyruns.utils.process_utils import hidden_subprocess_kwargs
+
+    package_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    worker = (
+        "import sys; sys.path[0] = sys.argv[1]; from pyruns.cli.app import _main; "
+        "raise SystemExit(_main(sys.argv[3:], prog=sys.argv[2], _stop_worker=True))"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", worker, package_root, program, *argv],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"}, **hidden_subprocess_kwargs(),
+    )
+    try:
+        out, err = child.communicate(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        try:
+            child.kill()
+        except OSError:
+            pass
+        # An uninterruptible kernel wait may keep the helper alive. Its pipes
+        # are private so waiting for it cannot hold the calling terminal open.
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise CliError(
+            "timed out waiting for Stop. A recorded cancellation may still take effect. Check task status before retrying."
+        ) from exc
+    if out:
+        sys.stdout.write(out.decode("utf-8", errors="replace"))
+    if err:
+        sys.stderr.write(err.decode("utf-8", errors="replace"))
+    return int(child.returncode or 0)
+
+
+def _main(
+    argv: Sequence[str] | None = None, *, prog: str | None = None, _stop_worker: bool = False,
+) -> int:
     """Parse and execute one Pyruns command."""
 
     _configure_output_streams()
@@ -1448,6 +1486,8 @@ def _main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
     args._from_process_argv = argv is None
 
     try:
+        if args.command == "stop" and args.timeout and not _stop_worker:
+            return _run_timed_stop(raw_argv, program, args.timeout)
         directory = os.path.abspath(os.path.expanduser(os.path.expandvars(args.directory)))
         if not os.path.isdir(directory):
             parser.error(f"directory does not exist: {args.directory}")
