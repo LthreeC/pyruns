@@ -4898,48 +4898,9 @@ def test_run_root_switch_endpoint_reloads_workspace(tmp_path):
     assert tasks["items"][0]["name"] == "task-b"
 
 
-def _assert_workspace_switch_waits(
-    runtime,
-    workspace: Path,
-    operation,
-    entered: threading.Event,
-    release: threading.Event,
-    message: str,
-) -> None:
-    switched = threading.Event()
-    errors: list[BaseException] = []
+def test_workspace_switch_keeps_in_flight_start_on_its_original_manager(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
 
-    def capture(callback, finished=None):
-        try:
-            callback()
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors.append(exc)
-        finally:
-            if finished is not None:
-                finished.set()
-
-    operation_thread = threading.Thread(target=capture, args=(operation,))
-    switch_thread = threading.Thread(
-        target=capture,
-        args=(lambda: runtime.change_run_root(str(workspace)), switched),
-    )
-    try:
-        operation_thread.start()
-        assert entered.wait(2)
-        switch_thread.start()
-        assert not switched.wait(0.5), message
-    finally:
-        release.set()
-        operation_thread.join(timeout=5)
-        switch_thread.join(timeout=5)
-        runtime.shutdown()
-
-    assert not operation_thread.is_alive()
-    assert not switch_thread.is_alive()
-    assert errors == []
-
-
-def test_workspace_switch_waits_for_in_flight_task_start(tmp_path, monkeypatch):
     workspace_a = _make_workspace(tmp_path, "main")
     workspace_b = _make_workspace(tmp_path, "alt")
     _add_task(workspace_a, "same-name")
@@ -4961,17 +4922,25 @@ def test_workspace_switch_waits_for_in_flight_task_start(tmp_path, monkeypatch):
         started_in.append(str(Path(manager.tasks_dir).parent))
         return True
 
+    original_manager = runtime.task_manager
     monkeypatch.setattr(runtime, "require_task", blocked_require_task)
     monkeypatch.setattr(TaskManager, "start_task_now", record_start)
-    _assert_workspace_switch_waits(
-        runtime,
-        workspace_b,
-        lambda: runtime.start_task("same-name"),
-        entered,
-        release,
-        "workspace changed while task start was in flight",
-    )
-    assert started_in == [str(workspace_a)]
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            start = pool.submit(runtime.start_task, "same-name")
+            try:
+                assert entered.wait(2)
+                assert Path(pool.submit(runtime.change_run_root, str(workspace_b)).result(2)["run_root"]) == workspace_b
+                assert original_manager in runtime._managed_task_managers()
+                current = pool.submit(runtime.get_task, "same-name", refresh=False).result(2)
+                assert Path(current["dir"]).parent.parent == workspace_b
+            finally:
+                release.set()
+            assert Path(start.result(3)["dir"]).parent.parent == workspace_a
+        assert started_in == [str(workspace_a)]
+        assert original_manager not in runtime._managed_task_managers()
+    finally:
+        runtime.shutdown()
 
 
 @pytest.mark.parametrize("shared_settings", [False, True])
@@ -5007,46 +4976,45 @@ def test_blocked_settings_save_is_bound_to_its_project(tmp_path, monkeypatch, sh
     runtime.shutdown()
 
 
-def test_workspace_switch_waits_for_in_flight_task_creation(tmp_path, monkeypatch):
+def test_slow_task_creation_keeps_reads_and_workspace_switch_available(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
     workspace_a = _make_workspace(tmp_path, "main")
     workspace_b = _make_workspace(tmp_path, "alt")
+    _add_task(workspace_a, "existing")
     runtime = _build_runtime(workspace_a, owns_task_lifecycle=False)
+    runtime.list_tasks(summary=True, refresh=False)
     generator = runtime.task_generator
     entered = threading.Event()
     release = threading.Event()
-    added_in: list[str] = []
+    create = generator.create_tasks
 
-    def blocked_create(configs, name_prefix, *, task_kind=TASK_KIND_CONFIG):
+    def blocked_create(*args, **kwargs):
         entered.set()
-        if not release.wait(5):
-            raise TimeoutError("task creation test did not release")
-        return [{
-            "name": name_prefix,
-            "dir": str(workspace_a / TASKS_DIR / name_prefix),
-            "status": "pending",
-            "config": configs[0],
-            "task_kind": task_kind,
-        }]
-
-    def record_add(manager, tasks):
-        added_in.append(str(Path(manager.tasks_dir).parent))
+        assert release.wait(5)
+        return create(*args, **kwargs)
 
     monkeypatch.setattr(generator, "create_tasks", blocked_create)
-    monkeypatch.setattr(TaskManager, "add_tasks", record_add)
-    _assert_workspace_switch_waits(
-        runtime,
-        workspace_b,
-        lambda: runtime.create_tasks_from_template(
-            name_prefix="created",
-            mode="yaml",
-            yaml_text="lr: 0.1\n",
-            append_timestamp=False,
-        ),
-        entered,
-        release,
-        "workspace changed while tasks were being created",
-    )
-    assert added_in == [str(workspace_a)]
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            saving = pool.submit(runtime.create_tasks_from_template, name_prefix="created", mode="yaml",
+                                 yaml_text="lr: 0.1\n", append_timestamp=False)
+            try:
+                assert entered.wait(3)
+                page = pool.submit(runtime.list_tasks, summary=True, refresh=False).result(2)
+                assert [item["name"] for item in page.items] == ["existing"]
+                assert Path(pool.submit(runtime.change_run_root, str(workspace_b)).result(2)["run_root"]) == workspace_b
+            finally:
+                release.set()
+            result = saving.result(3)
+            assert result["count"] == 1
+            assert result["recent_tasks"] == []
+            task_dir = Path(result["items"][0]["dir"])
+            assert task_dir.parent == workspace_a / TASKS_DIR
+            assert task_dir.is_dir()
+            assert not runtime.list_tasks(refresh=False).items
+    finally:
+        runtime.shutdown()
 
 
 @pytest.mark.parametrize("kind", ["shell", "argparse", "yaml"])

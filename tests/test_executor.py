@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +13,7 @@ import pytest
 from omegaconf import OmegaConf
 
 import pyruns.core.executor as executor
+import pyruns.utils.log_io as log_io
 from pyruns._config import (
     ENV_KEY_CONFIG,
     ENV_KEY_CLI_TERMINAL_RUNTIME,
@@ -2276,6 +2278,228 @@ def test_run_task_worker_drains_output_after_capture_storage_failure(
         RUN_LOGS_DIR,
         ERROR_LOG_FILENAME,
     ).read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mount and export detection")
+def test_node_local_spool_covers_mount_clients_and_active_server_exports(monkeypatch):
+    from io import StringIO
+
+    mounts = (
+        "1 0 0:1 / / rw - ext4 /dev/root rw\n"
+        "2 1 0:2 / /nfs rw - nfs4 server:/data rw\n"
+    )
+    exports = "# Path Client(Flags)\n/project\\040shared client(rw)\n"
+    files = {"/proc/self/mountinfo": mounts, "/proc/fs/nfsd/exports": exports}
+    monkeypatch.setattr(log_io, "open", lambda path, **_kwargs: StringIO(files[path]), raising=False)
+    monkeypatch.setattr(log_io.os, "access", lambda _path, _mode: True)
+    assert log_io.nfs_log_spool_directory("/nfs/task/run1.log") == "/var/tmp"
+    assert log_io.nfs_log_spool_directory("/project shared/task/run1.log") == "/var/tmp"
+    assert log_io.nfs_log_spool_directory("/project shared-local/task/run1.log") is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Simulates a Linux NFS run log")
+@pytest.mark.parametrize("blocked_write", ["log-recovers", "log-unavailable", "start-metadata"])
+def test_blocked_shared_write_does_not_block_child_output(tmp_path, monkeypatch, blocked_write):
+    import builtins
+    import shlex
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyruns.core.task_generator import TaskGenerator
+    from pyruns.launcher import bootstrap_shell_workspace
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / DEFAULT_ROOT_NAME)))
+    spool = tmp_path / "local-logs"
+    spool.mkdir()
+    script = tmp_path / "writer.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "for i in range(256):\n"
+        "    print(f'line-{i:04d} ' + 'x' * 4000, flush=True)\n"
+        "Path('printed-all').touch()\n",
+        encoding="utf-8",
+    )
+    task = TaskGenerator(str(workspace / TASKS_DIR)).create_shell_task(
+        "fixture", "exec " + shlex.join([sys.executable, str(script)]),
+        exact_name=True, workdir=str(tmp_path),
+    )
+    shared_log = Path(task["dir"]) / RUN_LOGS_DIR / "run1.log"
+    blocked, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    class DelayedLog:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            try:
+                return self.handle.__exit__(*args)
+            finally:
+                closed.set()
+
+        def __getattr__(self, value):
+            return getattr(self.handle, value)
+
+        def write(self, data):
+            if not blocked.is_set():
+                blocked.set()
+                assert release.wait(10)
+                # The server wrote part of the range before reporting failure.
+                self.handle.write(data[:11])
+                raise OSError("simulated partial NFS write")
+            return self.handle.write(data)
+
+    def open_log(path, mode="r", *args, **kwargs):
+        handle = builtins.open(path, mode, *args, **kwargs)
+        return DelayedLog(handle) if Path(path) == shared_log and mode == "xb" else handle
+
+    monkeypatch.setattr(executor, "nfs_log_spool_directory", lambda _path: str(spool))
+    if blocked_write == "start-metadata":
+        update = executor.update_task_metadata
+
+        def delay_start_metadata(path, change, *args, **kwargs):
+            if change.__name__ == "_mark_started":
+                blocked.set()
+                assert release.wait(10)
+            return update(path, change, *args, **kwargs)
+
+        monkeypatch.setattr(executor, "update_task_metadata", delay_start_metadata)
+    else:
+        monkeypatch.setattr(log_io, "open", open_log, raising=False)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(run_task_worker, task_dir=task["dir"], name="fixture", created_at="now", config={})
+        try:
+            assert blocked.wait(8)
+            deadline = time.monotonic() + 5
+            while not (tmp_path / "printed-all").is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (tmp_path / "printed-all").is_file(), "the real child waited for a shared write"
+            if blocked_write != "log-unavailable":
+                release.set()
+            result = future.result(8)
+            assert (result["status"], result["exit_code"]) == ("completed", 0)
+            copies = list(spool.glob("*.log"))
+            if blocked_write != "log-unavailable":
+                assert not copies
+                complete_log = shared_log
+            else:
+                assert len(copies) == 1
+                complete_log = copies[0]
+            lines = complete_log.read_text(encoding="utf-8").splitlines()
+            assert [line[:9] for line in lines if line.startswith("line-")] == [f"line-{i:04d}" for i in range(256)]
+            assert "[PYRUNS] Exit code: 0" in lines
+        finally:
+            release.set()
+            if blocked_write != "start-metadata":
+                assert closed.wait(4)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses a Linux file lease")
+@pytest.mark.parametrize("outcome", ["natural", "killed", "late-child"])
+def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, outcome):
+    import fcntl
+    import shlex
+    import signal
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyruns.core.task_generator import TaskGenerator
+    from pyruns.launcher import bootstrap_shell_workspace
+    from pyruns.utils import track_store
+    from pyruns.utils.metric_spool import replay_metric_journal
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / DEFAULT_ROOT_NAME)))
+    spool = tmp_path / "node-local"
+    spool.mkdir()
+    (tmp_path / "train.py").write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "from pyruns import record, track, track_many\n"
+        "outcome = sys.argv[1]\n"
+        "if outcome == 'late-child':\n"
+        "    subprocess.Popen([sys.executable, __file__, 'descendant'], start_new_session=True,\n"
+        "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    raise SystemExit(0)\n"
+        "if outcome == 'descendant':\n"
+        "    for _ in range(800):\n"
+        "        if Path('start-descendant').exists(): break\n"
+        "        time.sleep(0.02)\n"
+        "    else: raise SystemExit(3)\n"
+        "record(seed=7, phase='start')\n"
+        "track('loss', 1)\n"
+        "track_many([{'loss': 2}, {'loss': 3}])\n"
+        "record(phase='end')\n"
+        "Path('posted-metrics').touch()\n"
+        "for _ in range(800):\n"
+        "    if Path('finish').exists(): break\n"
+        "    time.sleep(0.02)\n"
+        "else: raise SystemExit(3)\n"
+        "if outcome == 'killed': os.kill(os.getpid(), signal.SIGKILL)\n"
+        "print('training finished', flush=True)\n",
+        encoding="utf-8",
+    )
+    task = TaskGenerator(str(workspace / TASKS_DIR)).create_shell_task(
+        "fixture", "exec " + shlex.join([sys.executable, "train.py", outcome]), exact_name=True, workdir=str(tmp_path),
+    )
+    update_task_info(task["dir"], lambda info: info.update(
+        status="running", run_index=1, runner_id="runner", _attempt_id="attempt", run_attempt_ids=["attempt"],
+        tracks=[{"previous": [0] * track_store.INLINE_TRACK_POINTS}],
+    ))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent.parent))
+    monkeypatch.setattr(executor, "nfs_log_spool_directory", lambda _path: str(spool))
+    database = Path(task["dir"]) / track_store.TRACK_STORE_FILENAME
+    notifications = []
+    old_handler = signal.signal(signal.SIGIO, lambda *_args: notifications.append(True))
+    try:
+        with database.open("r+b") as lease, ThreadPoolExecutor(1) as pool:
+            try:
+                fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            except OSError as exc:
+                pytest.skip(f"Test filesystem does not support a writable lease: {exc}")
+            worker = pool.submit(
+                run_task_worker, task_dir=task["dir"], name="fixture", created_at="now", config={},
+                env_vars={ENV_KEY_CONFIG: str(Path(task["dir"]) / SHELL_CONFIG_FILENAME)},
+                runner_id="runner", attempt_id="attempt",
+            )
+            try:
+                if outcome == "late-child":
+                    result = worker.result(6)
+                    assert not list(spool.iterdir())
+                    (tmp_path / "start-descendant").touch()
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    if notifications and (tmp_path / "posted-metrics").exists():
+                        break
+                    time.sleep(0.02)
+                assert notifications, "the publisher did not reach the blocked kernel open"
+                assert (tmp_path / "posted-metrics").exists(), "training waited for the same blocked open"
+                if outcome == "killed":
+                    (tmp_path / "finish").touch()
+                    result = worker.result(6)
+                    retained, = spool.rglob("*.jsonl")
+                    assert retained.is_file()
+            finally:
+                fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+                (tmp_path / "finish").touch()
+            result = worker.result(6)
+    finally:
+        signal.signal(signal.SIGIO, old_handler)
+    if outcome == "killed":
+        assert (result["status"], result["exit_code"]) == ("failed", -signal.SIGKILL)
+        subprocess.run(
+            [sys.executable, "-m", "pyruns.utils.metric_spool", str(retained)],
+            capture_output=True, text=True, check=True, timeout=8,
+        )
+        replay_metric_journal(str(retained))
+    else:
+        assert (result["status"], result["exit_code"]) == ("completed", 0)
+        deadline = time.monotonic() + 5
+        while list(spool.rglob("*.jsonl")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not list(spool.iterdir())
+    info = load_task_info(task["dir"], raise_error=True)
+    assert info["tracks"] == [{"previous": [0] * track_store.INLINE_TRACK_POINTS, "loss": [1, 2, 3]}]
+    assert info["records"] == [{"seed": 7, "phase": "end"}]
 
 
 @patch("pyruns.utils.parse_utils.detect_config_source_fast")

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +30,62 @@ class _Runtime:
 
     def active_task_count(self) -> int:
         return self.active_count
+
+
+def test_blocked_task_submission_keeps_update_status_responsive(monkeypatch):
+    coordinator = self_update.UiUpdateCoordinator(lambda: None, current_version="0.3.27")
+    monkeypatch.setattr(coordinator, "_installed_version", lambda fallback: fallback)
+    runtime = _Runtime(0)
+    entered, release = threading.Event(), threading.Event()
+
+    def submit():
+        with coordinator.task_start_guard(create_only=True):
+            entered.set()
+            assert release.wait(5)
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            submission = pool.submit(submit)
+            try:
+                assert entered.wait(2)
+                assert pool.submit(coordinator.system_status).result(2)[0] == "0.3.27"
+                restart = pool.submit(coordinator.prepare_restart, runtime)
+                with pytest.raises(self_update.ActiveTasksError):
+                    restart.result(2)
+            finally:
+                release.set()
+            submission.result(2)
+        assert coordinator.prepare_restart(runtime)
+    finally:
+        coordinator.close()
+
+
+def test_slow_shared_update_probe_does_not_hold_local_update_state(tmp_path, monkeypatch):
+    runtime = _Runtime(0)
+    coordinator = self_update.UiUpdateCoordinator(
+        lambda: None, current_version="0.3.27", shared=True, state_dir=str(tmp_path),
+    )
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_probe(_store, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(CoordinationStore, "read_request", slow_probe)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            update = pool.submit(coordinator.prepare, runtime, target_version="0.3.28")
+            try:
+                assert entered.wait(2)
+                assert pool.submit(coordinator.operation_status).result(2) == ("idle", None)
+                assert pool.submit(coordinator.prepare_restart, runtime).result(2)
+            finally:
+                release.set()
+            assert update.result(2) is False
+        assert coordinator.operation_response()["operation"] == "restart"
+    finally:
+        coordinator.close()
 
 
 @pytest.mark.parametrize("installed", [True, False])

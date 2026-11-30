@@ -273,12 +273,24 @@ def append_point(task_dir: str, descriptor: dict[str, Any], run_index: int, payl
     append_points(task_dir, descriptor, run_index, (payload,))
 
 
-def append_points(task_dir: str, descriptor: dict[str, Any], run_index: int, payloads: tuple[str, ...]) -> None:
+def append_points(
+    task_dir: str,
+    descriptor: dict[str, Any],
+    run_index: int,
+    payloads: tuple[str, ...],
+    *,
+    operation_ids: tuple[str, ...] | None = None,
+) -> None:
     """Commit a complete batch, retaining point identities across retries."""
     if not payloads:
         return
     generation = _generation(descriptor)
-    rows = [(generation, uuid.uuid4().hex, run_index, payload) for payload in payloads]
+    if operation_ids is None:
+        operation_ids = tuple(uuid.uuid4().hex for _ in payloads)
+    rows = [
+        (generation, operation, run_index, payload)
+        for operation, payload in zip(operation_ids, payloads, strict=True)
+    ]
     for attempt in range(5):
         try:
             with _connect(task_dir) as connection, connection:

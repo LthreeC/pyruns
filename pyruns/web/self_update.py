@@ -104,6 +104,8 @@ class UiUpdateCoordinator:
         self._shared_probe_at: float | None = None
         self._requested = False
         self._shutdown_triggered = False
+        self._task_submissions = 0
+        self._submission_revision = 0
         self._runtime: Any = None
         self._current_version = str(current_version or "")
         self._installed_version_value = self._current_version
@@ -225,6 +227,9 @@ class UiUpdateCoordinator:
         return self._instance_id
 
     def _strict_active_count(self, *, restart_only: bool) -> int:
+        with self._lock:
+            if self._task_submissions:
+                return self._task_submissions
         try:
             for name in (
                 ("strict_restart_active_task_count", "strict_active_task_count")
@@ -404,14 +409,21 @@ class UiUpdateCoordinator:
         with self._lock:
             if self._requested:
                 raise UpdateInProgressError("Pyruns is updating; new tasks are disabled until every UI restarts.")
-            if not create_only and self._store is not None and not self._coordination_degraded:
+            store = self._store if not create_only and not self._coordination_degraded else None
+            self._task_submissions += 1
+            self._submission_revision += 1
+        try:
+            if store is not None:
                 try:
-                    self._store.check_task_admission(allow_missing=True)
+                    store.check_task_admission(allow_missing=True)
                 except (OSError, UpdateCoordinationError, ValueError) as exc:
                     raise UpdateInProgressError(
                         "Could not check for an older Pyruns installation update."
                     ) from exc
             yield
+        finally:
+            with self._lock:
+                self._task_submissions -= 1
 
     def prepare(self, runtime: Any, *, target_version: str = "", defer_if_busy: bool = False) -> bool:
         """Coordinate an installation upgrade and UI relaunch."""
@@ -461,11 +473,14 @@ class UiUpdateCoordinator:
                 if (operation, target_version) != (pending["operation"], pending["target_version"]):
                     raise UpdateCheckError("Cancel the scheduled Pyruns operation before scheduling another.")
                 return False
-            try:
-                return self._admit_operation(operation, target_version)
-            except ActiveTasksError:
-                if not defer_if_busy:
-                    raise
+        try:
+            return self._admit_operation(operation, target_version)
+        except ActiveTasksError as exc:
+            if not defer_if_busy:
+                raise
+            with self._lock:
+                if self._requested or self._stop.is_set() or self._scheduled_operation is not pending:
+                    raise UpdateCheckError("The Pyruns update state changed. Retry the operation.") from exc
                 self._scheduled_operation = {
                     "id": secrets.token_hex(16),
                     "operation": operation,
@@ -475,45 +490,47 @@ class UiUpdateCoordinator:
                 self._start_monitor()
                 return False
 
-    def _admit_operation(self, operation: str, target_version: str) -> bool:
-        """Check whether this interface can hand off the requested operation."""
-
-        if self._requested:
+    def _admit_operation(
+        self, operation: str, target_version: str, *, scheduled: dict[str, str] | None = None,
+    ) -> bool:
+        """Probe shared files without holding the lock for local UI state."""
+        with self._lock:
+            requested = self._requested
+            if requested and operation == "restart" and self._operation != "restart":
+                raise UpdateCheckError("A Pyruns update is already in progress.")
+        if requested:
             return self._strict_active_count(restart_only=True) == 0
-        if operation == "restart":
-            self._prepare_local_operation(operation, target_version)
-            return True
-        return self._admit_isolated_upgrade(target_version)
+        if operation == "upgrade":
+            store = self._store
+            request = self._read_update_request(store) if store is not None else None
+            if (
+                store is not None and request is not None and store.request_is_active(request)
+                and not store.request_is_isolated(request) and not store.request_is_stale(request)
+            ):
+                with self._lock:
+                    if not self._can_accept_operation(scheduled):
+                        return False
+                    self._join_request(request)
+                return self._strict_active_count(restart_only=False) == 0
+            installed = self.refresh_installed_version(force=True)
+            if _reaches_upgrade_target(installed, self._current_version, target_version):
+                operation, target_version = "restart", installed
+            elif request is not None and request.get("stage") == "completed":
+                result = request.get("result")
+                if isinstance(result, dict) and result.get("ok") is True:
+                    installed = str(result.get("installed_version") or "")
+                    if _reaches_upgrade_target(installed, self._current_version, target_version):
+                        operation, target_version = "restart", installed
+        return self._prepare_local_operation(operation, target_version, scheduled=scheduled)
 
-    def _admit_isolated_upgrade(self, target_version: str) -> bool:
+    @staticmethod
+    def _read_update_request(store: CoordinationStore) -> dict[str, Any] | None:
         # Old versions may still be updating the base install in place. Treat
         # their gate as read-only and let the existing updater finish.
-        request = None
-        if self._store is not None:
-            try:
-                request = self._store.read_request(allow_missing=True)
-            except (OSError, UpdateCoordinationError) as exc:
-                raise UpdateCheckError(str(exc)) from exc
-            if (
-                request is not None and self._store.request_is_active(request)
-                and not self._store.request_is_isolated(request)
-                and not self._store.request_is_stale(request)
-            ):
-                self._join_request(request)
-                return self._strict_active_count(restart_only=False) == 0
-
-        installed = self.refresh_installed_version(force=True)
-        if _reaches_upgrade_target(installed, self._current_version, target_version):
-            self._prepare_local_restart(installed)
-            return True
-        result = request.get("result") if request and request.get("stage") == "completed" else None
-        if isinstance(result, dict) and result.get("ok") is True:
-            installed = str(result.get("installed_version") or "")
-            if _reaches_upgrade_target(installed, self._current_version, target_version):
-                self._prepare_local_restart(installed)
-                return True
-        self._prepare_local_operation("upgrade", target_version)
-        return True
+        try:
+            return store.read_request(allow_missing=True)
+        except (OSError, UpdateCoordinationError) as exc:
+            raise UpdateCheckError(str(exc)) from exc
 
     def _retry_scheduled_operation(self, serving_counts: tuple[int, int] | None = None) -> None:
         with self._lock:
@@ -529,14 +546,15 @@ class UiUpdateCoordinator:
             self._next_scheduled_check = now + SCHEDULED_OPERATION_RETRY_SECONDS
             if serving_counts is not None and serving_counts[1] > 0:
                 return
-            try:
-                ready = self._admit_operation(operation, target_version)
-            except ActiveTasksError:
-                return
-            except (UpdateCheckError, InvalidVersion) as exc:
+        try:
+            ready = self._admit_operation(operation, target_version, scheduled=pending)
+        except ActiveTasksError:
+            return
+        except (UpdateCheckError, InvalidVersion) as exc:
+            with self._lock:
                 if self._scheduled_operation is pending:
                     pending["error"] = str(exc)
-                return
+            return
         if ready:
             self.trigger_shutdown()
 
@@ -568,35 +586,39 @@ class UiUpdateCoordinator:
         if active_count == 0:
             self.trigger_shutdown()
 
-    def _join_completed_restart(self, request: dict[str, Any] | None, installed: str) -> bool:
-        if request is None or request.get("stage") != "completed" or not request.get("request_id"):
-            return False
-        result = request.get("result")
-        if not isinstance(result, dict) or result.get("ok") is not True or result.get("installed_version") != installed:
-            return False
-        if self._stop.is_set() or self._strict_active_count(restart_only=True):
-            return False
-        # Reload this UI using the previous handoff without republishing the
-        # update gate or requesting another installation.
-        self._join_request(request)
-        self._operation = "restart"
-        self._target_version = installed
-        return True
+    def _can_accept_operation(self, scheduled: dict[str, str] | None) -> bool:
+        if self._stop.is_set():
+            raise UpdateCheckError("This Pyruns interface is already shutting down.")
+        return not self._requested and (scheduled is None or self._scheduled_operation is scheduled)
 
-    def _prepare_local_restart(self, target_version: str) -> None:
-        self._prepare_local_operation("restart", target_version)
-
-    def _prepare_local_operation(self, operation: str, target_version: str) -> None:
+    def _prepare_local_operation(
+        self,
+        operation: str,
+        target_version: str,
+        *,
+        scheduled: dict[str, str] | None = None,
+        request_id: str = "",
+        automatic: bool = False,
+    ) -> bool:
+        with self._lock:
+            revision = self._submission_revision
         active_count = self._strict_active_count(restart_only=True)
         if active_count:
             raise ActiveTasksError(active_count)
-        if self._stop.is_set():
-            raise UpdateCheckError("This Pyruns interface is already shutting down.")
-        self._requested = True
-        self._scheduled_operation = None
-        self._operation = operation
-        self._target_version = target_version
-        self._request_id = ""
+        with self._lock:
+            if not self._can_accept_operation(scheduled):
+                return False
+            pending = self._scheduled_operation
+            if automatic and pending is not None and not pending.get("error"):
+                return False
+            if revision != self._submission_revision or self._task_submissions:
+                raise ActiveTasksError(max(1, self._task_submissions))
+            self._requested = True
+            self._scheduled_operation = None
+            self._operation = operation
+            self._target_version = target_version
+            self._request_id = request_id
+            return True
 
     def _restart_after_shared_completion(self, installed: str) -> bool:
         """Join a successful shared update this UI missed while it was serving."""
@@ -615,27 +637,28 @@ class UiUpdateCoordinator:
         version, release = selected_release(self._current_version)
         published = release is not None and version == installed
         request = None if published else self._observe_request()
-        with self._lock:
-            scheduled = self._scheduled_operation
-            if self._requested or self._stop.is_set() or (scheduled is not None and not scheduled.get("error")):
+        request_id = ""
+        if not published:
+            if request is None or request.get("stage") != "completed" or not request.get("request_id"):
                 return False
-            try:
-                if published:
-                    # The release pointer is durable even if a newer request
-                    # replaced the completion record on the shared filesystem.
-                    self._prepare_local_restart(installed)
-                    return True
-                return self._join_completed_restart(request, installed)
-            except (ActiveTasksError, UpdateCheckError):
+            result = request.get("result")
+            if not isinstance(result, dict) or result.get("ok") is not True or result.get("installed_version") != installed:
                 return False
+            request_id = str(request["request_id"])
+        try:
+            return self._prepare_local_operation("restart", installed, request_id=request_id, automatic=True)
+        except (ActiveTasksError, UpdateCheckError):
+            return False
 
     def _monitor_tick(self) -> None:
         if self._store is None:
             self._retry_scheduled_operation()
             return
         with self._lock:
-            if (self._scheduled_operation or {}).get("operation") == "restart":
-                self._retry_scheduled_operation()
+            restart_scheduled = (self._scheduled_operation or {}).get("operation") == "restart"
+        if restart_scheduled:
+            self._retry_scheduled_operation()
+        with self._lock:
             if self._stop.is_set() or (self._requested and not self._request_id):
                 return
             observed = (self._requested, self._request_id)

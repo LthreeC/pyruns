@@ -402,14 +402,16 @@ def main() -> int:
                 status = _submitted_run_status(
                     info, run_index, expected_runner_id=expected_runner_id, expected_attempt_id=token,
                 )
-                if status in _ACTIVE_STATUSES:
+                # Even a valid active snapshot can predate the local worker's
+                # exit. Check its result without waiting for other dispatch I/O.
+                local_status = tm.local_submission_status(
+                    name, run_index, attempt_id=token, finished_only=status in _ACTIVE_STATUSES,
+                )
+                if local_status in _ACTIVE_STATUSES or (
+                    status in _ACTIVE_STATUSES and local_status not in _FINAL_STATUSES
+                ):
                     continue
-                # A missing or stale snapshot cannot end a run whose local worker
-                # is still active. Returning here would trigger shutdown cleanup.
-                local_status = tm.local_submission_status(name, run_index, attempt_id=token)
-                if local_status in _ACTIVE_STATUSES:
-                    continue
-                settled[name] = status or local_status
+                settled[name] = status if status in _FINAL_STATUSES else local_status
             if len(settled) == len(names):
                 if abort_requested(abort_file, token=token):
                     return _stop_and_report(

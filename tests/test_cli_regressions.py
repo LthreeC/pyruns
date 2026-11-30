@@ -1031,7 +1031,7 @@ def test_serial_gpu_batch_runs_real_children_in_submission_order(tmp_path, monke
         assert f"finished {name}" in (directory / "run_logs/run1.log").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("fault", ["one-empty-read", "pruned-and-unreadable", "stale-terminal"])
+@pytest.mark.parametrize("fault", ["one-empty-read", "pruned-and-unreadable", "stale-terminal", "stale-running"])
 def test_detached_runner_preserves_live_child_when_metadata_is_unreliable(tmp_path, monkeypatch, fault):
     from pyruns._config import ENV_KEY_ROOT
     from pyruns.cli import detached_runner
@@ -1070,6 +1070,8 @@ def test_detached_runner_preserves_live_child_when_metadata_is_unreliable(tmp_pa
     manager = None
     injected = False
     polled_again = False
+    stale_running = None
+    stale_deadline = 0.0
 
     def capture_manager(**kwargs):
         nonlocal manager
@@ -1077,13 +1079,17 @@ def test_detached_runner_preserves_live_child_when_metadata_is_unreliable(tmp_pa
         return manager
 
     def read_task_state(task_dir):
-        nonlocal injected, polled_again
+        nonlocal injected, polled_again, stale_running, stale_deadline
         if injected:
             if not polled_again:
                 polled_again = True
                 release.touch()
             if fault == "pruned-and-unreadable":
                 return {}
+            if stale_running is not None:
+                if time.monotonic() >= stale_deadline:
+                    pytest.fail("the runner kept waiting for an old running snapshot after the child exited")
+                return stale_running
             return load_task_metadata(task_dir)
 
         info = load_task_metadata(task_dir)
@@ -1102,6 +1108,10 @@ def test_detached_runner_preserves_live_child_when_metadata_is_unreliable(tmp_pa
                 manager._clear_running_locked(name)
         if fault == "stale-terminal":
             return {**info, "status": "failed", "run_statuses": ["failed"]}
+        if fault == "stale-running":
+            stale_running = info
+            stale_deadline = time.monotonic() + 8
+            return stale_running
         return {}
 
     monkeypatch.setattr(detached_runner, "TaskManager", capture_manager)

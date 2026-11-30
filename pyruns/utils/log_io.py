@@ -4,8 +4,152 @@ from __future__ import annotations
 
 import codecs
 import locale
+import logging
 import os
+import re
+import sys
+import tempfile
+import threading
+from collections.abc import Callable
 from typing import NamedTuple, Tuple
+
+
+logger = logging.getLogger(__name__)
+_COPY_BYTES = 64 * 1024
+_COPY_INTERVAL = 0.025
+_FINAL_SYNC_TIMEOUT = 2.0
+
+
+def _decode_mount_path(value: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
+
+
+def _path_under(path: str, directory: str) -> bool:
+    return path == directory or path.startswith(directory.rstrip("/") + "/")
+
+
+def _is_active_nfs_export(path: str) -> bool:
+    """An NFS server can recall delegations on its own local filesystem."""
+    try:
+        with open("/proc/fs/nfsd/exports", encoding="utf-8", errors="surrogateescape") as exports:
+            for line in exports:
+                fields = line.split()
+                if fields and fields[0].startswith("/") and _path_under(path, _decode_mount_path(fields[0])):
+                    return True
+    except OSError:
+        # The process may be in a namespace without the NFS server interface.
+        pass
+    return False
+
+
+def nfs_log_spool_directory(log_path: str) -> str | None:
+    """Return a node-local staging directory for an NFS mount or active export."""
+    if not sys.platform.startswith("linux"):
+        return None
+    mounts: list[tuple[str, str]] = []
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as handle:
+            for line in handle:
+                left, separator, right = line.partition(" - ")
+                if not separator:
+                    continue
+                mount = _decode_mount_path(left.split()[4])
+                mounts.append((mount, right.split()[0]))
+    except OSError:
+        return None
+
+    def filesystem(path: str) -> str:
+        matches = [(len(mount), kind) for mount, kind in mounts if _path_under(path, mount)]
+        return max(matches, default=(0, ""))[1]
+
+    log_path = os.path.realpath(log_path)
+    if filesystem(log_path) not in {"nfs", "nfs4"} and not _is_active_nfs_export(log_path):
+        return None
+    for directory in ("/var/tmp", "/tmp"):
+        if filesystem(os.path.realpath(directory)) not in {"", "nfs", "nfs4", "cifs", "smb3"} and os.access(directory, os.W_OK):
+            return directory
+    raise OSError("A node-local /var/tmp or /tmp is required to capture output for this NFS task.")
+
+
+class RunLogMirror:
+    """Copy an append-only local log without making output producers wait for NFS."""
+
+    def __init__(
+        self, directory: str, task_name: str, run_index: int,
+        destination: Callable[[], str], emit: Callable[[str, int, int], None],
+    ) -> None:
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", task_name)[:48]
+        fd, self.path = tempfile.mkstemp(prefix=f"pyruns-{safe_name}-run{run_index}-", suffix=".log", dir=directory)
+        os.close(fd)
+        self._changed = threading.Event()
+        self._sealed = threading.Event()
+        self._stop = threading.Event()
+        self._copied = False
+        self._thread = threading.Thread(target=self._copy, args=(destination, emit), name="pyruns-run-log", daemon=True)
+        self._thread.start()
+
+    def notify(self) -> None:
+        self._changed.set()
+
+    def _copy(self, destination: Callable[[], str], emit: Callable[[str, int, int], None]) -> None:
+        try:
+            self._changed.wait()
+            if self._sealed.is_set() and os.stat(self.path).st_size == 0:
+                self._copied = True
+                return
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            offset = emitted = 0
+            with open(self.path, "rb") as source, open(destination(), "xb", buffering=0) as target:
+                while not self._stop.is_set():
+                    self._changed.wait()
+                    # Coalesce bursts of terminal output into larger writes.
+                    self._sealed.wait(_COPY_INTERVAL)
+                    self._changed.clear()
+                    sealed = self._sealed.is_set()
+                    while not self._stop.is_set() and (data := source.read(_COPY_BYTES)):
+                        sent = 0
+                        while sent < len(data):
+                            try:
+                                target.seek(offset + sent)
+                                size = target.write(data[sent:])
+                                if not size:
+                                    raise OSError("No bytes written to the shared run log")
+                                sent += size
+                            except OSError:
+                                if self._stop.wait(0.2):
+                                    return
+                        offset += sent
+                        text = decoder.decode(data)
+                        if text:
+                            end = offset - len(decoder.getstate()[0])
+                            emit(text, end, end - emitted)
+                            emitted = end
+                    if sealed and not self._stop.is_set():
+                        text = decoder.decode(b"", final=True)
+                        if text:
+                            emit(text, offset, offset - emitted)
+                        os.fsync(target.fileno())
+                        break
+                else:
+                    return
+            self._copied = True
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not synchronize run log to the shared workspace: %s", exc)
+
+    def finish(self) -> None:
+        """Remove the local copy only after the complete shared log is durable."""
+        self._sealed.set()
+        self.notify()
+        self._thread.join(_FINAL_SYNC_TIMEOUT)
+        if self._copied:
+            try:
+                os.unlink(self.path)
+            except OSError as exc:
+                logger.debug("Could not remove synchronized log copy %s: %s", self.path, exc)
+        else:
+            self._stop.set()
+            self.notify()
+            logger.warning("The complete local run log is retained at %s", self.path)
 
 
 def _log_decode_candidates() -> list[str]:

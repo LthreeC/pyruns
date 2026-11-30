@@ -15,6 +15,7 @@ from ._config import (
     ARTIFACTS_DIR,
     CONFIG_DEFAULT_FILENAME,
     ENV_KEY_CONFIG,
+    ENV_KEY_METRIC_SPOOL,
     ENV_KEY_RUN_ATTEMPT_ID,
     ENV_KEY_RUN_INDEX,
     RECORDS_KEY,
@@ -329,6 +330,41 @@ def _get_env_run_index() -> Optional[int]:
     return run_index if run_index > 0 else None
 
 
+def _stage_run_metrics(
+    operation: str,
+    config_path: str,
+    *,
+    record_data: Dict[str, Any] | None = None,
+    track_data: Dict[str, Any] | None = None,
+    track_payloads: tuple[str, ...] = (),
+) -> bool:
+    """Return whether this managed run handles metrics on node-local storage."""
+    address = os.environ.get(ENV_KEY_METRIC_SPOOL)
+    if not address:
+        return False
+    import json
+
+    try:
+        from .utils.metric_spool import stage_metric_event
+        from .utils.track_store import encode_values
+
+        directory, task_dir, run_index, attempt_id = json.loads(address)
+        if (
+            os.path.abspath(os.path.dirname(config_path)) != task_dir
+            or _get_env_run_index() != run_index
+            or os.environ.get(ENV_KEY_RUN_ATTEMPT_ID) != attempt_id
+        ):
+            return False
+        if track_data is not None:
+            track_payloads = (encode_values(track_data),)
+        stage_metric_event(
+            directory, task_dir, run_index, attempt_id, record=record_data, tracks=track_payloads,
+        )
+    except Exception as error:
+        _warn_metric_write_failure(operation, error)
+    return True
+
+
 def record(data: Optional[Dict[str, Any]] = None, **kwargs) -> None:
     """Append or merge record data into the current task's ``records`` slot."""
     if data is not None and not isinstance(data, dict):
@@ -343,6 +379,8 @@ def record(data: Optional[Dict[str, Any]] = None, **kwargs) -> None:
         update_data.update(data)
     update_data.update(kwargs)
     if not update_data:
+        return
+    if _stage_run_metrics("record", pyr_config, record_data=update_data):
         return
 
     def _apply_record(info: Dict[str, Any], slot: int) -> None:
@@ -363,6 +401,8 @@ def track(key: Optional[str] = None, value: Any = None, **kwargs) -> None:
     update_data.update(kwargs)
     if not update_data:
         return
+    if _stage_run_metrics("track", pyr_config, track_data=update_data):
+        return
 
     _write_metrics("track", os.path.dirname(pyr_config), track_data=update_data)
 
@@ -379,7 +419,7 @@ def track_many(points: Iterable[Dict[str, Any]]) -> None:
     except Exception as error:
         _warn_metric_write_failure("track_many", error)
         return
-    if payloads:
+    if payloads and not _stage_run_metrics("track_many", pyr_config, track_payloads=payloads):
         _write_metrics("track_many", os.path.dirname(pyr_config), track_payloads=payloads)
 
 

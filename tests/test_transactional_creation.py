@@ -28,6 +28,7 @@ from pyruns._config import (
 )
 from pyruns.core.task_generator import TaskGenerator
 from pyruns.core.task_manager import TaskManager
+from pyruns.utils.file_boundary import extended_io_path
 
 
 def _task_file_contents(task_dir):
@@ -622,7 +623,9 @@ def test_directory_operation_preserves_replacement_task(
     def replace_task():
         replacement_dir.rename(preserved_dir)
         if copy_marker:
-            shutil.copytree(preserved_dir, replacement_dir)
+            shutil.copytree(
+                extended_io_path(str(preserved_dir)), extended_io_path(str(replacement_dir)),
+            )
         else:
             generator.create_task(replacement_dir.name, {"value": "replacement"}, exact_name=True)
         # An external producer may use different JSON formatting; a rejected

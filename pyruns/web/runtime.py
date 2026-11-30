@@ -197,24 +197,6 @@ class TaskEnvConflictError(RuntimeError):
     """Raised when task environment changed after an editor loaded it."""
 
 
-def _with_stable_workspace(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Keep one workspace active for the full runtime operation."""
-
-    @wraps(method)
-    def wrapped(self: "PyrunsRuntime", *args: Any, **kwargs: Any) -> Any:
-        with self._workspace_lock:
-            self._check_expected_workspace()
-            # Nested calls are part of this same atomic operation, including a
-            # successful workspace switch which returns the new workspace.
-            token = expected_workspace.set(None)
-            try:
-                return method(self, *args, **kwargs)
-            finally:
-                expected_workspace.reset(token)
-
-    return wrapped
-
-
 def _workspace_read(method: Callable[..., Any]) -> Callable[..., Any]:
     """Discard a read that overlapped a workspace switch without blocking the switch."""
     @wraps(method)
@@ -228,6 +210,39 @@ def _workspace_read(method: Callable[..., Any]) -> Callable[..., Any]:
         finally:
             expected_workspace.reset(token)
             self._check_read_epoch(epoch)
+    return wrapped
+
+
+_request_task_manager: ContextVar[tuple["PyrunsRuntime", TaskManager] | None] = ContextVar(
+    "_request_task_manager", default=None,
+)
+
+
+def _task_operation(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Keep an operation on its original manager while disk I/O is in flight."""
+    @wraps(method)
+    def wrapped(self: "PyrunsRuntime", *args: Any, **kwargs: Any) -> Any:
+        with self._workspace_lock:
+            self._check_expected_workspace()
+            epoch = self._workspace_epoch
+        manager = self.task_manager
+        with self._lock:
+            if epoch != self._workspace_epoch or manager is not self._task_manager:
+                raise WorkspaceChangedError("Workspace changed before the task operation started.")
+            self._manager_operations[manager] = self._manager_operations.get(manager, 0) + 1
+        token = _request_task_manager.set((self, manager))
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            _request_task_manager.reset(token)
+            with self._lock:
+                remaining = self._manager_operations[manager] - 1
+                if remaining:
+                    self._manager_operations[manager] = remaining
+                else:
+                    del self._manager_operations[manager]
+            if not remaining:
+                self._retire_task_manager_if_idle(os.path.normcase(os.path.abspath(manager.tasks_dir)), manager)
     return wrapped
 
 
@@ -504,6 +519,7 @@ class PyrunsRuntime:
         self._task_manager: TaskManager | None = None
         self._manager_load: Future[TaskManager] | None = None
         self._task_managers: Dict[str, TaskManager] = {}
+        self._manager_operations: Dict[TaskManager, int] = {}
         self._task_manager_callbacks: Dict[str, Callable[[], None]] = {}
         self._task_generator: TaskGenerator | None = None
         self._metrics_sampler: SystemMonitor | None = None
@@ -660,23 +676,26 @@ class PyrunsRuntime:
                     f"Workspace '{os.path.dirname(manager.tasks_dir)}': {type(exc).__name__}: {exc}"
                 ) from exc
 
-    @_with_stable_workspace
+    @_workspace_read
     def active_task_count(self) -> int:
         """Count active work without probing unchanged tasks' payloads."""
 
         return self._active_task_count(force_all=False)
 
-    @_with_stable_workspace
+    @_workspace_read
     def strict_active_task_count(self) -> int:
         """Re-read every task before an operation that requires a proven idle UI."""
 
         return self._active_task_count(force_all=True)
 
-    @_with_stable_workspace
     def strict_restart_active_task_count(self) -> int:
         """Verify the work that must finish before this UI process exits."""
         if self.detached_task_runs:
             return 0
+        return self._strict_restart_active_task_count()
+
+    @_workspace_read
+    def _strict_restart_active_task_count(self) -> int:
         return self._active_task_count(force_all=True, restart_only=True)
 
     def cached_restart_active_task_count(self) -> int:
@@ -690,7 +709,7 @@ class PyrunsRuntime:
 
         callback: Callable[[], None] | None = None
         with self._lock:
-            if self._task_manager is task_manager:
+            if self._task_manager is task_manager or self._manager_operations.get(task_manager):
                 return
             if self._task_managers.get(manager_key) is not task_manager:
                 return
@@ -1183,12 +1202,13 @@ class PyrunsRuntime:
     @_workspace_read
     def resolve_template_path(self, template_value: str) -> str:
         """Resolve one template without allowing reads outside workspace-owned roots."""
+        return self._resolve_template_path(template_value, self.root_dir)
 
+    def _resolve_template_path(self, template_value: str, root_dir: str) -> str:
         value = str(template_value or "").strip()
         if not value:
             raise FileNotFoundError("Template value is empty.")
 
-        root_dir = self.root_dir
         if os.path.isabs(value):
             path = value
         else:
@@ -1276,9 +1296,9 @@ class PyrunsRuntime:
             )
         return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
-    def _load_generator_template_config(self, template_value: str) -> DictConfig:
+    def _load_generator_template_config(self, template_value: str, root_dir: str) -> DictConfig:
         try:
-            path = self.resolve_template_path(template_value)
+            path = self._resolve_template_path(template_value, root_dir)
             parsed = load_config_text(self._read_template_text(path, template_value))
             if not isinstance(parsed, DictConfig):
                 raise ValueError(f"YAML root must be a mapping: {path}")
@@ -1296,9 +1316,17 @@ class PyrunsRuntime:
                 self._task_generator = self._task_generator_factory(root)
             return self._task_generator
 
+    def _operation_manager(self) -> TaskManager | None:
+        bound = _request_task_manager.get()
+        return bound[1] if bound is not None and bound[0] is self else None
+
     @property
     def task_manager(self) -> TaskManager:
+        bound = self._operation_manager()
+        if bound is not None:
+            return bound
         with self._lock:
+            self._check_expected_workspace()
             if self._task_manager is not None:
                 return self._task_manager
             pending = self._manager_load
@@ -1336,23 +1364,26 @@ class PyrunsRuntime:
     def invalidate_cache(self, task_names: List[str] | None = None) -> None:
         """Invalidate the snapshot shared by UI requests and the scheduler."""
         with self._lock:
-            manager = self._task_manager
+            manager = self._operation_manager() or self._task_manager
         if manager is not None:
             manager.invalidate_ui_snapshot(task_names)
 
     def ensure_tasks_loaded(self, *, full_refresh: bool = False, force_refresh: bool = False) -> TaskManager:
         """Load task metadata on demand for faster startup."""
+        bound = self._operation_manager()
         with self._workspace_lock:
-            self._check_expected_workspace()
+            if bound is None:
+                self._check_expected_workspace()
             epoch = self._workspace_epoch
-            loaded = self._tasks_loaded
+            loaded = self._tasks_loaded and (bound is None or bound is self._task_manager)
         manager = self.task_manager
         if not loaded or full_refresh or force_refresh:
             manager.refresh_ui_snapshot(force=force_refresh or not loaded)
         with self._workspace_lock:
-            if epoch != self._workspace_epoch:
+            if bound is None and epoch != self._workspace_epoch:
                 raise WorkspaceChangedError("Workspace changed while reading tasks.")
-            self._tasks_loaded = True
+            if manager is self._task_manager:
+                self._tasks_loaded = True
         return manager
 
     def get_task_event_stream_context(self, *, workspace_root: str | None = None) -> tuple[str, TaskManager]:
@@ -1367,7 +1398,6 @@ class PyrunsRuntime:
             manager.acquire_reactive_watch()
             return os.path.normcase(os.path.abspath(self.root_dir)), manager
 
-    @_with_stable_workspace
     def release_task_event_stream_context(
         self,
         expected_root: str,
@@ -1379,17 +1409,17 @@ class PyrunsRuntime:
         if not self.workspace_stream_is_current(expected_root, manager):
             self._retire_task_manager_if_idle(manager_key, manager)
 
-    @_with_stable_workspace
     def workspace_stream_is_current(
         self,
         expected_root: str,
         expected_manager: TaskManager | None = None,
     ) -> bool:
         """Return whether a long-lived stream still belongs to the active workspace."""
-        current_root = os.path.normcase(os.path.abspath(self.root_dir))
-        if current_root != os.path.normcase(os.path.abspath(expected_root)):
-            return False
-        return expected_manager is None or self._task_manager is expected_manager
+        with self._workspace_lock:
+            current_root = os.path.normcase(os.path.abspath(self.root_dir))
+            if current_root != os.path.normcase(os.path.abspath(expected_root)):
+                return False
+            return expected_manager is None or self._task_manager is expected_manager
 
     def get_task_log_stream_context(self, task_name: str, *, workspace_root: str | None = None) -> tuple[str, Dict[str, Any]]:
         """Capture one atomic workspace/task pair for a log stream."""
@@ -1402,7 +1432,7 @@ class PyrunsRuntime:
             raise KeyError(task_name)
         return os.path.normcase(os.path.abspath(root)), task
 
-    @_with_stable_workspace
+    @_workspace_read
     def get_running_log_sources(self, task_names: list[str]) -> dict[str, tuple[str, int]]:
         manager = self._task_manager
         return manager.get_running_log_sources(task_names) if manager is not None else {}
@@ -1676,10 +1706,12 @@ class PyrunsRuntime:
         self, task_name: str, *, refresh: bool = True, summary: bool = False, include_tracks: bool = True,
     ) -> Dict[str, Any] | None:
         """Return one task snapshot."""
+        bound = self._operation_manager()
         with self._workspace_lock:
-            self._check_expected_workspace()
+            if bound is None:
+                self._check_expected_workspace()
             epoch = self._workspace_epoch
-            loaded = self._tasks_loaded
+            loaded = self._tasks_loaded and (bound is None or bound is self._task_manager)
         manager = self.task_manager
         if refresh:
             manager.refresh_from_disk(task_ids=[task_name])
@@ -1693,7 +1725,8 @@ class PyrunsRuntime:
             os.path.join(str(task.get("dir", "") or ""), TASK_INFO_FILENAME)
         ):
             task = None
-        self._check_read_epoch(epoch)
+        if bound is None:
+            self._check_read_epoch(epoch)
         return task
 
     @_workspace_read
@@ -1780,7 +1813,7 @@ class PyrunsRuntime:
             raise KeyError(task_name)
         return task
 
-    @_with_stable_workspace
+    @_task_operation
     def start_task(self, task_name: str, *, include_tracks: bool = True) -> Dict[str, Any]:
         """Start one task and return the updated snapshot."""
         self.ensure_tasks_loaded(full_refresh=False)
@@ -1796,7 +1829,7 @@ class PyrunsRuntime:
             raise ValueError(f"Task '{task_name}' could not be started")
         return self.get_task(task_name, include_tracks=include_tracks) or task
 
-    @_with_stable_workspace
+    @_task_operation
     def cancel_task(self, task_name: str, *, include_tracks: bool = True, local_only: bool = False) -> Dict[str, Any]:
         """Request cancellation from the runner that owns the task."""
         manager = self.task_manager
@@ -1849,7 +1882,7 @@ class PyrunsRuntime:
             raise ValueError(f"Task '{task_name}' cannot be cancelled")
         return self.get_task(task_name, include_tracks=include_tracks) or task
 
-    @_with_stable_workspace
+    @_task_operation
     def start_tasks_batch(
         self,
         task_names: List[str],
@@ -1936,7 +1969,7 @@ class PyrunsRuntime:
             raise ValueError("Start could not be confirmed. The runner may still be starting or running. Refresh task status before retrying.")
         return list(result.claimed) if result.status in {"accepted", "accepted_partial"} else []
 
-    @_with_stable_workspace
+    @_task_operation
     def delete_tasks_batch(self, task_names: List[str]) -> Dict[str, Any]:
         """Soft-delete multiple tasks."""
         self.ensure_tasks_loaded(full_refresh=False)
@@ -2022,7 +2055,7 @@ class PyrunsRuntime:
             entries.append(encoded)
         return prefix + ",".join(entries) + "]}"
 
-    @_with_stable_workspace
+    @_task_operation
     def set_task_pin(
         self, task_name: str, pinned: bool | None = None, *, include_tracks: bool = True,
     ) -> Dict[str, Any]:
@@ -2036,7 +2069,7 @@ class PyrunsRuntime:
             raise ValueError(str(result))
         return self.require_task(task_name, refresh=True, include_tracks=include_tracks)
 
-    @_with_stable_workspace
+    @_task_operation
     def reorder_tasks(
         self, items: List[Dict[str, Any]], *, include_tracks: bool = True, include_items: bool = True,
     ) -> Dict[str, Any]:
@@ -2072,7 +2105,7 @@ class PyrunsRuntime:
             raise FileNotFoundError(f"Shell script not found: {shell_path}")
         return self.get_template_content(shell_path)
 
-    @_with_stable_workspace
+    @_task_operation
     def update_task_notes(
         self,
         task_name: str,
@@ -2097,7 +2130,7 @@ class PyrunsRuntime:
             raise ValueError(str(result))
         return self.require_task(task_name, refresh=True, include_tracks=include_tracks)
 
-    @_with_stable_workspace
+    @_task_operation
     def update_task_env(
         self,
         task_name: str,
@@ -2122,7 +2155,7 @@ class PyrunsRuntime:
             raise ValueError(str(result))
         return self.require_task(task_name, refresh=True, include_tracks=include_tracks)
 
-    @_with_stable_workspace
+    @_task_operation
     def rename_task(self, task_name: str, new_name: str, *, include_tracks: bool = True) -> Dict[str, Any]:
         """Rename one task."""
         self.require_task(task_name, refresh=False, summary=True)
@@ -2397,7 +2430,6 @@ class PyrunsRuntime:
         root = shell_workspace_root_for_run_root(self.root_dir)
         return self._open_workspace(root, lambda: bootstrap_shell_workspace(root, activate=False), include_templates)
 
-    @_with_stable_workspace
     def create_tasks_from_template(
         self,
         *,
@@ -2410,20 +2442,30 @@ class PyrunsRuntime:
         task_storage: str | None = None,
     ) -> Dict[str, Any]:
         """Create one or many tasks from script-yaml or shell input."""
+        with self._workspace_lock, self._lock:
+            self._check_expected_workspace()
+            root_dir, tasks_dir, epoch = self.root_dir, self.tasks_dir, self._workspace_epoch
+            default_storage = self.settings.get("task_storage", "shared")
+            storage = default_storage if task_storage is None else task_storage
+            generator = self._task_generator if storage == default_storage else None
 
         normalized_prefix = str(name_prefix or "").strip() or "task"
         if append_timestamp:
             normalized_prefix = f"{normalized_prefix}_{get_now_str()}"
 
-        default_storage = self.settings.get("task_storage", "shared")
-        storage = default_storage if task_storage is None else task_storage
-        root = new_task_root(self.tasks_dir, storage)
+        root = new_task_root(tasks_dir, storage)
         err = validate_task_name(normalized_prefix, root)
         if err:
             raise ValueError(err)
 
-        generator = self.task_generator if storage == default_storage else self._task_generator_factory(root)
-        workspace_kind = normalize_workspace_kind(load_script_info(self.root_dir).get("workspace_kind"))
+        if generator is None:
+            generator = self._task_generator_factory(root)
+            if storage == default_storage:
+                with self._workspace_lock, self._lock:
+                    if epoch == self._workspace_epoch and storage == self.settings.get("task_storage", "shared"):
+                        self._task_generator = self._task_generator or generator
+                        generator = self._task_generator
+        workspace_kind = normalize_workspace_kind(load_script_info(root_dir).get("workspace_kind"))
         editor_mode = str(mode or "form").strip().lower()
 
         if workspace_kind == _cfg.WORKSPACE_KIND_SHELL:
@@ -2433,15 +2475,7 @@ class PyrunsRuntime:
             if not content.strip():
                 raise ValueError("Shell mode requires non-empty script content.")
             task = generator.create_shell_task(normalized_prefix, content)
-            self.invalidate_cache()
-            self.task_manager.add_task(task)
-            page = self.list_tasks(limit=12, refresh=False, summary=True)
-            return {
-                "count": 1,
-                "items": [self.task_manager.serialize_task(task, summary=False)],
-                "recent_tasks": page.items,
-                "task_kind": TASK_KIND_SHELL,
-            }
+            return self._generated_tasks_response([task], TASK_KIND_SHELL, root_dir, epoch)
 
         if editor_mode not in {"form", "yaml"}:
             raise ValueError(f"Unsupported generator mode: {mode}")
@@ -2456,7 +2490,7 @@ class PyrunsRuntime:
             raise ValueError("YAML content must be a mapping at the root.")
 
         if template_value:
-            orig_config = self._load_generator_template_config(template_value)
+            orig_config = self._load_generator_template_config(template_value, root_dir)
         else:
             orig_config = {}
 
@@ -2480,17 +2514,29 @@ class PyrunsRuntime:
             normalized_prefix,
             task_kind=TASK_KIND_CONFIG,
         )
-        self.invalidate_cache()
-        self.task_manager.add_tasks(tasks)
-        page = self.list_tasks(limit=12, refresh=False, summary=True)
+        return self._generated_tasks_response(tasks, TASK_KIND_CONFIG, root_dir, epoch)
+
+    def _generated_tasks_response(
+        self, tasks: list[Dict[str, Any]], task_kind: str, root_dir: str, epoch: int,
+    ) -> Dict[str, Any]:
+        recent: list[Dict[str, Any]] = []
+        token = expected_workspace.set(root_dir)
+        try:
+            self._check_read_epoch(epoch)
+            manager = self.ensure_tasks_loaded()
+            manager.invalidate_ui_snapshot()
+            manager.add_tasks(tasks)
+            recent = self.list_tasks(limit=12, refresh=False, summary=True).items
+        except WorkspaceChangedError:
+            # The task files already belong to the original workspace.
+            pass
+        finally:
+            expected_workspace.reset(token)
         return {
             "count": len(tasks),
-            "items": [
-                self.task_manager.serialize_task(item, summary=False)
-                for item in tasks
-            ],
-            "recent_tasks": page.items,
-            "task_kind": TASK_KIND_CONFIG,
+            "items": [TaskManager.serialize_task(item, summary=False) for item in tasks],
+            "recent_tasks": recent,
+            "task_kind": task_kind,
         }
 
     @_workspace_read
@@ -2504,7 +2550,8 @@ class PyrunsRuntime:
     ) -> Dict[str, Any]:
         """Preview task expansion without creating tasks."""
 
-        workspace_kind = normalize_workspace_kind(load_script_info(self.root_dir).get("workspace_kind"))
+        root_dir = self.root_dir
+        workspace_kind = normalize_workspace_kind(load_script_info(root_dir).get("workspace_kind"))
         editor_mode = str(mode or "form").strip().lower()
 
         if workspace_kind == _cfg.WORKSPACE_KIND_SHELL:
@@ -2543,7 +2590,7 @@ class PyrunsRuntime:
             raise ValueError("YAML content must be a mapping at the root.")
 
         if template_value:
-            orig_config = self._load_generator_template_config(template_value)
+            orig_config = self._load_generator_template_config(template_value, root_dir)
         else:
             orig_config = {}
 

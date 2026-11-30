@@ -19,6 +19,7 @@ from pyruns.utils.info_io import (
     append_task_track, load_task_info, load_task_metadata, save_task_info,
     update_task_info, update_task_metadata,
 )
+from pyruns.utils.metric_spool import MetricSpool, append_metric_event, replay_metric_journal
 
 
 @pytest.fixture
@@ -84,6 +85,61 @@ def test_track_many_snapshots_input_before_retrying(task, monkeypatch):
     pyruns.track_many(points())
     assert consumed == [0, 1] and len(attempts) == 2
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [[0], [1]]}]
+
+
+def test_replayed_track_points_keep_their_identity_after_an_uncertain_commit(task, monkeypatch):
+    append_task_track(str(task), {"loss": 0}, run_index=1)
+    update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"]))
+    original = track_store.append_points
+
+    def commit_then_disconnect(*args, **kwargs):
+        original(*args, **kwargs)
+        raise OSError("shared store acknowledged no response")
+
+    def replay(values, ids, *, attempt="attempt"):
+        info_io.append_task_track_payloads(
+            str(task), tuple(track_store.encode_values({"loss": value}) for value in values),
+            run_index=1, expected_attempt_id=attempt, operation_ids=ids,
+        )
+
+    monkeypatch.setattr(track_store, "append_points", commit_then_disconnect)
+    with pytest.raises(OSError, match="acknowledged no response"):
+        replay([1, 2], ("one", "two"))
+    monkeypatch.setattr(track_store, "append_points", original)
+    replay([1, 2, 3], ("one", "two", "three"))
+    with pytest.raises(RuntimeError, match="identity changed"):
+        replay([4], ("four",), attempt="old-attempt")
+    assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3]}]
+
+
+def test_local_metric_journal_replays_after_reopen_without_reordering_records(task, tmp_path):
+    update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"]))
+    spool = MetricSpool.create(str(tmp_path), str(task), 1, "attempt")
+    append_metric_event(spool.path, record={"phase": "start", "seed": 7})
+    append_metric_event(spool.path, tracks=track_store.encode_batch([{"loss": 1}, {"loss": 2}]))
+    with open(spool.path, "rb") as source:
+        midpoint = spool.publish(source, spool.start)
+    append_metric_event(spool.path, record={"phase": "end"})
+    append_metric_event(spool.path, tracks=track_store.encode_batch([{"loss": 3}]))
+    reopened = MetricSpool.reopen(spool.path)
+    with open(spool.path, "rb") as source:
+        end = reopened.publish(source, reopened.start)
+        assert end > midpoint
+        assert reopened.publish(source, reopened.start) == end
+    info = load_task_info(str(task), raise_error=True)
+    assert info["tracks"] == [{"loss": [1, 2, 3]}]
+    assert info["records"] == [{"phase": "end", "seed": 7}]
+
+
+def test_recovering_one_producer_does_not_overwrite_a_newer_producers_record(task, tmp_path):
+    update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"]))
+    first = MetricSpool.create(str(tmp_path), str(task), 1, "attempt")
+    second = MetricSpool.create(str(tmp_path), str(task), 1, "attempt")
+    append_metric_event(first.path, record={"phase": "start", "seed": 7})
+    append_metric_event(second.path, record={"phase": "end"})
+    replay_metric_journal(second.path)
+    replay_metric_journal(first.path)
+    assert load_task_info(str(task), raise_error=True)["records"] == [{"phase": "end", "seed": 7}]
 
 
 @pytest.mark.parametrize("invalid", ["item", "key", "nan", "bytes", "count", "iterator"])

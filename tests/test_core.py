@@ -1964,6 +1964,26 @@ def test_task_manager_on_task_done_clears_gpu_schedule_state(tmp_path):
     assert task["name"] not in manager._batch_running_ids
 
 
+@pytest.mark.parametrize("child_exited", [False, True])
+def test_submission_uses_only_confirmed_worker_exit_over_running_metadata(tmp_path, child_exited):
+    attempt = "a" * 32
+    manager = TaskManager(str(tmp_path), runner_token=attempt, lazy_scan=None, owns_task_lifecycle=False)
+    try:
+        manager._submission_worker_states[("task", 1)] = ("running", False)
+        future = Future()
+        future.set_result({"status": "failed", "child_process_terminated": child_exited})
+        manager._on_task_done(
+            future, "task", expected_runner_id=manager.runner_id, expected_run_index=1, expected_attempt_id=attempt,
+        )
+
+        assert manager.local_submission_status("task", 1, attempt_id=attempt) == "failed"
+        assert manager.local_submission_status("task", 1, attempt_id=attempt, finished_only=True) == (
+            "failed" if child_exited else None
+        )
+    finally:
+        manager.shutdown()
+
+
 def test_task_manager_gpu_auto_respects_existing_cuda_visible_devices_in_task_env(tmp_path, monkeypatch):
     monkeypatch.delenv(ENV_KEY_CLI_TERMINAL_RUNTIME, raising=False)
     workspace = tmp_path / DEFAULT_ROOT_NAME / "train"
@@ -4188,6 +4208,35 @@ def test_task_manager_pin_reorder_notes_env_and_rename_edges(tmp_path, monkeypat
     assert "write failed" in message
     assert Path(alpha["dir"]).exists()
     assert Path(beta["dir"]).exists()
+
+
+def test_slow_rename_keeps_the_task_registry_readable(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    tasks_dir = tmp_path / "tasks"
+    generator = TaskGenerator(root_dir=str(tasks_dir))
+    generator.create_task("alpha", {"value": 1})
+    generator.create_task("beta", {"value": 2})
+    manager = _make_task_manager(tasks_dir)
+    entered, release = threading.Event(), threading.Event()
+    publish = task_manager_module.publish_task_directory
+
+    def slow_publish(source, destination, *, identity):
+        entered.set()
+        assert release.wait(5)
+        publish(source, destination, identity=identity)
+
+    monkeypatch.setattr(task_manager_module, "publish_task_directory", slow_publish)
+    with ThreadPoolExecutor(2) as pool:
+        renaming = pool.submit(manager.rename_task, "alpha", "gamma")
+        try:
+            assert entered.wait(2)
+            assert pool.submit(manager.get_task, "beta", summary=True).result(2)["name"] == "beta"
+        finally:
+            release.set()
+        assert renaming.result(3) == (True, "gamma")
+    assert manager.get_task("alpha", summary=True) is None
+    assert manager.get_task("gamma", summary=True)["name"] == "gamma"
 
 
 def test_task_manager_reorder_rolls_back_partial_writes(tmp_path, monkeypatch):

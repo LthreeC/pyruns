@@ -683,6 +683,7 @@ def update_task_info(
     timeout_sec: float = _TASK_WRITE_TIMEOUT_SEC,
     include_tracks: bool = True,
     _allow_create: bool = False,
+    _external_track_run: int | None = None,
 ) -> Dict[str, Any]:
     """Commit only if the input revision is current, reapplying on conflict."""
     from pyruns.utils.track_store import (
@@ -728,8 +729,10 @@ def update_task_info(
                 raise ValueError("Use a full task update when replacing externally stored tracks")
         elif old_descriptor is not None and info["tracks"] == original_tracks:
             stored = {**info, "tracks": [{} for _ in info["tracks"]]}
-        elif old_descriptor is not None or should_externalize(info["tracks"]):
+        elif old_descriptor is not None or _external_track_run is not None or should_externalize(info["tracks"]):
             descriptor = new_descriptor(info["tracks"])
+            if _external_track_run is not None:
+                descriptor["max_run_index"] = max(descriptor["max_run_index"], _external_track_run)
             stored = {**info, "tracks": [{} for _ in info["tracks"]], TRACK_STORE_KEY: descriptor}
             _serialize_task_info(info_path, stored)
             prepare_generation(task_dir, info["tracks"], descriptor)
@@ -775,13 +778,22 @@ def append_task_track(
 
 
 def append_task_track_payloads(
-    task_dir: str, payloads: tuple[str, ...], *, run_index: int | None = None, expected_attempt_id: str = "",
+    task_dir: str,
+    payloads: tuple[str, ...],
+    *,
+    run_index: int | None = None,
+    expected_attempt_id: str = "",
+    operation_ids: tuple[str, ...] | None = None,
 ) -> None:
     """Append to the current history, allowing the initial migration to race safely."""
     from pyruns.utils.track_store import TRACK_STORE_KEY, MissingTrackGeneration, append_points
 
     if not payloads:
         return
+    if operation_ids is not None and (
+        run_index is None or run_index < 1 or not expected_attempt_id or len(operation_ids) != len(payloads)
+    ):
+        raise ValueError("Replayed metrics require a run identity and an operation ID for every point")
     for attempt in range(_READ_RETRY_COUNT):
         info = load_task_metadata(task_dir, raise_error=True)
         guard_task_metric_write(info, run_index=run_index, expected_attempt_id=expected_attempt_id)
@@ -797,15 +809,26 @@ def append_task_track_payloads(
                 if descriptor is not None:
                     descriptor["max_run_index"] = max(slot + 1, int(descriptor.get("max_run_index", 0)))
                     return
+                if operation_ids is not None:
+                    # Keep imported point IDs in the track database from the
+                    # first append, so replay after a crash cannot duplicate them.
+                    return
                 for payload in payloads:
                     for key, value in json.loads(payload).items():
                         current["tracks"][slot].setdefault(key, []).append(value)
 
-            update_task_metadata(task_dir, change)
+            if operation_ids is None:
+                update_task_metadata(task_dir, change)
+            else:
+                updated = update_task_info(task_dir, change, include_tracks=False, _external_track_run=run_index)
+                descriptor = updated[TRACK_STORE_KEY]
         if descriptor is None:
             return  # Appended inline, or included in the first external snapshot.
         try:
-            append_points(task_dir, descriptor, target, payloads)
+            if operation_ids is None:
+                append_points(task_dir, descriptor, target, payloads)
+            else:
+                append_points(task_dir, descriptor, target, payloads, operation_ids=operation_ids)
             return
         except MissingTrackGeneration:
             if attempt == _READ_RETRY_COUNT - 1:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import codecs
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,7 @@ from pyruns._config import (
     ENV_KEY_CONDA_ENV,
     ENV_KEY_CONDA_EXE,
     ENV_KEY_CONFIG,
+    ENV_KEY_METRIC_SPOOL,
     ENV_KEY_PYTHON_EXECUTABLE,
     ENV_KEY_RUN_INDEX,
     ENV_KEY_RUN_ATTEMPT_ID,
@@ -54,7 +56,7 @@ from pyruns.utils.info_io import (
     task_attempt_matches,
     update_task_metadata,
 )
-from pyruns.utils.log_io import normalize_log_newlines
+from pyruns.utils.log_io import RunLogMirror, nfs_log_spool_directory, normalize_log_newlines
 from pyruns.utils.run_result import write_run_result
 from pyruns.utils.runner_device import record_runner_device
 from pyruns.utils.process_utils import (
@@ -838,6 +840,7 @@ def _persist_run_source_state(
     run_index: int,
     source_state: str,
     expected_attempt_id: str | None = None,
+    append_log: Callable[[str], None] | None = None,
 ) -> None:
     if not source_state:
         return
@@ -853,8 +856,12 @@ def _persist_run_source_state(
         if not task_attempt_matches(info, expected_attempt_id, run_index=run_index):
             return
         # Publication may retry the edit. Append the log exactly once after it commits.
+        line = f"[PYRUNS] Source {source_state}\n"
+        if append_log is not None:
+            append_log(line)
+            return
         log_path = _get_log_path(task_dir, run_index)
-        payload = _append_run_log_text(log_path, f"[PYRUNS] Source {source_state}\n", clean_boundary=True)
+        payload = _append_run_log_text(log_path, line, clean_boundary=True)
         log_emitter.emit(
             task_name, payload.replace("\n", "\r\n"), offset=os.path.getsize(log_path),
             byte_length=_text_log_write_size(payload),
@@ -1598,6 +1605,20 @@ def run_task_worker(
     output_lock = threading.Lock()
     terminal_recorded = False
     started_state_applied = True
+    mirrored_log: RunLogMirror | None = None
+    metric_spool_dir: str | None = None
+
+    def _finish_metrics() -> None:
+        nonlocal metric_spool_dir
+        if metric_spool_dir is None:
+            return
+        directory, metric_spool_dir = metric_spool_dir, None
+        try:
+            from pyruns.utils.metric_spool import finish_run_metrics
+
+            finish_run_metrics(directory)
+        except (ImportError, OSError) as exc:
+            logger.warning("Could not recover local metrics in %s: %s", directory, exc)
 
     def _owns_current_run(info: Dict[str, Any]) -> bool:
         if not task_attempt_matches(info, attempt_id):
@@ -1613,8 +1634,19 @@ def run_task_worker(
             and current_run_index == int(run_index)
         )
 
+    def _emit_mirrored_log(text: str, offset: int, byte_length: int) -> None:
+        log_emitter.emit(
+            name, normalize_log_newlines(text), offset=offset, byte_length=byte_length,
+            log_file_name=os.path.basename(log_path), task_dir=task_dir,
+        )
+
     def _append_owned_run_log(text: str, *, clean_boundary: bool = False) -> None:
         """Append lifecycle output for this run's immutable log slot."""
+        if mirrored_log is not None:
+            with output_lock:
+                _append_run_log_text(mirrored_log.path, text, clean_boundary=clean_boundary)
+                mirrored_log.notify()
+            return
         try:
             info = load_task_metadata(task_dir, raise_error=True)
             if not task_attempt_matches(info, attempt_id, run_index=run_index):
@@ -1674,6 +1706,7 @@ def run_task_worker(
                 run_index=run_index,
                 source_state=collected,
                 expected_attempt_id=attempt_id,
+                append_log=(lambda text: _append_owned_run_log(text, clean_boundary=True)) if mirrored_log else None,
             )
         finally:
             source_state_ready.set()
@@ -1890,6 +1923,116 @@ def run_task_worker(
         logger.info("Task %s stopped before normal execution  status=%s", name, status)
         return {"status": status, "progress": progress}
 
+    def _tee_output(process: Any) -> None:
+        nonlocal source_output_flush
+        try:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            # Apply the terminal log contract even when PTY startup fell
+            # back to a hidden pipe (for example, without a Windows console).
+            output_filter = (
+                _SgrOutputFilter()
+                if task_kind == TASK_KIND_SHELL and command_mode == "shell"
+                else None
+            )
+            current_log_path = mirrored_log.path if mirrored_log else _get_log_path(task_dir, run_index)
+            with (
+                tempfile.SpooledTemporaryFile(
+                    max_size=_SOURCE_OUTPUT_SPOOL_MAX_BYTES,
+                    mode="w+b",
+                ) as pending,
+                open(current_log_path, "ab") as handle,
+            ):
+                def _append_output(text: str) -> None:
+                    encoded = text.encode("utf-8")
+                    if encoded:
+                        handle.write(encoded)
+                    handle.flush()
+                    if mirrored_log is not None:
+                        mirrored_log.notify()
+                        return
+                    normalized = normalize_log_newlines(text)
+                    if normalized:
+                        log_emitter.emit(
+                            name,
+                            normalized,
+                            offset=handle.tell(),
+                            byte_length=len(encoded),
+                            log_file_name=os.path.basename(log_path),
+                            task_dir=task_dir,
+                        )
+
+                def _flush_pending() -> None:
+                    if pending.tell() == 0:
+                        return
+                    pending.seek(0)
+                    while header := pending.read(8):
+                        size = int.from_bytes(header, "big")
+                        _append_output(pending.read(size).decode("utf-8"))
+                    pending.seek(0)
+                    pending.truncate()
+
+                def _queue_or_append(text: str) -> None:
+                    if not text:
+                        return
+                    with output_lock:
+                        if output_detached.is_set():
+                            return
+                        if mirrored_log is not None or source_state_ready.is_set():
+                            _flush_pending()
+                            _append_output(text)
+                            return
+                        encoded = text.encode("utf-8")
+                        pending.write(len(encoded).to_bytes(8, "big"))
+                        pending.write(encoded)
+
+                def _flush_when_source_ready() -> None:
+                    if not source_state_ready.is_set():
+                        return
+                    with output_lock:
+                        if output_detached.is_set():
+                            return
+                        _flush_pending()
+
+                try:
+                    with source_output_flush_lock:
+                        source_output_flush = _flush_when_source_ready
+                        _flush_when_source_ready()
+                    for chunk in iter(lambda: process.stdout.read1(4096), b""):
+                        if not chunk:
+                            break
+                        if output_filter is not None:
+                            chunk = output_filter.feed(chunk)
+                        _queue_or_append(decoder.decode(chunk))
+                    if output_filter is not None:
+                        _queue_or_append(decoder.decode(output_filter.finish()))
+                    _queue_or_append(decoder.decode(b"", final=True))
+                    if mirrored_log is None:
+                        source_state_ready.wait()
+                        _flush_when_source_ready()
+                finally:
+                    with source_output_flush_lock:
+                        if source_output_flush is _flush_when_source_ready:
+                            source_output_flush = None
+        except Exception as exc:
+            with output_lock:
+                if output_detached.is_set():
+                    logger.debug("Detached output drain stopped for %s: %s", name, exc)
+                    return
+                output_capture_errors.append(exc)
+            logger.error("Task output capture failed for %s: %s", name, exc)
+            try:
+                for _chunk in iter(lambda: process.stdout.read1(4096), b""):
+                    pass
+            except Exception as drain_exc:
+                output_capture_errors.append(drain_exc)
+                logger.error("Task output drain failed for %s: %s", name, drain_exc)
+                _terminate_started_process(
+                    process,
+                    expected_create_time=process_create_time,
+                    task_name=name,
+                    run_index=run_index,
+                )
+
     try:
         stop_summary = _read_pending_stop_summary(task_dir, run_index, expected_attempt_id=attempt_id)
         if stop_summary:
@@ -1940,6 +2083,7 @@ def run_task_worker(
             wsl_env_keys=wsl_env_keys,
         )
         env[ENV_KEY_RUN_INDEX] = str(run_index)
+        env.pop(ENV_KEY_METRIC_SPOOL, None)
         wsl_env_keys.add(ENV_KEY_RUN_INDEX)
         if attempt_id:
             env[ENV_KEY_RUN_ATTEMPT_ID] = attempt_id
@@ -2000,6 +2144,25 @@ def run_task_worker(
                 runner_id=runner_id,
                 expected_attempt_id=attempt_id,
             )
+        if (spool_dir := nfs_log_spool_directory(log_path)) is not None:
+            original_task = os.lstat(task_dir)
+
+            def _mirror_destination() -> str:
+                if not os.path.samestat(original_task, os.lstat(task_dir)) or not task_attempt_matches(
+                    load_task_metadata(task_dir, raise_error=True), attempt_id, run_index=run_index,
+                ):
+                    raise ValueError(f"Task changed before publishing its log: {task_dir}")
+                return _get_log_path(task_dir, run_index)
+
+            mirrored_log = RunLogMirror(spool_dir, name, run_index, _mirror_destination, _emit_mirrored_log)
+            if attempt_id and env.get(ENV_KEY_CONFIG):
+                try:
+                    metric_spool_dir = tempfile.mkdtemp(prefix="pyruns-metrics-", dir=spool_dir)
+                except OSError as exc:
+                    logger.warning("Could not create a per-run local metric directory: %s", exc)
+                env[ENV_KEY_METRIC_SPOOL] = json.dumps(
+                    [metric_spool_dir or spool_dir, os.path.abspath(task_dir), run_index, attempt_id],
+                )
         try:
             proc = _spawn_captured_process(
                 command,
@@ -2042,6 +2205,15 @@ def run_task_worker(
             else shlex.join(str(part) for part in command)
         )
 
+        start_str = get_now_str()
+        start_log = _lifecycle_banner("start", name, start_str)
+        start_payload = start_log + _gpu_assignment_log(env, run_index=run_index)
+        if mirrored_log is not None:
+            # Drain stdout before reading or writing any more shared metadata.
+            _append_owned_run_log(start_payload)
+            reader_thread = threading.Thread(target=_tee_output, args=(proc,), daemon=True)
+            reader_thread.start()
+
         stop_summary = _read_pending_stop_summary(task_dir, run_index, expected_attempt_id=attempt_id)
         if stop_summary:
             process_terminated, _survived = _terminate_and_wait_for_started_process("stop request")
@@ -2051,21 +2223,19 @@ def run_task_worker(
                 process_terminated=process_terminated,
             )
 
-        start_str = get_now_str()
-        start_log = _lifecycle_banner("start", name, start_str)
-        start_payload = start_log + _gpu_assignment_log(env, run_index=run_index)
-        log_path = _get_log_path(task_dir, run_index)
-        with open(log_path, "w", encoding="utf-8") as handle:
-            handle.write(start_payload)
-        start_offset = os.path.getsize(log_path)
-        log_emitter.emit(
-            name,
-            start_payload.replace("\n", "\r\n"),
-            offset=start_offset,
-            byte_length=_text_log_write_size(start_payload),
-            log_file_name=os.path.basename(log_path),
-            task_dir=task_dir,
-        )
+        if mirrored_log is None:
+            log_path = _get_log_path(task_dir, run_index)
+            with open(log_path, "w", encoding="utf-8") as handle:
+                handle.write(start_payload)
+            start_offset = os.path.getsize(log_path)
+            log_emitter.emit(
+                name,
+                start_payload.replace("\n", "\r\n"),
+                offset=start_offset,
+                byte_length=_text_log_write_size(start_payload),
+                log_file_name=os.path.basename(log_path),
+                task_dir=task_dir,
+            )
 
         started_state_applied = False
 
@@ -2127,114 +2297,9 @@ def run_task_worker(
             heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
             heartbeat_thread.start()
 
-        def _tee_output() -> None:
-            nonlocal source_output_flush
-            try:
-                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                # Apply the terminal log contract even when PTY startup fell
-                # back to a hidden pipe (for example, without a Windows console).
-                output_filter = (
-                    _SgrOutputFilter()
-                    if task_kind == TASK_KIND_SHELL and command_mode == "shell"
-                    else None
-                )
-                current_log_path = _get_log_path(task_dir, run_index)
-                with (
-                    tempfile.SpooledTemporaryFile(
-                        max_size=_SOURCE_OUTPUT_SPOOL_MAX_BYTES,
-                        mode="w+b",
-                    ) as pending,
-                    open(current_log_path, "ab") as handle,
-                ):
-                    def _append_output(text: str) -> None:
-                        encoded = text.encode("utf-8")
-                        if encoded:
-                            handle.write(encoded)
-                        handle.flush()
-                        normalized = normalize_log_newlines(text)
-                        if normalized:
-                            log_emitter.emit(
-                                name,
-                                normalized,
-                                offset=handle.tell(),
-                                byte_length=len(encoded),
-                                log_file_name=os.path.basename(log_path),
-                                task_dir=task_dir,
-                            )
-
-                    def _flush_pending() -> None:
-                        if pending.tell() == 0:
-                            return
-                        pending.seek(0)
-                        while header := pending.read(8):
-                            size = int.from_bytes(header, "big")
-                            _append_output(pending.read(size).decode("utf-8"))
-                        pending.seek(0)
-                        pending.truncate()
-
-                    def _queue_or_append(text: str) -> None:
-                        if not text:
-                            return
-                        with output_lock:
-                            if output_detached.is_set():
-                                return
-                            if source_state_ready.is_set():
-                                _flush_pending()
-                                _append_output(text)
-                                return
-                            encoded = text.encode("utf-8")
-                            pending.write(len(encoded).to_bytes(8, "big"))
-                            pending.write(encoded)
-
-                    def _flush_when_source_ready() -> None:
-                        if not source_state_ready.is_set():
-                            return
-                        with output_lock:
-                            if output_detached.is_set():
-                                return
-                            _flush_pending()
-
-                    try:
-                        with source_output_flush_lock:
-                            source_output_flush = _flush_when_source_ready
-                            _flush_when_source_ready()
-                        for chunk in iter(lambda: proc.stdout.read1(4096), b""):
-                            if not chunk:
-                                break
-                            if output_filter is not None:
-                                chunk = output_filter.feed(chunk)
-                            _queue_or_append(decoder.decode(chunk))
-                        if output_filter is not None:
-                            _queue_or_append(decoder.decode(output_filter.finish()))
-                        _queue_or_append(decoder.decode(b"", final=True))
-                        source_state_ready.wait()
-                        _flush_when_source_ready()
-                    finally:
-                        with source_output_flush_lock:
-                            if source_output_flush is _flush_when_source_ready:
-                                source_output_flush = None
-            except Exception as exc:
-                with output_lock:
-                    if output_detached.is_set():
-                        logger.debug("Detached output drain stopped for %s: %s", name, exc)
-                        return
-                    output_capture_errors.append(exc)
-                logger.error("Task output capture failed for %s: %s", name, exc)
-                try:
-                    for _chunk in iter(lambda: proc.stdout.read1(4096), b""):
-                        pass
-                except Exception as drain_exc:
-                    output_capture_errors.append(drain_exc)
-                    logger.error("Task output drain failed for %s: %s", name, drain_exc)
-                    _terminate_started_process(
-                        proc,
-                        expected_create_time=process_create_time,
-                        task_name=name,
-                        run_index=run_index,
-                    )
-
-        reader_thread = threading.Thread(target=_tee_output, daemon=True)
-        reader_thread.start()
+        if reader_thread is None:
+            reader_thread = threading.Thread(target=_tee_output, args=(proc,), daemon=True)
+            reader_thread.start()
         ret = proc.wait()
         exit_code = int(ret)
         _capture_process_metrics()
@@ -2265,6 +2330,7 @@ def run_task_worker(
                 for error in output_capture_errors
             )
             raise RuntimeError(f"Task output capture failed: {detail}") from output_capture_errors[0]
+        _finish_metrics()
         stop_summary = _read_pending_stop_summary(task_dir, run_index, expected_attempt_id=attempt_id)
         if stop_summary:
             status = "cancelled"
@@ -2345,7 +2411,7 @@ def run_task_worker(
                 expected_attempt_id=attempt_id,
             )
         elif status == "failed":
-            log_tail = _read_log_tail_text(log_path)
+            log_tail = _read_log_tail_text(mirrored_log.path if mirrored_log else log_path)
             failure_reason = "cuda_out_of_memory" if _detect_cuda_oom_text(log_tail) else f"exit_code {ret}"
             detail_lines = [
                 f"reason={failure_reason}",
@@ -2464,6 +2530,13 @@ def run_task_worker(
         heartbeat_stop.set()
         if heartbeat_thread is not None:
             heartbeat_thread.join(timeout=1)
+        _finish_metrics()
+        if mirrored_log is not None:
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=_OUTPUT_READER_DRAIN_TIMEOUT_SEC)
+                with output_lock:
+                    output_detached.set()
+            mirrored_log.finish()
         for cleanup_path in cleanup_paths:
             try:
                 if cleanup_path and os.path.exists(cleanup_path):

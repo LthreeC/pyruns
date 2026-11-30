@@ -242,7 +242,7 @@ class TaskManager:
         token = str(runner_token or uuid.uuid4().hex[:8])
         self._submission_attempt_id = str(runner_token or "") or None
         self._gpu_queue_sequence = 0
-        self._submission_worker_states: dict[tuple[str, int], str] = {}
+        self._submission_worker_states: dict[tuple[str, int], tuple[str, bool]] = {}
         self.runner_id = f"{self.runner_host}:{os.getpid()}:{token}"
         self.lease_seconds = DEFAULT_RUNNER_LEASE_SECONDS
         self._last_queued_lease_heartbeat = 0.0
@@ -2305,17 +2305,25 @@ class TaskManager:
         cls._trim_run_slots(cleaned, cls._realized_run_slot_count(cleaned))
         return cleaned
 
-    def local_submission_status(self, task_name: str, run_index: int, *, attempt_id: str) -> str | None:
+    def local_submission_status(
+        self, task_name: str, run_index: int, *, attempt_id: str, finished_only: bool = False,
+    ) -> str | None:
         """Report this submission's worker or queue state independently of the current disk read."""
         if attempt_id != self._submission_attempt_id:
             return None
 
+        key = (task_name, run_index)
+        if finished_only:
+            # Dispatch can be doing I/O. Use a single lookup of the worker result.
+            state = self._submission_worker_states.get(key)
+            return state[0] if state is not None and state[1] else None
+
         # Serialize with dispatch so a refresh cannot hide a worker between
         # claiming the run and recording its submission.
         with self._shutdown_lock, self._lock:
-            worker_status = self._submission_worker_states.get((task_name, run_index))
-            if worker_status is not None:
-                return worker_status
+            state = self._submission_worker_states.get(key)
+            if state is not None:
+                return state[0]
             task = self._tasks_by_name.get(task_name)
             if (
                 task and self._is_current_runner(task) and task_attempt_matches(task, attempt_id)
@@ -2918,71 +2926,81 @@ class TaskManager:
 
             parent = os.path.dirname(old_dir)
             new_dir = os.path.join(parent, new_name)
-            roots = (parent,) if other_device else self._task_roots
-            if any(os.path.lexists(os.path.join(root, new_name)) for root in roots):
-                return False, f"Task name '{new_name}' already exists in the current workspace"
-            new_identifier = self._qualify_task_name(
-                new_name, origin[6:], self._tasks_by_name.keys() - {old_name}, self._scanned_paths.keys() - {old_name},
-            ) if other_device else new_name
+            expected_identity = target.get("task_identity")
 
-            try:
-                source_identity = self._require_task_identity(old_dir, target.get("task_identity"))
-                if source_identity is None:
-                    raise FileNotFoundError("task directory disappeared before rename")
-                disk_info = load_task_metadata(old_dir, raise_error=True)
-                move_token = self._begin_namespace_operation(
-                    old_dir,
-                    old_folder,
-                    kind="rename",
-                    expected_run_index=active_task_run_index(disk_info),
-                    expected_identity=source_identity,
-                    expected_attempt_id=str(disk_info.get("_attempt_id", "") or ""),
-                )
-            except Exception as exc:
-                return False, str(exc)
+        roots = (parent,) if other_device else self._task_roots
+        if any(os.path.lexists(os.path.join(root, new_name)) for root in roots):
+            return False, f"Task name '{new_name}' already exists in the current workspace"
 
+        try:
+            source_identity = self._require_task_identity(old_dir, expected_identity)
+            if source_identity is None:
+                raise FileNotFoundError("task directory disappeared before rename")
+            disk_info = load_task_metadata(old_dir, raise_error=True)
+            move_token = self._begin_namespace_operation(
+                old_dir,
+                old_folder,
+                kind="rename",
+                expected_run_index=active_task_run_index(disk_info),
+                expected_identity=source_identity,
+                expected_attempt_id=str(disk_info.get("_attempt_id", "") or ""),
+            )
+        except Exception as exc:
+            return False, str(exc)
+
+        try:
+            self._require_namespace_operation(
+                old_dir, load_task_metadata(old_dir, raise_error=True),
+                move_token, source_identity,
+            )
+            publish_task_directory(old_dir, new_dir, identity=source_identity)
+        except (OSError, ValueError, TaskStateConflict) as exc:
+            self._rollback_namespace_operation(
+                old_dir, move_token, expected_identity=source_identity,
+            )
+            return False, str(exc)
+
+        try:
+            updated = self._finish_namespace_operation(
+                new_dir,
+                move_token,
+                expected_identity=source_identity,
+                new_name=new_name,
+            )
+        except Exception as exc:
             try:
                 self._require_namespace_operation(
-                    old_dir, load_task_metadata(old_dir, raise_error=True),
+                    new_dir, load_task_metadata(new_dir, raise_error=True),
                     move_token, source_identity,
                 )
-                os.rename(old_dir, new_dir)
-            except (OSError, ValueError, TaskStateConflict) as exc:
-                self._rollback_namespace_operation(
-                    old_dir, move_token, expected_identity=source_identity,
-                )
-                return False, str(exc)
+                if os.path.lexists(old_dir):
+                    raise FileExistsError("original task path is occupied")
+                os.rename(new_dir, old_dir)
+            except Exception as rollback_exc:
+                return False, f"Rename failed ({exc}); rollback incomplete: {rollback_exc}"
+            self._rollback_namespace_operation(
+                old_dir, move_token, expected_identity=source_identity,
+            )
+            return False, str(exc)
 
-            try:
-                updated = self._finish_namespace_operation(
-                    new_dir,
-                    move_token,
-                    expected_identity=source_identity,
-                    new_name=new_name,
-                )
-            except Exception as exc:
-                try:
-                    self._require_namespace_operation(
-                        new_dir, load_task_metadata(new_dir, raise_error=True),
-                        move_token, source_identity,
-                    )
-                    if os.path.lexists(old_dir):
-                        raise FileExistsError("original task path is occupied")
-                    os.rename(new_dir, old_dir)
-                except Exception as rollback_exc:
-                    return False, f"Rename failed ({exc}); rollback incomplete: {rollback_exc}"
-                self._rollback_namespace_operation(
-                    old_dir, move_token, expected_identity=source_identity,
-                )
-                return False, str(exc)
-
-            target["dir"] = new_dir.replace("\\", "/")
-            target["name"] = new_identifier
-            self._scanned_paths.pop(old_name, None)
-            self._scanned_paths[new_identifier] = new_dir
-            self._apply_info_to_task(target, updated)
-            self._refresh_derived_fields(target)
-            self._rebuild_indexes_locked()
+        with self._lock:
+            new_identifier = next((
+                name for name, path in self._scanned_paths.items() if self._same_task_dir(path, new_dir)
+            ), None)
+            if new_identifier is None:
+                new_identifier = self._qualify_task_name(
+                    new_name, origin[6:], self._tasks_by_name.keys() - {old_name}, self._scanned_paths.keys() - {old_name},
+                ) if other_device else new_name
+            # Discovery may already have applied the move. Keep its newer
+            # snapshot, or a same-name replacement, intact.
+            if self._tasks_by_name.get(old_name) is target and new_identifier not in self._tasks_by_name:
+                target["dir"] = new_dir.replace("\\", "/")
+                target["name"] = new_identifier
+                self._scanned_paths.pop(old_name, None)
+                self._scanned_paths[new_identifier] = new_dir
+                self._apply_info_to_task(target, updated)
+                self._refresh_derived_fields(target)
+                self._rebuild_indexes_locked()
 
         self.trigger_update()
         event_sys.emit("on_task_rename", old_name, new_identifier)
@@ -3817,7 +3835,7 @@ class TaskManager:
                 candidates.append((index, task))
         if (
             self._submission_attempt_id and self._submission_attempt_id in heads
-            and "running" in self._submission_worker_states.values()
+            and any(status == "running" for status, _ in self._submission_worker_states.values())
         ):
             active_groups.add(self._submission_attempt_id)
         candidates.extend(
@@ -3983,7 +4001,17 @@ class TaskManager:
                         target = None
                         continue
                     break
+                # Settings can live on a shared filesystem. A slow read must
+                # not keep the registry locked against task views or Stop.
+                if workspace_env is None:
+                    workspace_env = _load_workspace_global_env(candidate.get("dir"))
                 with self._lock:
+                    current = self._resolve_identifier_locked(task_name)
+                    if (
+                        current is not candidate or current.get("status") != "queued"
+                        or self._next_run_index(current) != run_index or current.get("_attempt_id") != observed_attempt
+                    ):
+                        continue
                     wait_state = self._ensure_gpu_wait_state(
                         candidate,
                         run_index,
@@ -3996,8 +4024,6 @@ class TaskManager:
                     max_wait = float(wait_state["max_wait_seconds"])
                     # Match executor._prepare_env so admission checks see
                     # the same visibility mask as the eventual worker.
-                    if workspace_env is None:
-                        workspace_env = _load_workspace_global_env(candidate.get("dir"))
                     task_env = dict(os.environ)
                     task_env.update(workspace_env)
                     task_env.update(candidate.get("env", {}) or {})
@@ -4272,7 +4298,7 @@ class TaskManager:
             if attempt_id is not None and attempt_id == self._submission_attempt_id:
                 # Record the worker before submission_ready releases it.
                 with self._lock:
-                    self._submission_worker_states[(target["name"], run_index)] = "running"
+                    self._submission_worker_states[(target["name"], run_index)] = ("running", False)
             submission_accepted = True
         except Exception as exc:
             self._finalize_task_attempt(
@@ -4383,7 +4409,7 @@ class TaskManager:
                 with self._lock:
                     key = (task_id, expected_run_index)
                     if key in self._submission_worker_states:
-                        self._submission_worker_states[key] = worker_status
+                        self._submission_worker_states[key] = (worker_status, worker_finished)
 
     def _release_gpu_claim(self, claim_id: str) -> None:
         try:
