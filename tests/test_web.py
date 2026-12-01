@@ -5965,11 +5965,13 @@ def test_manager_reads_finished_attempt_without_taking_task_file_lock(tmp_path, 
         **owner, run_index=1, _attempt_id="first", run_attempt_ids=["first"],
     ))
     original = (task_dir / "task_info.json").read_bytes()
+    monkeypatch.setattr(TaskManager, "_scheduler_loop", lambda self: None)
     runtime = PyrunsRuntime(str(workspace))
     runtime.detached_task_runs = True
     try:
         client = TestClient(create_app(runtime))
         exit_code = 137 if has_receipt else None
+        observed_status = "failed" if has_receipt else "running"
         if has_receipt:
             write_run_result(str(task_dir), dict(
                 run_index=1, runner_id=owner["runner_id"], attempt_id="first", status="failed",
@@ -5977,13 +5979,13 @@ def test_manager_reads_finished_attempt_without_taking_task_file_lock(tmp_path, 
             ))
         with monkeypatch.context() as patcher:
             patcher.setattr(info_io.RevisionFile, "edit", lambda *_a, **_kw: pytest.fail("viewer took a task file lock"))
-            assert client.get("/api/tasks?summary=true").json()["items"][0]["status"] == "failed"
+            assert client.get("/api/tasks?summary=true").json()["items"][0]["status"] == observed_status
             detail = client.get("/api/tasks/train").json()
-            assert (detail["status"], detail["exit_codes"]) == ("failed", [exit_code])
+            assert (detail["status"], detail["exit_codes"]) == (observed_status, [exit_code])
             compared = client.get("/api/tasks/train/runs/1/compare?other_run=1").json()["right"]
             exported = json.loads(runtime.export_tasks_json(["train"], set()))["tasks"][0]["runs"][0]
             for run in (compared, exported):
-                assert (run["status"], run["exit_code"]) == ("failed", exit_code)
+                assert (run["status"], run["exit_code"]) == (observed_status, exit_code)
             args = ["-w", str(workspace)]
             capsys.readouterr()
             assert cli_main([*args, "show", "train", "--json"]) == 0
@@ -5991,6 +5993,10 @@ def test_manager_reads_finished_attempt_without_taking_task_file_lock(tmp_path, 
             assert cli_main([*args, "wait", "train", "--timeout", "1"]) == 1
             assert "failed" in capsys.readouterr().out
             assert (task_dir / "task_info.json").read_bytes() == original
+        if not has_receipt:
+            runtime.task_manager._publish_next_local_recovery()
+            assert client.get("/api/tasks?summary=true").json()["items"][0]["status"] == "failed"
+            assert info_io.load_task_metadata(str(task_dir))["status"] == "failed"
         assert runtime.rename_task("train", "finished")["status"] == "failed"
         assert info_io.load_task_metadata(str(task_dir.parent / "finished"))["exit_codes"] == [exit_code]
     finally:
@@ -6303,7 +6309,7 @@ def test_cancel_task_endpoint_reconciles_expired_local_runner(tmp_path):
         str(task_dir),
         lambda info: info.update(
             {
-                "runner_id": f"{runtime.task_manager.runner_host}:123:expired",
+                "runner_id": f"{runtime.task_manager.runner_host}:987654320:expired",
                 "runner_host": runtime.task_manager.runner_host,
                 "runner_device": local_runner_device(),
                 "lease_heartbeat": time.time() - 120,

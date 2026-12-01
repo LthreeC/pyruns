@@ -127,10 +127,12 @@ def process_identity_matches(pid: Any, expected_create_time: Any) -> bool:
     if not math.isfinite(expected) or expected <= 0:
         return False
     actual = get_process_create_time(pid)
-    return bool(
-        actual is not None
-        and abs(actual - expected) <= _PROCESS_CREATE_TIME_TOLERANCE_SEC
-    )
+    return actual is not None and process_create_times_match(actual, expected)
+
+
+def process_create_times_match(actual: float, expected: float) -> bool:
+    """Allow the same timestamp precision when comparing a process snapshot."""
+    return abs(actual - expected) <= _PROCESS_CREATE_TIME_TOLERANCE_SEC
 
 
 def process_environment_matches(pid: int, expected: dict[str, str]) -> bool:

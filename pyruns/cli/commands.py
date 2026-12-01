@@ -2088,6 +2088,8 @@ def cmd_status(context: Any, manager: TaskManager, workspace: str) -> int:
             "Recorded:  "
             + "  ".join(f"{status}={counts.get(status, 0)}" for status in sorted(_VALID_STATUSES))
         )
+        if counts.get("unavailable"):
+            print(f"Status unavailable: {counts['unavailable']}")
         print("Local active: " + (", ".join(local_active) or "none"))
         for name, label in reported_activity.items():
             print(f"Reported:  {name}  {label}")

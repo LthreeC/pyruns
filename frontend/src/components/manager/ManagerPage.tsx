@@ -401,8 +401,12 @@ export default function ManagerPage() {
     () => [...pinnedTasks, ...otherTasks].filter(task => selectedIds.has(task.name)),
     [pinnedTasks, otherTasks, selectedIds],
   )
-  const runSelection = useMemo(() => selectedTasks.filter(task => task.task_storage !== 'remote'), [selectedTasks])
-  const deleteSelection = useMemo(() => selectedTasks.filter(task => !stopOnExecutionDevice(task)), [selectedTasks])
+  const runSelection = useMemo(() => selectedTasks.filter(
+    task => !task._load_error && task.task_storage !== 'remote',
+  ), [selectedTasks])
+  const deleteSelection = useMemo(() => selectedTasks.filter(
+    task => task.status !== 'unavailable' && !stopOnExecutionDevice(task),
+  ), [selectedTasks])
   const visibleSelectedCount = selectedTasks.length
   const anyTaskActionPending = pendingTaskActions.size > 0
   const orderMutationPending = hasPendingOrderMutation(pendingTaskActions)
@@ -1337,7 +1341,7 @@ const TaskCard = memo(function TaskCard({
 }) {
   useTranslation()
   const actionBtn = getActionButton(task)
-  const canDelete = !stopOnExecutionDevice(task)
+  const canDelete = task.status !== 'unavailable' && !stopOnExecutionDevice(task)
   const statusId = useId()
   const statusLabel = taskStatusLabel(task)
   const displayName = task.display_name ?? task.name
@@ -1447,7 +1451,7 @@ const TaskCard = memo(function TaskCard({
             aria-label={t('Reorder {{name}}', { name: accessibleName })}
             aria-describedby="manager-reorder-help"
             aria-pressed={dragging}
-            disabled={taskPending || reorderDisabled}
+            disabled={taskPending || reorderDisabled || task.status === 'unavailable'}
             onPointerDown={event => onPointerDown(task, event)}
             onClick={event => {
               if (event.detail === 0) onKeyboardDrag(task, 'toggle', event.currentTarget)
@@ -1473,7 +1477,7 @@ const TaskCard = memo(function TaskCard({
               label={t(task.pinned ? 'Unpin {{name}}' : 'Pin {{name}}', { name: accessibleName })}
               title={t(task.pinned ? 'Unpin' : 'Pin')}
               className="task-card-pin"
-              disabled={taskPending || reorderDisabled}
+              disabled={taskPending || reorderDisabled || task.status === 'unavailable'}
               busy={pendingAction === 'pin'}
               onClick={() => void onPin(task)}
             >

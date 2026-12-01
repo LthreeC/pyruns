@@ -1,6 +1,41 @@
 import { expect, test } from '@playwright/test'
 
 for (const view of ['manager', 'monitor']) {
+  test(`${view} shows unavailable task metadata until refresh can read it`, async ({ page }) => {
+    let readable = false
+    const task = () => ({
+      name: 'shared-run', dir: '/tmp/shared-run', task_kind: 'shell',
+      status: readable ? 'running' : 'unavailable', run_index: readable ? 1 : 0,
+      _load_error: readable ? '' : 'Could not load task metadata: temporarily unavailable',
+    })
+    await page.route('**/api/tasks?*', route => route.fulfill({ json: {
+      items: [task()], total: 1, offset: 0, limit: 50, has_more: false,
+      status_counts: { pending: 0, queued: 0, running: Number(readable), completed: 0, failed: 0, cancelled: 0,
+        unavailable: Number(!readable) },
+    } }))
+    await page.route('**/api/tasks/shared-run?*', route => route.fulfill({ json: task() }))
+    await page.route('**/api/tasks/shared-run/logs?*', route => route.fulfill({ json: {
+      selected_log: '', available_logs: [], content: '', offset: 0, log_identity: '',
+    } }))
+    await page.goto(`/${view}?token=pyruns-e2e-access-token`)
+    const card = page.locator('[data-task-card="shared-run"]')
+    const row = page.getByRole('button', { name: 'View shared-run, status unavailable', exact: true })
+    if (view === 'manager') {
+      await expect(card).toHaveAttribute('data-task-tone', 'unavailable')
+      await expect(card).toContainText('Status unavailable')
+      await expect(card.getByRole('button', { name: /^(run|rerun|stop|delete) shared-run$/i })).toHaveCount(0)
+    } else {
+      await expect(row).toBeVisible()
+      await expect(row.getByRole('img', { name: 'Status unavailable' })).toHaveAttribute('data-task-tone', 'unavailable')
+    }
+    readable = true
+    await page.getByRole('button', { name: 'Refresh tasks', exact: true }).click()
+    if (view === 'manager') await expect(card).toHaveAttribute('data-task-tone', 'running')
+    else await expect(page.getByRole('button', { name: 'View shared-run, running', exact: true })).toBeVisible()
+  })
+}
+
+for (const view of ['manager', 'monitor']) {
   test(`${view} replays a task invalidation after the foreground snapshot completes`, async ({ page }) => {
     const now = new Date()
     await page.clock.install({ time: now })

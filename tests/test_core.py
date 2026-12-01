@@ -3342,13 +3342,13 @@ def test_task_manager_scan_and_load_task_dir_edge_cases(tmp_path, monkeypatch):
     with patch("pyruns.core.task_manager.load_task_metadata", return_value={}):
         empty_task = manager._load_task_dir("empty-info")
     assert empty_task is not None
-    assert empty_task["status"] == "failed"
+    assert empty_task["status"] == "unavailable"
     assert "metadata is empty" in empty_task["_load_error"].lower()
 
     with patch("pyruns.core.task_manager.load_task_metadata", side_effect=RuntimeError("bad info")):
         broken_task = manager._load_task_dir("empty-info")
     assert broken_task is not None
-    assert broken_task["status"] == "failed"
+    assert broken_task["status"] == "unavailable"
     assert "bad info" in broken_task["_load_error"]
 
     statless_dir = tasks_dir / "statless"
@@ -3529,6 +3529,34 @@ def test_task_manager_reports_metadata_errors_and_recovers(tmp_path, failure):
     assert manager.refresh_from_disk(check_all=True, check_payload=False) is True
     assert manager.get_task("sample")["_load_error"] == ""
     assert manager.get_task("sample")["notes"] == "keep"
+
+
+def test_cold_unreadable_running_metadata_is_neutral_and_recovers(tmp_path):
+    task_dir = tmp_path / "sample"
+    task_dir.mkdir()
+    save_task_info(str(task_dir), {"name": "sample", "status": "running", "run_index": 1})
+    (task_dir / CONFIG_FILENAME).write_text("epochs: 1\n", encoding="utf-8")
+    info_path = task_dir / TASK_INFO_FILENAME
+    recorded = info_path.read_bytes()
+    manager = _make_task_manager(tmp_path, lazy_scan=True, owns_task_lifecycle=False, read_only_refresh=True)
+
+    with patch("pyruns.core.task_manager.load_task_metadata", side_effect=PermissionError("temporarily unavailable")):
+        manager.scan_disk()
+        for compact in (False, True):
+            items, total, counts = manager.get_task_page(summary=True, compact=compact)
+            assert total == 1 and items[0]["status"] == "unavailable"
+            assert counts["failed"] == 0 and counts["unavailable"] == 1
+        assert manager.get_task_page(status="failed")[1] == 0
+        assert not manager.start_task_now("sample")
+        assert manager.delete_tasks(["sample"]) == []
+        assert not manager.rename_task("sample", "replacement")[0]
+    assert info_path.read_bytes() == recorded
+
+    assert manager.refresh_from_disk(task_ids=["sample"], check_payload=False)
+    items, total, counts = manager.get_task_page(status="running", summary=True)
+    assert total == 1 and not items[0]["_load_error"]
+    assert counts["failed"] == 0 and "unavailable" not in counts
+    assert info_path.read_bytes() == recorded
 
 
 def test_task_manager_refreshes_edited_shell_payload(tmp_path):

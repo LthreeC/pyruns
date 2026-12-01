@@ -142,6 +142,7 @@ export default {
   'Remote reports running': '远端报告为运行中',
   'Remote reports queued': '远端报告为排队中',
   'Last reported running': '上次报告为运行中',
+  'Status unavailable': '暂时无法读取状态',
   'Last reported queued': '上次报告为排队中',
   'Device folder': '本机目录',
   'Running on this device': '本机运行中',

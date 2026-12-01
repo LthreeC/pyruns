@@ -2221,6 +2221,46 @@ def test_run_task_worker_drains_output_while_collecting_source_state(
     assert run_text.index("[PYRUNS] Source git late") < run_text.index("done")
 
 
+@pytest.mark.parametrize("probe", ["_build_run_source_state", "collect_run_environment"])
+def test_run_task_worker_publishes_real_exit_while_source_capture_is_blocked(tmp_path, monkeypatch, probe):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyruns.core.task_generator import TaskGenerator
+    from pyruns.launcher import bootstrap_shell_workspace
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / DEFAULT_ROOT_NAME)))
+    task = TaskGenerator(str(workspace / TASKS_DIR)).create_shell_task(
+        "probe", "echo captured\n", exact_name=True, command_mode="argv",
+        command_argv=[sys.executable, "-c", "print('verified workload output')"], workdir=str(tmp_path),
+    )
+    entered, release, finished = (threading.Event() for _ in range(3))
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        try:
+            assert release.wait(8)
+            return "late source" if probe == "_build_run_source_state" else {"late": True}
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(executor, "_SOURCE_STATE_FINAL_WAIT_SEC", 0.1)
+    monkeypatch.setattr(executor, "_build_run_source_state", lambda **_kwargs: "git verified")
+    monkeypatch.setattr(executor, probe, blocked)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(run_task_worker, task_dir=task["dir"], name="probe", created_at="now", config={})
+        try:
+            assert entered.wait(4)
+            assert result.result(5)["status"] == "completed"
+            assert not finished.is_set()
+            info = load_task_info(task["dir"])
+            assert info["status"] == "completed" and info["exit_codes"] == [0]
+            log = Path(task["dir"], RUN_LOGS_DIR, "run1.log").read_text(encoding="utf-8")
+            assert log.index("verified workload output\n") < log.index("[PYRUNS] Exit code: 0")
+        finally:
+            release.set()
+        assert finished.wait(4)
+
+
 @patch("pyruns.utils.parse_utils.detect_config_source_fast")
 @patch("pyruns.utils.events.log_emitter.emit")
 @patch("pyruns.core.executor.subprocess.Popen")

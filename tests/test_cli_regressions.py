@@ -2759,7 +2759,7 @@ def test_cancel_reconciliation_uses_the_locked_run_index(tmp_path):
     with patch.object(TaskManager, "_scheduler_loop", lambda self: None):
         manager = TaskManager(tasks_dir=str(tasks_dir), lazy_scan=False)
 
-    dead_runner = f"{manager.runner_host}:9999:dead-token"
+    dead_runner = f"{manager.runner_host}:987654320:dead-token"
     update_task_info(
         task["dir"],
         lambda info: info.update(

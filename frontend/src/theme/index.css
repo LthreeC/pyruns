@@ -827,7 +827,8 @@ dialog::backdrop {
   --task-status-color: #a61b1b;
   --task-status-stripe: #dc2626;
 }
-[data-task-tone="cancelled"] {
+[data-task-tone="cancelled"],
+[data-task-tone="unavailable"] {
   --task-status-color: #475569;
   --task-status-stripe: #64748b;
 }
@@ -836,7 +837,8 @@ dialog::backdrop {
 .dark [data-task-tone="running"] { --task-status-color: #fde68a; --task-status-stripe: #fbbf24; }
 .dark [data-task-tone="completed"] { --task-status-color: #a7f3d0; --task-status-stripe: #34d399; }
 .dark [data-task-tone="failed"] { --task-status-color: #fecaca; --task-status-stripe: #f87171; }
-.dark [data-task-tone="cancelled"] { --task-status-color: #cbd5e1; --task-status-stripe: #94a3b8; }
+.dark [data-task-tone="cancelled"],
+.dark [data-task-tone="unavailable"] { --task-status-color: #cbd5e1; --task-status-stripe: #94a3b8; }
 .task-status-dot {
   display: inline-block;
   flex: none;

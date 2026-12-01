@@ -74,7 +74,7 @@ export interface RunEnvironment {
 export interface Task {
   name: string
   display_name?: string
-  status: 'pending' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'pending' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unavailable'
   dir: string
   task_identity?: string | null
   config: Record<string, any>
@@ -144,7 +144,7 @@ export interface TaskPage {
   status_counts?: TaskStatusCounts
 }
 
-export type TaskStatusCounts = Record<Task['status'], number>
+export type TaskStatusCounts = Record<Exclude<Task['status'], 'unavailable'>, number> & { unavailable?: number }
 
 export interface WorkspaceInfo {
   run_root: string

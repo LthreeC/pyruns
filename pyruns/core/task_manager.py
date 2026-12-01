@@ -81,6 +81,7 @@ from pyruns.utils.process_utils import (
     get_process_create_time,
     is_pid_running,
     kill_process,
+    process_create_times_match,
     process_environment_matches,
     process_identity_matches,
 )
@@ -224,6 +225,8 @@ class TaskManager:
         self._shutdown_cleanup_in_progress = False
         self.owns_task_lifecycle = bool(owns_task_lifecycle)
         self.read_only_refresh = read_only_refresh
+        self._publish_local_results = read_only_refresh and watch_task_changes
+        self._pending_local_recoveries: dict[str, tuple[str, str, int, str]] = {}
         # Read-only observers normally leave lifecycle recovery to the owning
         # manager.  One-shot CLI readers can opt into the same local stale-run
         # check without starting a scheduler thread.  ``None`` keeps this
@@ -1265,21 +1268,28 @@ class TaskManager:
     def _lease_active(cls, info: Dict[str, Any], *, now: float | None = None) -> bool:
         return cls._lease_until_value(info) > (time.time() if now is None else now)
 
-    def _is_foreign_live_runner(self, info: Dict[str, Any]) -> bool:
-        """Honor another runner's lease unless its verified local PID is gone."""
+    def _is_foreign_live_runner(self, info: Dict[str, Any], *, check_expired_local: bool = False) -> bool:
+        """Honor another runner's lease or inspect a known local runner PID."""
         runner_id = str(info.get("runner_id", "") or "")
-        if not runner_id or runner_id == self.runner_id or not self._lease_active(info):
+        if not runner_id or runner_id == self.runner_id:
             return False
-        if runner_location(info, self.runner_host) == "local":
-            parts = runner_id.rsplit(":", 2)
-            if len(parts) == 3 and parts[0] == self.runner_host and parts[2]:
-                try:
-                    pid = int(parts[1])
-                except ValueError:
-                    return True
-                if pid > 0:
-                    return self._pid_may_exist(pid)
-        return True
+        lease_active = self._lease_active(info)
+        if not lease_active and not check_expired_local:
+            return False
+        pid = self._local_runner_pid(info)
+        return self._pid_may_exist(pid) if pid is not None else lease_active
+
+    def _local_runner_pid(self, info: Dict[str, Any]) -> int | None:
+        if runner_location(info, self.runner_host) != "local":
+            return None
+        parts = str(info.get("runner_id") or "").rsplit(":", 2)
+        if len(parts) != 3 or parts[0] != self.runner_host or not parts[2]:
+            return None
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            return None
+        return pid if pid > 0 else None
 
     @staticmethod
     def _pid_may_exist(pid: int) -> bool:
@@ -1337,17 +1347,24 @@ class TaskManager:
 
         if not self._is_current_runner(info) and runner_location(info, self.runner_host) != "local":
             return True
-        if self._is_foreign_live_runner(info):
+        if self._is_foreign_live_runner(info, check_expired_local=True):
             return True
         pid, created_at = self._current_process_identity(info)
         if not pid:
-            return False
+            # Another runner may have spawned the child before its PID became visible on disk.
+            return (
+                bool(info.get("_attempt_id")) and not self._is_current_runner(info)
+                and self._local_runner_pid(info) is not None
+            )
         if created_at is None:
-            return is_pid_running(pid)
+            return self._pid_may_exist(pid)
         if self._verified_run_process_time(info, pid, created_at) is not None:
             return True
-        # A process may exist even though this account cannot inspect it.
-        return self._pid_may_exist(pid) and get_process_create_time(pid) is None
+        if not self._pid_may_exist(pid):
+            return False
+        # A retry may recover the creation time after a transient process read failure.
+        actual = get_process_create_time(pid)
+        return actual is None or process_create_times_match(actual, created_at)
 
     def _recover_task_result(
         self, task_dir: str, info: Dict[str, Any], *, persist: bool,
@@ -1360,6 +1377,67 @@ class TaskManager:
             updated["_terminal_write_pending"] = True
         return updated, recovered
 
+    def _verified_local_orphan(self, info: Dict[str, Any]) -> bool:
+        """Require both the local runner and the recorded workload to be gone."""
+        if (
+            not info.get("_attempt_id") or self._local_runner_pid(info) is None
+            or self._lease_active(info)
+        ):
+            return False
+        pid, _ = self._current_process_identity(info)
+        return pid is not None and not self._running_info_has_live_owner(info)
+
+    def _queue_local_recovery(self, name: str, task_dir: str, info: Dict[str, Any]) -> None:
+        with self._lock:
+            self._pending_local_recoveries[task_dir] = (
+                name, info["runner_id"], active_task_run_index(info), info["_attempt_id"],
+            )
+
+    def _publish_next_local_recovery(self) -> None:
+        """Publish a local exit result in the watcher, outside request and registry locks."""
+        with self._lock:
+            if not self._pending_local_recoveries:
+                return
+            task_dir = next(iter(self._pending_local_recoveries))
+            pending = self._pending_local_recoveries.pop(task_dir)
+        name, runner, run_index, attempt = pending
+
+        def matches(info: Dict[str, Any]) -> bool:
+            return (
+                info.get("status") == "running" and info.get("runner_id") == runner
+                and active_task_run_index(info) == run_index and task_attempt_matches(info, attempt)
+                and runner_location(info, self.runner_host) == "local"
+            )
+
+        def finalize(info: Dict[str, Any]) -> None:
+            if not matches(info) or not self._verified_local_orphan(info):
+                raise TaskStateConflict("Run changed before recovery")
+            self._apply_terminal_status_to_info(
+                info, run_index=run_index, finish_now="",
+                final_status="cancelled" if info.get("cancel_requested_at") else "failed",
+            )
+
+        try:
+            info = load_task_metadata(task_dir, raise_error=True)
+            if not matches(info):
+                return
+            # The worker may have saved its real exit result before disappearing.
+            _, recovered = self._recover_task_result(task_dir, info, persist=True)
+            if not recovered:
+                if not self._verified_local_orphan(info):
+                    return
+                update_task_metadata(task_dir, finalize, timeout_sec=1.0)
+        except (FileNotFoundError, TaskStateConflict, ValueError):
+            return
+        except OSError as exc:
+            logger.debug("Could not save recovered state for %s yet: %s", name, exc)
+            with self._lock:
+                self._pending_local_recoveries.setdefault(task_dir, pending)
+            return
+        self.invalidate_ui_snapshot([name])
+        self.refresh_from_disk(task_ids=[name], check_payload=False)
+        self.trigger_update()
+
     def _reconcile_unowned_task_info(
         self,
         task_name: str,
@@ -1371,6 +1449,7 @@ class TaskManager:
     ) -> tuple[Dict[str, Any], bool]:
         if persist is None:
             persist = not self.read_only_refresh
+        recorded = info
         try:
             info, recovered = self._recover_task_result(task_dir, info, persist=persist)
         except (OSError, ValueError) as exc:
@@ -1380,6 +1459,11 @@ class TaskManager:
                 info, f"Could not {'persist final task metadata' if persist else 'read final task result'}: {exc}",
             ), True
         if recovered:
+            if (
+                not persist and self._publish_local_results and recorded.get("_attempt_id")
+                and self._local_runner_pid(recorded) is not None and task_storage_scope(task_dir) != "remote"
+            ):
+                self._queue_local_recovery(task_name, task_dir, recorded)
             return info, True
         reconcile_running = (
             self.owns_task_lifecycle
@@ -1396,6 +1480,10 @@ class TaskManager:
         if status == "queued":
             if not info.get("cancel_requested_at") or self._queue_owned_elsewhere(info, task_dir, for_cancellation=True):
                 return info, False
+        elif not persist and self._publish_local_results and info.get("_attempt_id"):
+            if self._verified_local_orphan(info):
+                self._queue_local_recovery(task_name, task_dir, info)
+            return info, False
         elif self._running_info_has_live_owner(info):
             return info, False
 
@@ -1714,9 +1802,8 @@ class TaskManager:
             "dir": task_dir.replace("\\", "/"),
             "task_identity": task_identity,
             "name": task_name,
-            "status": normalize_task_status(
-                info.get("status", "failed" if metadata_error else "pending")
-            ),
+            # This status describes a cold read, and is never written to task_info.json.
+            "status": "unavailable" if metadata_error else normalize_task_status(info.get("status", "pending")),
             "created_at": info.get("created_at"),
             "config": config_data,
             "config_text": config_text,
@@ -1842,7 +1929,7 @@ class TaskManager:
                 if active_due and not full_check:
                     targets.update(
                         task["name"] for task in self.tasks
-                        if task["status"] in ("running", "queued") or task.get("_terminal_write_pending")
+                        if task["status"] in ("running", "queued", "unavailable") or task.get("_terminal_write_pending")
                     )
             changed = self.refresh_from_disk(
                 task_ids=sorted(targets) if targets and not full_check else None,
@@ -2917,6 +3004,8 @@ class TaskManager:
             target = self._tasks_by_name.get(old_name)
             if not target:
                 return False, "Task not found"
+            if target["status"] == "unavailable":
+                return False, "Task metadata is unavailable"
             if target["status"] in ("running", "queued"):
                 return False, "Running or queued tasks cannot be renamed"
             old_dir = target["dir"]
@@ -3445,7 +3534,7 @@ class TaskManager:
         with self._lock:
             for identifier in task_ids:
                 target = self._tasks_by_name.get(identifier)
-                if not target:
+                if not target or target.get("status") == "unavailable":
                     continue
                 if target.get("status") in {"queued", "running"} and task_storage_scope(target["dir"]) == "remote":
                     continue
@@ -3478,13 +3567,15 @@ class TaskManager:
                 source_identity = self._require_task_identity(candidate["dir"], candidate.get("task_identity"))
                 if source_identity is None:
                     raise FileNotFoundError("task directory disappeared before delete")
-                disk_info = load_task_metadata(candidate["dir"])
+                disk_info = load_task_metadata(candidate["dir"], raise_error=True)
+                if not disk_info:
+                    raise ValueError("Task metadata is empty")
                 # Never stop a replacement that appeared while reading the old task.
                 self._require_task_identity(candidate["dir"], f"{source_identity[0]}:{source_identity[1]}")
             except (OSError, ValueError, TaskStateConflict) as exc:
                 logger.info("Delete skipped for %s: %s", candidate["name"], exc)
                 continue
-            disk_status = str((disk_info or {}).get("status", candidate.get("status", "")) or "").lower()
+            disk_status = str(disk_info.get("status", candidate.get("status", "")) or "").lower()
             if disk_status in {"queued", "running"} and task_storage_scope(candidate["dir"]) == "remote":
                 continue
             if (
@@ -3717,6 +3808,8 @@ class TaskManager:
         last_refresh = 0.0
         while not self._shutdown_event.is_set():
             try:
+                if self._pending_local_recoveries:
+                    self._publish_next_local_recovery()
                 now = time.monotonic()
                 snapshot_refreshed = self.has_reactive_watchers() and (
                     self.refresh_ui_snapshot(
@@ -5567,7 +5660,7 @@ class TaskManager:
             except ValueError:
                 # A corrupt historical task already isolated by discovery should
                 # not stall unrelated experiments. Never discard an active owner.
-                if known and known["status"] == "failed" and known["load_error"] and task_name not in prior_owners:
+                if known and known["status"] in {"failed", "unavailable"} and known["load_error"] and task_name not in prior_owners:
                     continue
                 info = {}
             except OSError:
@@ -6324,7 +6417,7 @@ class TaskManager:
             {
                 "name": task.get("name") or os.path.basename(os.path.normpath(task["dir"])),
                 "status": normalize_task_status(
-                    info.get("status", task.get("status", "pending"))
+                    info.get("status", "pending" if task.get("status") == "unavailable" else task.get("status", "pending"))
                 ),
                 "progress": info.get("progress", task.get("progress", 0.0)),
                 "env": info.get("env", task.get("env", {})),

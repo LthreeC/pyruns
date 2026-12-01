@@ -107,7 +107,7 @@ def test_expired_remote_or_unknown_host_keeps_cancellation_pending(
 def test_expired_local_run_without_pid_creation_time_remains_active(expired_run, monkeypatch):
     manager, task_dir = expired_run
     update_task_metadata(str(task_dir), lambda info: info.update(pid_create_times=[]))
-    monkeypatch.setattr(task_manager_module, "is_pid_running", lambda _pid: True)
+    monkeypatch.setattr(task_manager_module, "pid_exists", lambda pid: pid == 987654321)
     monkeypatch.setattr(
         task_manager_module, "kill_process",
         lambda *_args, **_kwargs: pytest.fail("a PID alone is not a process identity"),

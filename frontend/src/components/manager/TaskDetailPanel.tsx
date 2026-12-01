@@ -747,7 +747,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                 <button
                   type="button"
                   onClick={() => setRenaming(true)}
-                  disabled={task.status === 'running' || task.status === 'queued'}
+                  disabled={task.status === 'running' || task.status === 'queued' || task.status === 'unavailable'}
                   title={t("Rename task")}
                   aria-label={t("Rename task")}
                   className="touch-target inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-txt-tertiary transition-colors hover:bg-surface-overlay hover:text-txt-primary sm:h-8 sm:w-8"

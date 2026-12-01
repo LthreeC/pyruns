@@ -5,6 +5,7 @@ export const STATUS_LABELS = {
   completed: 'Completed',
   failed: 'Failed',
   cancelled: 'Cancelled',
+  unavailable: 'Status unavailable',
 } as const
 
 export type TaskStatus = keyof typeof STATUS_LABELS

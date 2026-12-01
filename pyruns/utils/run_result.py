@@ -36,7 +36,7 @@ def write_run_result(task_dir: str, result: dict[str, Any]) -> None:
 def recover_run_result(
     task_dir: str, info: dict[str, Any], *, timeout_sec: float = 1.0, read_only: bool | Callable[[], bool] = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Replay only the current running attempt, checking identity under its lock."""
+    """Replay only the current running attempt, rechecking identity before publication."""
     if info.get("status") != "running":
         return info, False
     run_index = run_slot_count(info)

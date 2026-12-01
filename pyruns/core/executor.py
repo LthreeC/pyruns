@@ -88,6 +88,7 @@ _SITE_GUARD_ROOT_CACHE: Dict[str, str] = {}
 _PRIVATE_RUNTIME_ROOTS: set[str] = set()
 _PRIVATE_RUNTIME_ROOT_OWNER_PID = os.getpid()
 _SOURCE_STATE_GIT_TIMEOUT_SEC = 1.0
+_SOURCE_STATE_FINAL_WAIT_SEC = 5.0
 _SOURCE_STATE_DIGEST_LEN = 12
 _SOURCE_OUTPUT_SPOOL_MAX_BYTES = 1024 * 1024
 _OUTPUT_READER_DRAIN_TIMEOUT_SEC = 5.0
@@ -841,6 +842,7 @@ def _persist_run_source_state(
     source_state: str,
     expected_attempt_id: str | None = None,
     append_log: Callable[[str], None] | None = None,
+    skip_log: Callable[[], bool] | None = None,
 ) -> None:
     if not source_state:
         return
@@ -854,6 +856,8 @@ def _persist_run_source_state(
     try:
         info = update_task_metadata(task_dir, _apply)
         if not task_attempt_matches(info, expected_attempt_id, run_index=run_index):
+            return
+        if skip_log is not None and skip_log():
             return
         # Publication may retry the edit. Append the log exactly once after it commits.
         line = f"[PYRUNS] Source {source_state}\n"
@@ -1700,6 +1704,8 @@ def run_task_worker(
         except Exception as exc:
             logger.debug("Failed to build source state for %s: %s", name, exc)
         else:
+            if source_state_ready.is_set():
+                return
             _persist_run_source_state(
                 task_dir=task_dir,
                 task_name=name,
@@ -1707,6 +1713,7 @@ def run_task_worker(
                 source_state=collected,
                 expected_attempt_id=attempt_id,
                 append_log=(lambda text: _append_owned_run_log(text, clean_boundary=True)) if mirrored_log else None,
+                skip_log=source_state_ready.is_set,
             )
         finally:
             source_state_ready.set()
@@ -1726,7 +1733,7 @@ def run_task_worker(
             )
 
             def _store_environment(info: Dict[str, Any]) -> None:
-                if _owns_current_run(info):
+                if _owns_current_run(info) and info.get("status") == "running":
                     slot = ensure_run_slot(info, run_index)
                     info["run_environments"][slot] = environment
 
@@ -1735,12 +1742,12 @@ def run_task_worker(
             logger.debug("Failed to collect run environment for %s: %s", name, exc)
 
     def _join_source_state() -> None:
-        if (
-            source_state_thread is not None
-            and source_state_thread is not threading.current_thread()
-            and source_state_thread.ident is not None
-        ):
-            source_state_thread.join()
+        nonlocal source_state_thread
+        thread, source_state_thread = source_state_thread, None
+        if thread is not None and thread.ident is not None:
+            thread.join(timeout=_SOURCE_STATE_FINAL_WAIT_SEC)
+        # The reader may have buffered output while waiting for the source header.
+        source_state_ready.set()
 
     def _capture_process_metrics() -> None:
         nonlocal duration_seconds, exit_code
@@ -2286,12 +2293,13 @@ def run_task_worker(
                     "child_process_terminated": child_process_terminated,
                 }
 
-        source_state_thread = threading.Thread(
+        capture_source = threading.Thread(
             target=_collect_source_state_async,
             args=(command,),
             daemon=True,
         )
-        source_state_thread.start()
+        source_state_thread = capture_source
+        capture_source.start()
 
         if runner_id:
             heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)

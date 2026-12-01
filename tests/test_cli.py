@@ -3163,7 +3163,7 @@ def test_corrupt_task_metadata_remains_visible_and_cannot_run(tmp_path):
     assert listing.returncode == 0, listing.stderr
     record = json.loads(listing.stdout)["tasks"][0]
     assert record["name"] == "broken-metadata"
-    assert record["status"] == "failed"
+    assert record["status"] == "unavailable"
     assert "Could not load task metadata" in record["load_error"]
 
     run = _run_cli(tmp_path, "-w", "shell", "run", "broken-metadata")
@@ -3972,7 +3972,7 @@ def test_stop_reconciles_tasks_from_expired_local_runner(
         info.update(
             {
                 "status": initial_status,
-                "runner_id": f"{socket.gethostname().lower()}:123:expired",
+                "runner_id": f"{socket.gethostname().lower()}:987654320:expired",
                 "runner_host": socket.gethostname().lower(),
                 "runner_device": local_runner_device(),
                 "lease_heartbeat": time.time() - 120,
