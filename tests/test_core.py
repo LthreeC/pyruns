@@ -3560,9 +3560,9 @@ def test_task_manager_refreshes_replaced_metadata_with_same_mtime_and_size(tmp_p
     info_path = task_dir / TASK_INFO_FILENAME
     original = info_path.stat()
     replacement = tmp_path / "replacement.json"
-    original_text = info_path.read_text(encoding="utf-8")
-    assert "before" in original_text
-    replacement.write_text(original_text.replace("before", "after!"), encoding="utf-8")
+    original_bytes = info_path.read_bytes()
+    assert b"before" in original_bytes
+    replacement.write_bytes(original_bytes.replace(b"before", b"after!"))
     assert replacement.stat().st_size == original.st_size
     os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
     replacement.replace(info_path)

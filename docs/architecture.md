@@ -458,6 +458,8 @@ python -m pytest -q --junitxml=test-results/pytest.xml
 python scripts/benchmark_scaling.py --tasks 1000 10000 --history-steps 100000 500000 --samples 60 --output test-results/scaling.json
 ```
 
+首次读取时，单个请求可能先于后台目录扫描超时。报告中的 `first_list_new_runtime.http_attempts` 保留各次 HTTP 状态和累计耗时，`samples_ms` 计到完整列表返回。只有首次扫描仍在进行或读取超时才会重试。缓存就绪后，分页和搜索均须一次请求成功。
+
 结果记录提交、运行环境、文件系统、每次耗时、分位数及单独测量的 Python 分配峰值，保留 14 天。首次列表使用新 runtime，文件已由夹具创建并处于系统缓存中；它不代表冷盘启动。数据生成和结果验证不计入耗时，指标读取本身的解码仍计入。当前以数据正确性、实际读写重叠和资源释放作为失败门槛，耗时用于持续观察，尚未设置跨机器统一的延迟阈值。可用 `--suite workspace` 或 `--suite metrics` 单独运行一类，`--temp-root` 选择夹具所在文件系统。
 
 ## 9. 推荐补图位置

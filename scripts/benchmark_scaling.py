@@ -176,8 +176,28 @@ def _workspace_case(root, count, samples, first_samples, record, save):
                   requests={}, workspace=str(workspace))
     params = {"summary": "true", "refresh": "false", "sort": "name_asc", "offset": 0, "limit": 50}
     reference = None
-    first: dict[str, Any] = {"samples_ms": [], "rss_bytes": []}
+    first: dict[str, Any] = {"samples_ms": [], "rss_bytes": [], "http_attempts": []}
     record["requests"]["first_list_new_runtime"] = first
+
+    def cold_page(client, attempts):
+        # A bounded HTTP read can expire while the same runtime continues its initial scan.
+        # Keep the first response and all retry time in the report; warm reads must succeed at once.
+        started = time.perf_counter()
+        while True:
+            response = client.get("/api/tasks", params=params)
+            elapsed = time.perf_counter() - started
+            attempts.append({"status": response.status_code, "elapsed_ms": round(elapsed * 1000, 2)})
+            if response.status_code == 200:
+                return response
+            detail = response.json().get("detail") if response.status_code in (503, 504) else None
+            waiting_for_scan = (response.status_code, detail) in {
+                (504, "Reading the workspace timed out. Try again when storage responds."),
+                (503, "Task list refresh is still in progress. Try again shortly."),
+            }
+            if not waiting_for_scan or elapsed >= 60:
+                raise AssertionError(f"Cold task list did not recover: {attempts}; {response.text[:500]}")
+            time.sleep(1)
+
     for _ in range(first_samples):
         runtime = PyrunsRuntime(str(workspace))
         app = create_app(runtime, allow_test_client_bypass=True)
@@ -187,10 +207,11 @@ def _workspace_case(root, count, samples, first_samples, record, save):
                 gc.collect()
                 before = psutil.Process().memory_info().rss
                 started = time.perf_counter()
-                response = client.get("/api/tasks", params=params)
+                attempts = []
+                first["http_attempts"].append(attempts)
+                response = cold_page(client, attempts)
                 first["samples_ms"].append((time.perf_counter() - started) * 1000)
                 first["rss_bytes"].append({"before": before, "after": psutil.Process().memory_info().rss})
-                assert response.status_code == 200, response.text[:500]
                 payload = response.json()
                 _check_page(payload, fixtures, params)
                 if reference is None:
@@ -206,8 +227,9 @@ def _workspace_case(root, count, samples, first_samples, record, save):
     app.add_middleware(_TestClientScope)
     try:
         with TestClient(app) as client:
-            response = client.get("/api/tasks", params=params)
-            assert response.status_code == 200 and response.json() == reference
+            record["warmup_http_attempts"] = []
+            response = cold_page(client, record["warmup_http_attempts"])
+            assert response.json() == reference
             all_tasks = runtime.task_manager.list_tasks(summary=False)
             assert len(all_tasks) == count
             assert {task["name"] for task in all_tasks} == set(fixtures)

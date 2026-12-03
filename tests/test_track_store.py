@@ -502,16 +502,15 @@ def test_full_read_does_not_require_a_writable_task_lock(task, monkeypatch):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX read-only permissions")
 def test_full_read_from_readonly_task_directory(task):
     externalize(task)
-    files = list(task.iterdir())
+    modes = {path: path.stat().st_mode & 0o7777 for path in [task, *task.rglob("*")]}
     try:
-        for path in files:
-            path.chmod(0o444)
-        task.chmod(0o555)
+        for path, mode in modes.items():
+            # Keep directory traversal permission while removing all write bits.
+            path.chmod(mode & ~0o222)
         assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3]}]
     finally:
-        task.chmod(0o755)
-        for path in files:
-            path.chmod(0o644)
+        for path, mode in modes.items():
+            path.chmod(mode)
 
 
 @pytest.mark.parametrize("invalid", [float("nan"), "oversized"])
