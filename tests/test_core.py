@@ -12,6 +12,7 @@ import time
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import psutil
@@ -263,6 +264,92 @@ def test_config_manager_rejects_oversized_config(tmp_path):
 
 #  SystemMonitor
 
+def test_system_monitor_top_memory_processes_are_bounded_and_ordered(monkeypatch):
+    scan = MagicMock(return_value=((pid, pid * 100) for pid in range(1, 15)))
+    monkeypatch.setattr("pyruns.core.system_metrics._process_working_sets", scan)
+    names = MagicMock(side_effect=lambda pid: SimpleNamespace(name=lambda: f"job-{pid}"))
+    monkeypatch.setattr(psutil, "Process", names)
+
+    rows = SystemMonitor.top_memory_processes()
+
+    assert len(rows) == 10
+    assert [row["pid"] for row in rows] == list(range(14, 4, -1))
+    assert rows[0] == {"pid": 14, "name": "job-14", "rss_bytes": 1400}
+    scan.assert_called_once_with()
+    assert names.call_count == 10
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows working set counters")
+def test_windows_working_sets_and_cpu_times_read_self_and_skip_invalid_pid():
+    from pyruns.utils.windows_memory import working_sets, process_cpu_times
+    pid = os.getpid()
+    rows = dict(working_sets([0, pid]))
+    assert list(rows) == [pid]
+    assert rows[pid] > 0
+    times = process_cpu_times([0, pid])
+    (observed_pid, created), = times
+    assert observed_pid == pid and created > 0
+    assert abs(created - psutil.Process(pid).create_time()) < 0.01
+    assert process_cpu_times([pid])[pid, created] >= times[pid, created]
+
+
+def test_web_memory_details_reuse_ram_and_preserve_partial_counters(monkeypatch):
+    read_ram = MagicMock(return_value=SimpleNamespace(total=1024, available=512, percent=50, cached=64))
+    monkeypatch.setattr(psutil, "virtual_memory", read_ram)
+    monkeypatch.setattr(psutil, "swap_memory", MagicMock(side_effect=PermissionError))
+    monitor = SystemMonitor()
+    monkeypatch.setattr(monitor, "_get_gpu_metrics", lambda **kwargs: [])
+    metrics = monitor.sample(include_memory_details=True)
+    assert metrics["memory_details"] == {
+        "cached_bytes": 64, "buffers_bytes": None, "swap_used_bytes": None, "swap_total_bytes": None,
+    }
+    read_ram.assert_called_once_with()
+
+
+@pytest.mark.parametrize("after_read_bytes", [1100, 900])
+def test_system_monitor_disk_io_measures_deltas_and_rejects_counter_reset(monkeypatch, after_read_bytes):
+    samples = [
+        SimpleNamespace(read_bytes=1000, write_bytes=2000, read_count=20, write_count=40),
+        SimpleNamespace(read_bytes=after_read_bytes, write_bytes=2200, read_count=22, write_count=45),
+    ]
+    with patch("pyruns.core.system_metrics.time") as clock:
+        clock.monotonic.side_effect = [10.0, 10.5]
+        read = MagicMock(side_effect=samples)
+        monkeypatch.setattr(psutil, "disk_io_counters", read)
+        result = SystemMonitor.sample_disk_io()
+
+    if after_read_bytes < samples[0].read_bytes:
+        assert result is None
+    else:
+        assert result.pop("counters") == {
+            "time": 10.5, "read_bytes": 1100, "write_bytes": 2200, "reads": 22, "writes": 45,
+        }
+        assert result == {"read_bytes_per_sec": 200.0, "write_bytes_per_sec": 400.0,
+                          "reads_per_sec": 4.0, "writes_per_sec": 10.0}
+    assert read.call_count == 2
+    read.assert_called_with(nowrap=False)
+
+
+def test_disk_io_poll_reads_once_without_waiting(monkeypatch):
+    read = MagicMock(return_value=SimpleNamespace(read_bytes=123, write_bytes=456, read_count=7, write_count=8))
+    monkeypatch.setattr(psutil, "disk_io_counters", read)
+    with patch("pyruns.core.system_metrics.time") as clock:
+        clock.monotonic.return_value = 10.5
+        assert SystemMonitor.sample_disk_io(counters_only=True) == {"counters": {
+            "time": 10.5, "read_bytes": 123, "write_bytes": 456, "reads": 7, "writes": 8,
+        }}
+    read.assert_called_once_with(nowrap=False)
+    clock.sleep.assert_not_called()
+
+
+def test_disk_io_without_counter_permission_is_unavailable(monkeypatch):
+    read = MagicMock(side_effect=PermissionError)
+    monkeypatch.setattr(psutil, "disk_io_counters", read)
+    with patch("pyruns.core.system_metrics.time") as clock:
+        assert SystemMonitor.sample_disk_io() is None
+    clock.sleep.assert_not_called()
+
+
 @patch("pyruns.core.system_metrics.psutil")
 @patch("pyruns.core.system_metrics.subprocess.check_output")
 def test_system_monitor_sample(mock_subprocess, mock_psutil):
@@ -270,6 +357,8 @@ def test_system_monitor_sample(mock_subprocess, mock_psutil):
     mock_psutil.cpu_percent.return_value = 25.5
     mock_mem = MagicMock()
     mock_mem.percent = 60.0
+    mock_mem.total = 1000
+    mock_mem.available = 400
     mock_psutil.virtual_memory.return_value = mock_mem
     # Setup GPU + process mocks
     mock_subprocess.side_effect = [
@@ -290,6 +379,15 @@ def test_system_monitor_sample(mock_subprocess, mock_psutil):
     # Assert CPU/RAM
     assert metrics["cpu_percent"] == 25.5
     assert metrics["mem_percent"] == 60.0
+    assert metrics["mem_total_bytes"] == 1000
+    assert metrics["mem_available_bytes"] == 400
+    mock_psutil.virtual_memory.assert_called_once_with()
+    mock_psutil.cpu_percent.assert_called_once_with()
+    mock_psutil.swap_memory.assert_not_called()
+    mock_psutil.process_iter.assert_not_called()
+    mock_psutil.disk_io_counters.assert_not_called()
+    mock_psutil.net_io_counters.assert_not_called()
+    mock_psutil.pids.assert_not_called()
     
     # Assert GPU
     gpus = metrics["gpus"]

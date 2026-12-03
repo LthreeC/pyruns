@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ElementType, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ElementType, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Activity,
@@ -10,9 +10,13 @@ import {
   Cpu,
   Fan,
   Gauge,
+  HardDrive,
   Layers,
   MemoryStick,
+  Network,
   RefreshCw,
+  Search,
+  Server,
   Thermometer,
   Wand2,
   X,
@@ -22,6 +26,12 @@ import {
 import clsx from 'clsx'
 import { useDashboardStore, useMonitorStore, useToastStore, useWorkspaceStore } from '@/store'
 import { usePolling } from '@/hooks/usePolling'
+import { useLiveResource } from '@/hooks/useLiveResource'
+import DeviceActivity from './DeviceActivity'
+import GpuHistory from './GpuHistory'
+import { Filesystems, ProcessExplorer } from './HostSnapshots'
+import HostHistory from './HostHistory'
+import { formatByteRate, formatMemory, formatMemoryBytes } from '@/utils/resourceFormat'
 import { useLiveTime } from '@/hooks/useLiveTime'
 import StatusBadge from '@/components/shared/StatusBadge'
 import CopyButton from '@/components/shared/CopyButton'
@@ -29,7 +39,7 @@ import { formatElapsedDuration } from '@/utils/taskRuntime'
 import { getWorkspaceWorkingPath } from '@/utils/workspace'
 import { gpuFreeMemoryMb, gpuMemoryUsedPercent, summarizeGpuMetrics } from '@/utils/gpuMetrics'
 import { errorMessage } from '@/utils/errors'
-import type { GPUMetric, GPUProcessDetails, GPUProcessInfo, Task } from '@/types'
+import type { DiskIoCounters, GPUMetric, GPUProcessDetails, GPUProcessInfo, SystemMetrics, Task } from '@/types'
 import * as api from '@/api'
 import { t, useTranslation } from '@/i18n'
 
@@ -44,6 +54,10 @@ const DASHBOARD_REQUEST_TIMEOUT_MS = 10_000
 const GPU_DETAILS_REQUEST_TIMEOUT_MS = 10_000
 const PROCESS_DETAILS_REQUEST_TIMEOUT_MS = 10_000
 const GPU_PROCESS_GRID = 'grid grid-cols-[88px_minmax(0,1fr)_56px_44px] items-center gap-x-2 px-3 sm:grid-cols-[96px_96px_minmax(0,1fr)_80px_48px_44px] sm:gap-x-3 sm:px-4'
+
+const RESOURCE_LABELS = { cpu: 'CPU', ram: 'RAM', gpu: 'GPU Avg', vram: 'GPU VRAM', io: 'Disk I/O', network: 'Network', host: 'Host' } as const
+const RESOURCE_ACTIONS = [['io', HardDrive], ['network', Network], ['host', Server]] as const
+type ResourceMetric = keyof typeof RESOURCE_LABELS
 
 interface DashboardRead {
   controller: AbortController
@@ -66,6 +80,7 @@ export default function DashboardPage() {
   const notify = useToastStore(state => state.notify)
   const navigate = useNavigate()
   const [activeGpu, setActiveGpu] = useState<GPUMetric | null>(null)
+  const [activeResource, setActiveResource] = useState<ResourceMetric | null>(null)
   const [gpuDetailsLoading, setGpuDetailsLoading] = useState(false)
   const [gpuDetailsError, setGpuDetailsError] = useState('')
   const gpuDialogTriggerRef = useRef<HTMLElement | null>(null)
@@ -216,6 +231,7 @@ export default function DashboardPage() {
     gpuDetailsAbortControllerRef.current?.abort()
     gpuDetailsAbortControllerRef.current = null
     setActiveGpu(null)
+    setActiveResource(null)
     setGpuDetailsLoading(false)
     setGpuDetailsError('')
     setManualRefreshing(false)
@@ -245,6 +261,15 @@ export default function DashboardPage() {
     memoryPercent: gpuMemoryPct,
     largestMemoryGiB: largestGpuGiB,
   } = summarizeGpuMetrics(metrics?.gpus ?? [])
+  const resourceValues = {
+    cpu: metrics ? `${metrics.cpu_percent.toFixed(0)}%` : '',
+    ram: metrics ? `${metrics.mem_percent.toFixed(0)}%` : '',
+    gpu: formatPercent(averageGpuUtil),
+    vram: formatPercent(gpuMemoryPct),
+    io: '',
+    network: '',
+    host: '',
+  }
   const gpuSchedulerEnabledRaw = workspace?.settings?.gpu_scheduler_enabled
   const gpuSchedulerEnabled = gpuSchedulerEnabledRaw === true
     || ['1', 'true', 'yes', 'on'].includes(String(gpuSchedulerEnabledRaw || '').toLowerCase())
@@ -262,7 +287,7 @@ export default function DashboardPage() {
   return (
     <>
       <div className="h-full overflow-y-auto bg-surface-base">
-        <div className="dashboard-content flex min-h-full w-full flex-col gap-3 px-4 py-4 sm:px-5">
+        <div className="dashboard-content flex min-h-full w-full flex-col gap-3 px-4 py-4 sm:gap-2 sm:px-5">
           <header className="dashboard-header workspace-header shrink-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border-subtle pb-3">
             <div className={clsx('min-w-0 flex-1', !workspaceReady && 'basis-full sm:basis-0')}>
               <div className="flex flex-wrap items-center gap-2">
@@ -320,7 +345,6 @@ export default function DashboardPage() {
               <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
                 <h2 className="text-sm font-semibold text-txt-primary">{t('GPU & System')}</h2>
                 {metrics?.host && <span className="min-w-0 break-all text-2xs text-txt-secondary">{t('Resource host: {{host}}', { host: metrics.host })}</span>}
-                <p className="text-2xs text-txt-tertiary">{t('Refreshes every {{seconds}}s. Process details load on demand.', { seconds: refreshIntervalSec })}</p>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-2xs">
                 {metricsUpdatedAt != null && (
@@ -351,14 +375,14 @@ export default function DashboardPage() {
                     </div>
                   )}
                   <div className="dashboard-resources grid grid-cols-2 lg:grid-cols-4">
-                    <ResourceTile label="CPU" value={`${metrics.cpu_percent.toFixed(0)}%`}>
+                    <ResourceTile label="CPU" value={resourceValues.cpu} onClick={() => setActiveResource('cpu')}>
                       <MetricBar label="CPU" value={metrics.cpu_percent} icon={Cpu} compact />
                     </ResourceTile>
-                    <ResourceTile label="RAM" value={`${metrics.mem_percent.toFixed(0)}%`}>
+                    <ResourceTile label="RAM" value={resourceValues.ram} onClick={() => setActiveResource('ram')}>
                       <MetricBar label="RAM" value={metrics.mem_percent} icon={MemoryStick} compact />
                     </ResourceTile>
-                    <ResourceTile label={t('GPU Avg')} value={formatPercent(averageGpuUtil)} tone="sky" />
-                    <ResourceTile label={t('GPU VRAM')} value={formatPercent(gpuMemoryPct)} tone={(gpuMemoryPct ?? 0) > 85 ? 'amber' : 'slate'} />
+                    <ResourceTile label={t('GPU Avg')} value={resourceValues.gpu} tone="sky" onClick={() => setActiveResource('gpu')} />
+                    <ResourceTile label={t('GPU VRAM')} value={resourceValues.vram} tone={(gpuMemoryPct ?? 0) > 85 ? 'amber' : 'slate'} onClick={() => setActiveResource('vram')} />
                   </div>
                 </>
               ) : (
@@ -394,6 +418,18 @@ export default function DashboardPage() {
                 </div>
               ) : null}
             </div>
+            {metrics && (
+              <div role="group" aria-label={t('Host diagnostics')} className="grid grid-cols-3 divide-x divide-border-subtle border-x border-t border-border-subtle bg-surface-raised">
+                {RESOURCE_ACTIONS.map(([resource, Icon]) => (
+                  <button key={resource} type="button" aria-haspopup="dialog" onClick={() => setActiveResource(resource)}
+                    className="touch-target flex min-h-11 min-w-0 items-center justify-center gap-1.5 px-1 text-xs font-medium text-txt-primary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent sm:min-h-8 sm:justify-start sm:gap-2.5 sm:px-3">
+                    <Icon aria-hidden="true" className="size-4 shrink-0 text-txt-secondary" />
+                    <span>{t(RESOURCE_LABELS[resource])}</span>
+                    <ChevronRight aria-hidden="true" className="ml-auto hidden size-3.5 shrink-0 text-txt-tertiary sm:block" />
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
 
           <div className="dashboard-stats grid shrink-0 grid-cols-2 lg:grid-cols-4" aria-label={t('Tasks')}>
@@ -451,8 +487,21 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {metrics && activeResource && (
+        <ResourceDetailsDialog
+          resource={activeResource}
+          metrics={metrics}
+          value={resourceValues[activeResource]}
+          intervalSec={refreshIntervalSec}
+          onClose={() => setActiveResource(null)}
+          onOpenGpu={openGpuDetails}
+        />
+      )}
       <GpuProcessDialog
+        key={activeGpu ? gpuKey(activeGpu) : 'closed'}
         gpu={activeGpu}
+        summary={activeGpu ? metrics?.gpus.find(card => gpuKey(card) === gpuKey(activeGpu)) : undefined}
+        intervalSec={refreshIntervalSec}
         loading={gpuDetailsLoading}
         error={gpuDetailsError}
         onRetry={() => activeGpu && void loadGpuDetails(activeGpu)}
@@ -493,11 +542,13 @@ function ResourceTile({
   value,
   tone = 'slate',
   children,
+  onClick,
 }: {
   label: string
   value: string
   tone?: 'emerald' | 'sky' | 'amber' | 'slate'
   children?: ReactNode
+  onClick: () => void
 }) {
   const toneClass = {
     emerald: 'text-emerald-700 dark:text-emerald-300',
@@ -507,13 +558,21 @@ function ResourceTile({
   }[tone]
 
   return (
-    <div className={clsx('dashboard-resource min-w-0 px-3 py-2', toneClass)}>
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-2xs font-medium text-txt-tertiary">{label}</span>
-        <span className="font-mono text-xs font-semibold tabular-nums">{value}</span>
-      </div>
-      {children && <div className="mt-1.5">{children}</div>}
-    </div>
+    <button
+      type="button"
+      onClick={onClick}
+      aria-haspopup="dialog"
+      aria-label={t('View details for {{resource}}', { resource: label })}
+      aria-description={value}
+      className={clsx('dashboard-resource touch-target min-h-11 min-w-0 px-3 py-2 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40', toneClass)}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 flex-1 truncate text-2xs font-medium text-txt-secondary" title={label}>{label}</span>
+        <span className="flex-none font-mono text-xs font-semibold tabular-nums">{value}</span>
+        <ChevronRight aria-hidden="true" className="h-3 w-3 flex-none text-txt-tertiary" />
+      </span>
+      {children && <span className="mt-1.5 block">{children}</span>}
+    </button>
   )
 }
 
@@ -532,14 +591,14 @@ function MetricBar({
   const color = pct > 90 ? 'bg-rose-500' : pct > 70 ? 'bg-amber-500' : 'bg-emerald-500'
 
   return (
-    <div className="flex items-center gap-2">
+    <span className="flex items-center gap-2" aria-hidden="true">
       <Icon className="h-3.5 w-3.5 flex-none text-txt-tertiary" />
       {!compact && <span className="w-8 flex-none text-2xs text-txt-secondary">{label}</span>}
-      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-overlay">
-        <div className={clsx('h-full rounded-full transition-all duration-500', color)} style={{ width: `${pct}%` }} />
-      </div>
+      <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-overlay">
+        <span className={clsx('block h-full rounded-full transition-all duration-500', color)} style={{ width: `${pct}%` }} />
+      </span>
       {!compact && <span className="w-10 text-right text-2xs tabular-nums text-txt-secondary">{pct.toFixed(0)}%</span>}
-    </div>
+    </span>
   )
 }
 
@@ -590,14 +649,384 @@ function UsageTrack({ label, value, tone }: { label: string; value: number | nul
   )
 }
 
+function ResourceDetailsDialog({ resource, metrics, value, intervalSec, onClose, onOpenGpu }: {
+  resource: ResourceMetric
+  metrics: SystemMetrics
+  value: string
+  intervalSec: number
+  onClose: () => void
+  onOpenGpu: (gpu: GPUMetric, trigger: HTMLElement) => void
+}) {
+  const titleId = useId()
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const backdropPressed = useRef(false)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [])
+
+  const close = () => {
+    dialogRef.current?.close()
+    onClose()
+  }
+  const title = t('{{resource}} details', { resource: t(RESOURCE_LABELS[resource]) })
+  const overallLabel = {
+    cpu: 'CPU usage',
+    ram: '',
+    gpu: 'Average GPU utilization',
+    vram: 'Total VRAM usage',
+    io: '',
+    host: '',
+    network: '',
+  }[resource]
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      className="fixed inset-0 m-auto w-[calc(100vw-2rem)] max-w-xl overflow-hidden rounded-md border border-border-subtle bg-surface-raised p-0 text-txt-primary shadow-md backdrop:bg-black/60"
+      onCancel={event => { event.preventDefault(); close() }}
+      onPointerDown={event => { backdropPressed.current = event.target === event.currentTarget }}
+      onClick={event => {
+        if (backdropPressed.current && event.target === event.currentTarget) close()
+        backdropPressed.current = false
+      }}
+    >
+      <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
+        <header className="flex flex-none items-center justify-between gap-3 border-b border-border-subtle px-4 py-3 sm:px-5">
+          <div className="min-w-0">
+            <h2 id={titleId} className="text-base font-semibold">{title}</h2>
+            {metrics.host && <p className="break-all text-2xs text-txt-secondary">{t('Resource host: {{host}}', { host: metrics.host })}</p>}
+          </div>
+          <button
+            type="button"
+            autoFocus
+            onClick={close}
+            aria-label={t('Close')}
+            className="touch-target inline-flex size-11 flex-none items-center justify-center rounded-md text-txt-secondary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:size-9"
+          >
+            <X aria-hidden="true" className="h-4 w-4" />
+          </button>
+        </header>
+        <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain p-4 sm:px-5">
+          {overallLabel && <DetailMetric label={t(overallLabel)} value={value} tone="slate" />}
+          {resource === 'cpu' && <>
+            <ResourceDisclosure label={t('Top CPU processes')}>
+              <ProcessRanking cpu intervalSec={Math.max(10, intervalSec)} />
+            </ResourceDisclosure>
+            <CpuCoreDetails intervalSec={intervalSec} />
+          </>}
+          {resource === 'ram' && <RamDetails metrics={metrics} intervalSec={intervalSec} />}
+          {(resource === 'gpu' || resource === 'vram') && <GpuSummaryDetails gpus={metrics.gpus} vram={resource === 'vram'} onSelect={gpu => {
+            close()
+            onOpenGpu(gpu, document.activeElement instanceof HTMLElement ? document.activeElement : document.body)
+          }} />}
+          {resource === 'io' && <DiskIoDetails intervalSec={intervalSec} />}
+          {resource === 'network' && <DeviceActivity kind="network" intervalSec={intervalSec} />}
+          {resource === 'host' && <>
+            <HostDetails intervalSec={intervalSec} />
+            <ResourceDisclosure label={t('Host history')}><HostHistory intervalSec={intervalSec} /></ResourceDisclosure>
+            <ResourceDisclosure label={t('All processes')}><ProcessExplorer renderDetails={(p, close) =>
+              <RankedProcessDetails pid={p.pid} expectedStart={p.created_at} close={close} />} /></ResourceDisclosure>
+          </>}
+        </div>
+      </div>
+    </dialog>
+  )
+}
+
+const CPU_TIME_LABELS: Record<string, string> = { user: 'User time', nice: 'Nice time', system: 'Kernel time',
+  idle: 'Idle time', iowait: 'I/O wait', irq: 'Hardware interrupts', softirq: 'Software interrupts', steal: 'Steal time' }
+
+function CpuCoreDetails({ intervalSec }: { intervalSec: number }) {
+  const { data, error } = useLiveResource(api.getCpuCoreMetrics, intervalSec)
+  const cores = data?.per_core_percent
+  if (error || !cores?.length) {
+    return (
+      <p role="status" className="border-t border-border-subtle pt-3 text-xs text-txt-secondary">
+        {error || t(data ? 'Per-core CPU usage is unavailable.' : 'Sampling CPU cores…')}
+      </p>
+    )
+  }
+  return (
+    <div className="border-t border-border-subtle pt-3">
+      {data?.time_percent && Object.keys(data.time_percent).length > 0 && <section className="mb-4">
+        <h3 className="mb-2 text-xs font-semibold">{t('CPU time breakdown')}</h3>
+        <dl className="grid grid-cols-2 gap-x-5 gap-y-1.5">{Object.entries(data.time_percent).map(([mode, percent]) => (
+          <div key={mode} className="flex justify-between gap-1 text-xs"><dt className="text-txt-secondary">{t(CPU_TIME_LABELS[mode] ?? mode)}</dt>
+            <dd className="font-mono tabular-nums">{percent.toFixed(1)}%</dd></div>
+        ))}</dl>
+      </section>}
+      <h3 className="mb-2 text-xs font-semibold">{t('Logical cores ({{count}}) · 200 ms sample', { count: cores.length })}</h3>
+      <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
+        {cores.map((usage, index) => (
+          <UsageTrack key={index} label={t('Core {{index}}', { index })} value={usage} tone="util" />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function HostDetails({ intervalSec }: { intervalSec: number }) {
+  const { data, error } = useLiveResource(api.getHostMetrics, Math.max(10, intervalSec))
+  if (error || !data) return <p role="status" className="text-xs text-txt-secondary">{error || t('Reading host metrics…')}</p>
+  return <>
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+      <DetailMetric label={t('Operating system')} value={data.os} tone="slate" />
+      <DetailMetric label={t('Architecture')} value={data.architecture} tone="slate" />
+      <DetailMetric label={t('Uptime')} value={formatElapsedDuration(data.uptime_seconds)} tone="slate" />
+      {data.logical_cpus != null && <DetailMetric label={t('Logical CPUs')} value={String(data.logical_cpus)} tone="slate" />}
+      {data.load_average && <div className="col-span-2"><DetailMetric label={t('Load average · 1 / 5 / 15 min')}
+        value={data.load_average.map(value => value.toFixed(2)).join(' / ')} tone="slate" /></div>}
+    </div>
+    <ResourceDisclosure label={t('Temperature sensors')}><Temperatures intervalSec={intervalSec} /></ResourceDisclosure>
+    {Object.keys(data.pressure).length > 0 && <section className="border-t border-border-subtle pt-3">
+      <h3 className="text-xs font-semibold">{t('Resource pressure')}</h3>
+      <p className="my-1.5 text-2xs text-txt-secondary">{t('Time with at least one task waiting for the resource.')}</p>
+      <table className="w-full text-right text-xs tabular-nums"><thead><tr>
+        <th className="text-left">{t('Resource')}</th>{['10 s', '60 s', '300 s'].map(window => <th key={window}>{window}</th>)}
+      </tr></thead><tbody>{Object.entries(data.pressure).map(([resource, values]) => <tr key={resource} className="border-t border-border-subtle">
+        <th className="py-2 text-left font-medium">{resource === 'memory' ? 'RAM' : resource === 'io' ? 'I/O' : 'CPU'}</th>
+        {[values.avg10, values.avg60, values.avg300].map((percent, i) => <td key={i}>{percent.toFixed(2)}%</td>)}
+      </tr>)}</tbody></table>
+    </section>}
+  </>
+}
+
+function Temperatures({ intervalSec }: { intervalSec: number }) {
+  const { data, error } = useLiveResource(api.getTemperatures, Math.max(30, intervalSec))
+  if (error || !data?.length) return <p role="status" className="text-xs text-txt-secondary">
+    {error || t(data ? 'No temperature sensors reported by this host.' : 'Reading temperature sensors…')}
+  </p>
+  return <table className="w-full text-right text-xs tabular-nums">
+    <thead><tr><th className="text-left">{t('Sensor')}</th>{['Current', 'High', 'Critical'].map(label => <th key={label}>{t(label)}</th>)}</tr></thead>
+    <tbody>{data.map((sensor, i) => <tr key={i} className="border-t border-border-subtle">
+      <th className="break-words py-1.5 text-left font-medium">{[sensor.chip, sensor.label].filter(Boolean).join(' · ')}</th>
+      {[sensor.current, sensor.high, sensor.critical].map((temp, n) => <td key={n}>{temp == null ? '—' : `${temp.toFixed(1)} °C`}</td>)}
+    </tr>)}</tbody>
+  </table>
+}
+
+function ResourceDisclosure({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return <section>
+    <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
+      className="touch-target flex min-h-11 w-full items-center justify-between rounded-sm border border-border-subtle bg-surface-overlay/40 px-3 text-left text-xs font-semibold hover:bg-surface-hover focus-visible:outline-accent sm:min-h-9">
+      {label}<ChevronDown aria-hidden="true" className={clsx('size-3.5', open && 'rotate-180')} />
+    </button>
+    {open && <div className="mt-2">{children}</div>}
+  </section>
+}
+
+function RamDetails({ metrics, intervalSec }: { metrics: SystemMetrics; intervalSec: number }) {
+  const data = metrics.memory_details
+  const total = metrics.mem_total_bytes
+  const available = metrics.mem_available_bytes
+  const used = total != null && available != null ? total - available : null
+  const usedPercent = formatPercent(metrics.mem_percent)
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <DetailMetric label={t('RAM used')} value={used == null ? usedPercent : `${formatMemoryBytes(used)} · ${usedPercent}`} tone="slate" />
+        {available != null && <DetailMetric label={t('RAM available')} value={formatMemoryBytes(available)} tone="slate" />}
+        {total != null && <DetailMetric label={t('RAM total')} value={formatMemoryBytes(total)} tone="slate" />}
+        {data?.cached_bytes != null && <DetailMetric label={t('Cache')} value={formatMemoryBytes(data.cached_bytes)} tone="slate" />}
+        {data?.buffers_bytes != null && <DetailMetric label={t('Buffers')} value={formatMemoryBytes(data.buffers_bytes)} tone="slate" />}
+        {data?.active_bytes != null && <DetailMetric label={t('Active memory')} value={formatMemoryBytes(data.active_bytes)} tone="slate" />}
+        {data?.inactive_bytes != null && <DetailMetric label={t('Inactive memory')} value={formatMemoryBytes(data.inactive_bytes)} tone="slate" />}
+        {data?.shared_bytes != null && <DetailMetric label={t('Shared memory')} value={formatMemoryBytes(data.shared_bytes)} tone="slate" />}
+        {data?.free_bytes != null && data.free_bytes !== available && <DetailMetric label={t('Completely free')} value={formatMemoryBytes(data.free_bytes)} tone="slate" />}
+        {data?.slab_bytes != null && <DetailMetric label={t('Kernel slab')} value={formatMemoryBytes(data.slab_bytes)} tone="slate" />}
+        {data?.wired_bytes != null && <DetailMetric label={t('Wired memory')} value={formatMemoryBytes(data.wired_bytes)} tone="slate" />}
+        {data?.swap_total_bytes != null && data.swap_used_bytes != null && (
+          <DetailMetric label={t('Swap')} value={data.swap_total_bytes
+            ? `${formatMemoryBytes(data.swap_used_bytes)} / ${formatMemoryBytes(data.swap_total_bytes)}`
+            : t('Disabled')} tone="slate" />
+        )}
+      </div>
+      <ResourceDisclosure label={t('Top memory processes')}><ProcessRanking intervalSec={Math.max(5, intervalSec)} /></ResourceDisclosure>
+    </>
+  )
+}
+
+function ProcessRanking({ intervalSec, cpu = false }: { intervalSec: number; cpu?: boolean }) {
+  const [pid, setPid] = useState<number | null>(null)
+  const [filter, setFilter] = useState('')
+  const { data, error } = useLiveResource(async signal => cpu ? api.getCpuProcesses(signal) : api.getMemoryProcesses(signal), intervalSec, pid !== null)
+  const trigger = useRef<HTMLButtonElement | null>(null)
+  const detailId = useId()
+  const query = filter.trim().toLowerCase()
+  const rows = data?.filter(process => String(process.pid).includes(query) || process.name.toLowerCase().includes(query)) ?? []
+  const closeDetails = () => {
+    setPid(null)
+    trigger.current?.focus({ preventScroll: true })
+  }
+  if (error || !data?.length) {
+    return <p role="status" className="px-2 py-2 text-xs text-txt-secondary">
+      {error || (cpu ? t(data ? 'No readable process used CPU during this sample.' : 'Sampling CPU processes…')
+        : t(data ? 'No readable processes with resident memory.' : 'Loading memory processes…'))}
+    </p>
+  }
+  return <div onKeyDown={event => {
+    if (event.key === 'Escape' && pid !== null) {
+      event.preventDefault()
+      closeDetails()
+    }
+  }}>
+    <label className="mb-2 flex items-center gap-2 border-b border-border-subtle px-2 text-txt-secondary focus-within:border-accent">
+      <Search aria-hidden="true" className="size-3.5 shrink-0" />
+      <input type="search" value={filter} aria-label={t('Filter top 10 by name or PID')} placeholder={t('Filter top 10 by name or PID')}
+        onChange={event => { setFilter(event.target.value); setPid(null) }}
+        className="min-h-10 min-w-0 flex-1 bg-transparent text-xs text-txt-primary outline-none" />
+    </label>
+    <table className="w-full table-fixed text-left text-xs">
+      {cpu && <caption className="pb-2 text-left text-2xs text-txt-secondary">{t('250 ms sample · 100% equals one logical CPU')}</caption>}
+      <thead className="text-txt-secondary">
+        <tr>
+          <th scope="col" className="w-16 px-2 py-2 font-medium">PID</th>
+          <th scope="col" className="py-2 font-medium">{t('Process')}</th>
+          <th scope="col" aria-label={cpu ? 'CPU' : t('Resident memory')} className="w-24 px-2 py-2 text-right font-medium">{cpu ? 'CPU' : 'RSS'}</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-border-subtle border-t border-border-subtle">
+        {rows.map(process => (
+          <tr key={process.pid}>
+            <td colSpan={3}>
+              <button type="button" data-rank-row aria-expanded={pid === process.pid} aria-controls={pid === process.pid ? detailId : undefined}
+                onKeyDown={event => {
+                  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+                  event.preventDefault()
+                  const buttons = Array.from(event.currentTarget.closest('tbody')!.querySelectorAll<HTMLButtonElement>('[data-rank-row]'))
+                  const next = buttons.indexOf(event.currentTarget) + (event.key === 'ArrowDown' ? 1 : -1)
+                  buttons[next]?.focus()
+                }} onClick={event => {
+                trigger.current = event.currentTarget
+                setPid(pid === process.pid ? null : process.pid)
+              }}
+                className={clsx('grid min-h-11 w-full grid-cols-[4rem_minmax(0,1fr)_6rem] items-center text-left hover:bg-surface-hover focus-visible:outline-accent', pid === process.pid && 'bg-surface-overlay')}>
+                <span className="px-2 font-mono tabular-nums">{process.pid}</span>
+                <span className="break-words">{process.name || t('Unknown')}</span>
+                <span className="flex items-center justify-end gap-1 px-2 font-mono tabular-nums">
+                  {'rss_bytes' in process ? formatMemoryBytes(process.rss_bytes) : formatPercent(process.cpu_percent)}
+                  <ChevronRight aria-hidden="true" className={clsx('size-3 text-txt-tertiary', pid === process.pid && 'rotate-90')} />
+                </span>
+              </button>
+              {pid === process.pid && <RankedProcessDetails id={detailId} pid={pid} close={closeDetails} />}
+            </td>
+          </tr>
+        ))}
+        {rows.length === 0 && <tr><td colSpan={3} role="status" className="px-2 py-3 text-txt-secondary">{t('No matching process in the top 10.')}</td></tr>}
+      </tbody>
+    </table>
+  </div>
+}
+
+function RankedProcessDetails({ id, pid, expectedStart, close }: { id?: string; pid: number; expectedStart?: number | null; close: () => void }) {
+  const [attempt, setAttempt] = useState(0)
+  const [state, setState] = useState<ProcessDetailLoadState>({ loading: true, data: null, error: '' })
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    const timeout = window.setTimeout(() => controller.abort(), PROCESS_DETAILS_REQUEST_TIMEOUT_MS)
+    setState({ loading: true, data: null, error: '' })
+    void api.getGpuProcessDetails(pid, controller.signal).then(data => {
+      if (!active) return
+      const reused = expectedStart != null && data.created_at != null && Math.abs(data.created_at - expectedStart) > 0.01
+      setState({ loading: false, data: reused ? null : data, error: reused ? t('This PID has been reused. Refresh the snapshot.') : '' })
+    }, err => {
+      if (active) setState({ loading: false, data: null, error: errorMessage(err, t('Process details timed out. Check the connection and retry.')) })
+    }).finally(() => window.clearTimeout(timeout))
+    return () => { active = false; window.clearTimeout(timeout); controller.abort() }
+  }, [pid, expectedStart, attempt])
+  return <section id={id} aria-label={`PID ${pid}`} className="border-l-2 border-accent/60">
+    <div className="flex items-center gap-2 bg-surface-overlay/30 pl-3 text-xs">
+      <span className="font-mono font-semibold">PID {pid}</span>
+      <CopyButton value={String(pid)} label={t('Copy PID {{pid}}', { pid })} size="xs" />
+      <span className="ml-auto text-2xs text-txt-secondary">{t(id ? 'Ranking paused' : 'Snapshot')}</span>
+      <button type="button" aria-label={t('Close process details')} onClick={close}
+        className="flex size-11 items-center justify-center hover:bg-surface-hover"><X aria-hidden="true" className="size-4" /></button>
+    </div>
+    <ProcessMetadata pid={pid} state={state} onRetry={() => setAttempt(n => n + 1)} />
+  </section>
+}
+
+function DiskIoDetails({ intervalSec }: { intervalSec: number }) {
+  const previous = useRef<DiskIoCounters>()
+  const { data, error } = useLiveResource(async (signal, first) => {
+    const before = first ? undefined : previous.current
+    const sample = await api.getDiskIo(signal, !!before)
+    signal.throwIfAborted()
+    previous.current = sample?.counters
+    // The first sample and older servers supply ready-to-display rates.
+    if (!sample || 'read_bytes_per_sec' in sample) return sample
+    const after = sample.counters
+    if (!before || after.time <= before.time) return undefined
+    const elapsed = after.time - before.time
+    const rates = {
+      read_bytes_per_sec: (after.read_bytes - before.read_bytes) / elapsed,
+      write_bytes_per_sec: (after.write_bytes - before.write_bytes) / elapsed,
+      reads_per_sec: (after.reads - before.reads) / elapsed,
+      writes_per_sec: (after.writes - before.writes) / elapsed,
+    }
+    return Object.values(rates).every(rate => Number.isFinite(rate) && rate >= 0) ? rates : undefined
+  }, intervalSec)
+  return (
+    <section className="space-y-3">
+      <p className="text-xs text-txt-secondary">{t('Host block devices · every {{seconds}}s', { seconds: intervalSec })}</p>
+      {error || !data ? (
+        <p role="status" className="text-xs text-txt-secondary">
+          {error || t(data === undefined ? 'Sampling disk I/O…' : 'This host did not report disk I/O counters.')}
+        </p>
+      ) : (
+        <div className="grid grid-cols-2 gap-3 border-t border-border-subtle pt-3">
+          <DetailMetric label={t('Read rate')} value={formatByteRate(data.read_bytes_per_sec)} tone="slate" />
+          <DetailMetric label={t('Write rate')} value={formatByteRate(data.write_bytes_per_sec)} tone="slate" />
+          <DetailMetric label={t('Reads per second')} value={data.reads_per_sec.toFixed(1)} tone="slate" />
+          <DetailMetric label={t('Writes per second')} value={data.writes_per_sec.toFixed(1)} tone="slate" />
+        </div>
+      )}
+      <ResourceDisclosure label={t('Individual devices')}><DeviceActivity kind="disk" intervalSec={intervalSec} /></ResourceDisclosure>
+      <ResourceDisclosure label={t('Local filesystem capacity')}><Filesystems /></ResourceDisclosure>
+    </section>
+  )
+}
+
+function GpuSummaryDetails({ gpus, vram, onSelect }: { gpus: GPUMetric[]; vram: boolean; onSelect: (gpu: GPUMetric) => void }) {
+  if (!gpus.length) {
+    return <p className="border-t border-border-subtle pt-3 text-xs text-txt-secondary">{t('No NVIDIA GPU metrics detected.')}</p>
+  }
+  return (
+    <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+      {gpus.map(gpu => (
+        <li key={gpuKey(gpu)}><button type="button" onClick={() => onSelect(gpu)} aria-haspopup="dialog"
+          className="flex min-h-11 w-full items-center gap-3 px-2 py-2 text-left text-xs hover:bg-surface-hover focus-visible:outline-accent">
+          <span className="flex-none whitespace-nowrap font-mono font-semibold">GPU {gpu.index}</span>
+          <span className="min-w-0 flex-1 break-words text-txt-secondary">{gpu.name}</span>
+          <span className="flex-none text-right font-mono tabular-nums text-txt-secondary">
+            {vram && <span className="block">{formatMemory(gpu.mem_used)} / {formatMemory(gpu.mem_total)}</span>}
+            <span>{formatPercent(vram ? gpuMemoryUsedPercent(gpu) : gpu.util)}</span>
+          </span>
+          <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-txt-secondary" />
+        </button></li>
+      ))}
+    </ul>
+  )
+}
+
 function GpuProcessDialog({
   gpu,
+  summary,
+  intervalSec,
   loading,
   error,
   onRetry,
   onClose,
 }: {
   gpu: GPUMetric | null
+  summary?: GPUMetric
+  intervalSec: number
   loading: boolean
   error: string
   onRetry: () => void
@@ -610,6 +1039,9 @@ function GpuProcessDialog({
   const [processDetailsByKey, setProcessDetailsByKey] = useState<Record<string, ProcessDetailLoadState>>({})
   const processDetailsControllersRef = useRef<Map<string, AbortController>>(new Map())
   const selectedGpuKey = gpu ? gpuKey(gpu) : ''
+  const [liveProcesses, setLiveProcesses] = useState(false)
+  usePolling(() => { if (!loading) onRetry() }, Math.max(10, intervalSec) * 1000,
+    !!gpu && liveProcesses && expandedProcessKey === null, false)
 
   useEffect(() => {
     for (const controller of processDetailsControllersRef.current.values()) {
@@ -758,8 +1190,9 @@ function GpuProcessDialog({
     return null
   }
 
-  const memoryPct = gpuMemoryUsedPercent(gpu)
-  const memoryFree = gpuFreeMemoryMb(gpu)
+  const current = summary?.sampled_at != null && summary.sampled_at > (gpu.sampled_at ?? -1) ? summary : gpu
+  const memoryPct = gpuMemoryUsedPercent(current)
+  const memoryFree = gpuFreeMemoryMb(current)
   const sortedProcesses = [...gpu.processes].sort(
     (left, right) => (right.memory_mb ?? -1) - (left.memory_mb ?? -1),
   )
@@ -773,7 +1206,7 @@ function GpuProcessDialog({
   const averageProcessMemory = knownMemoryProcesses.length
     ? processMemoryTotal / knownMemoryProcesses.length
     : null
-  const reportedMemoryFree = gpu.mem_free == null ? memoryFree : Math.max(0, gpu.mem_free)
+  const reportedMemoryFree = current.mem_free == null ? memoryFree : Math.max(0, current.mem_free)
   const processError = error || gpu.processes_error || ''
 
   return (
@@ -843,9 +1276,9 @@ function GpuProcessDialog({
               {t('GPU metrics')}
             </h3>
             <div className="grid grid-cols-2 gap-x-5 gap-y-4 lg:grid-cols-4">
-              <DetailMetric label={t('Compute')} value={formatPercent(gpu.util)} tone="emerald" />
+              <DetailMetric label={t('Compute')} value={formatPercent(current.util)} tone="emerald" />
               <DetailMetric label={t('Memory I/O')} value={formatOptionalMetric(gpu.mem_util, '%')} tone="sky" />
-              <DetailMetric label={t('VRAM used')} value={`${formatMemory(gpu.mem_used)} / ${formatMemory(gpu.mem_total)}`} tone="sky" />
+              <DetailMetric label={t('VRAM used')} value={`${formatMemory(current.mem_used)} / ${formatMemory(current.mem_total)}`} tone="sky" />
               <DetailMetric label={t('VRAM free')} value={formatMemory(reportedMemoryFree)} tone={(memoryPct ?? 0) > 85 ? 'amber' : 'slate'} />
               <DetailMetric label={t('Temperature')} value={formatOptionalMetric(gpu.temperature_c, ' °C')} tone={(gpu.temperature_c ?? 0) >= 80 ? 'amber' : 'slate'} icon={Thermometer} />
               <DetailMetric label={t('Power')} value={formatPower(gpu.power_draw_w, gpu.power_limit_w)} tone="slate" icon={Zap} />
@@ -854,6 +1287,7 @@ function GpuProcessDialog({
             </div>
           </section>
 
+          <GpuHistory card={gpuKey(gpu)} intervalSec={intervalSec} />
           <section aria-labelledby="gpu-device-information-title" className="border-t border-border-subtle pt-4">
             <h3 id="gpu-device-information-title" className="mb-3 flex items-center gap-2 text-xs font-semibold text-txt-primary">
               <Cpu className="h-3.5 w-3.5 text-txt-tertiary" />
@@ -877,6 +1311,10 @@ function GpuProcessDialog({
                 <Activity className="h-3.5 w-3.5 text-txt-tertiary" />
                 {t('GPU processes')}
               </h3>
+              <label className="ml-auto flex min-h-10 cursor-pointer items-center gap-1.5 text-xs">
+                <input type="checkbox" checked={liveProcesses} onChange={e => setLiveProcesses(e.target.checked)} />
+                {t('Auto-refresh processes')}
+              </label>
               <span className="text-2xs tabular-nums text-txt-tertiary" aria-live="polite">
                 {loading ? t('Refreshing') : processError ? t('Unavailable') : t('{{count}} reported', { count: gpu.processes.length })}
               </span>
@@ -953,8 +1391,9 @@ function GpuProcessDialog({
                         </button>
                       </div>
                       {expanded && (
-                        <GpuProcessMetadata
-                          process={process}
+                        <ProcessMetadata
+                          pid={process.pid}
+                          gpuName={process.name}
                           state={processDetailsState}
                           onRetry={() => void loadProcessDetails(process, rowKey)}
                         />
@@ -1001,12 +1440,14 @@ function DetailMetric({
   )
 }
 
-function GpuProcessMetadata({
-  process,
+function ProcessMetadata({
+  pid,
+  gpuName,
   state,
   onRetry,
 }: {
-  process: GPUProcessInfo
+  pid: number
+  gpuName?: string
   state?: ProcessDetailLoadState
   onRetry: () => void
 }) {
@@ -1042,7 +1483,11 @@ function GpuProcessMetadata({
 
   return (
     <div className="border-t border-border-subtle/80 bg-surface-overlay/30 px-4 py-3">
-      <dl className="grid grid-cols-2 gap-x-5 gap-y-3 lg:grid-cols-6">
+      <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(7.75rem,100%),1fr))] gap-x-4 gap-y-3">
+        {gpuName == null && <>
+          <ProcessDetail label={t('Process')} value={details.process_name} />
+          <ProcessDetail label={t('User')} value={details.user} />
+        </>}
         <ProcessDetail label={t('Status')} value={formatProcessStatus(details.status)} />
         <ProcessDetail label={t('Host RAM')} value={hostMemory} mono />
         <ProcessDetail label={t('Started')} value={startedAt} />
@@ -1051,13 +1496,13 @@ function GpuProcessMetadata({
         <ProcessDetail label={t('Threads')} value={formatOptionalInteger(details.thread_count)} mono />
       </dl>
       <div className="mt-3 grid gap-3 border-t border-border-subtle/80 pt-3 lg:grid-cols-2">
-        <ProcessTextDetail label={t('Executable')} value={details.executable} copyLabel={t('Copy executable path for PID {{pid}}', { pid: process.pid })} />
-        <ProcessTextDetail label={t('Working directory')} value={details.working_directory} copyLabel={t('Copy working directory for PID {{pid}}', { pid: process.pid })} />
-        <ProcessTextDetail label={t('GPU-reported process')} value={process.name} copyLabel={t('Copy GPU process path for PID {{pid}}', { pid: process.pid })} />
+        <ProcessTextDetail label={t('Executable')} value={details.executable} copyLabel={t('Copy executable path for PID {{pid}}', { pid })} />
+        <ProcessTextDetail label={t('Working directory')} value={details.working_directory} copyLabel={t('Copy working directory for PID {{pid}}', { pid })} />
+        {gpuName != null && <ProcessTextDetail label={t('GPU-reported process')} value={gpuName} copyLabel={t('Copy GPU process path for PID {{pid}}', { pid })} />}
         <ProcessTextDetail
           label={details.command_line_truncated ? t('Command line (truncated)') : t('Command line')}
           value={details.command_line}
-          copyLabel={t('Copy command line for PID {{pid}}', { pid: process.pid })}
+          copyLabel={t('Copy command line for PID {{pid}}', { pid })}
           wide
         />
       </div>
@@ -1069,7 +1514,7 @@ function ProcessDetail({ label, value, mono = false }: { label: string; value: s
   return (
     <div className="min-w-0">
       <dt className="text-2xs text-txt-tertiary">{label}</dt>
-      <dd className={clsx('mt-0.5 truncate text-xs text-txt-primary', mono && 'font-mono')} title={value}>{value}</dd>
+      <dd className={clsx('mt-0.5 text-xs text-txt-primary [overflow-wrap:anywhere]', mono && 'font-mono tabular-nums')}>{value}</dd>
     </div>
   )
 }
@@ -1153,19 +1598,6 @@ function formatOptionalInteger(value: number | null | undefined): string {
   return value == null || !Number.isFinite(value) || value < 0
     ? t('Not available')
     : Math.floor(value).toLocaleString()
-}
-
-function formatMemory(memoryMb: number | null | undefined): string {
-  if (memoryMb == null || !Number.isFinite(memoryMb)) {
-    return t('Unknown')
-  }
-  if (memoryMb <= 0) {
-    return '0 MB'
-  }
-  if (memoryMb >= 1024) {
-    return `${(memoryMb / 1024).toFixed(memoryMb >= 10240 ? 0 : 1)} GB`
-  }
-  return `${memoryMb.toFixed(memoryMb >= 100 ? 0 : 1)} MB`
 }
 
 function formatPercent(value: number | null): string {

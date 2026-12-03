@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { GPUMetric } from '@/types'
-import { gpuFreeMemoryMb, gpuMemoryUsedPercent, summarizeGpuMetrics } from './gpuMetrics'
+import { appendGpuHistory, gpuFreeMemoryMb, gpuMemoryUsedPercent, summarizeGpuMetrics, type GpuHistoryFrame } from './gpuMetrics'
 
 const gpu: GPUMetric = {
   id: 0, index: 0, name: 'GPU', uuid: 'GPU-A',
@@ -8,6 +8,19 @@ const gpu: GPUMetric = {
 }
 
 describe('GPU telemetry with unavailable readings', () => {
+  it('bounds observed history, ignores cached samples and keeps missing readings distinct from zero', () => {
+    let history: GpuHistoryFrame[] = []
+    for (let time = 1; time <= 150; time++) {
+      history = appendGpuHistory(history, [{ ...gpu, sampled_at: time }], time * 1000)
+    }
+    expect(history.length).toBe(120)
+    expect(history[0].time).toBe(31)
+    expect(appendGpuHistory(history, [{ ...gpu, sampled_at: 150 }], 900_000)).toBe(history)
+    history = appendGpuHistory(history, [{ ...gpu, sampled_at: 400, util: null }], 901_000)
+    expect(history).toHaveLength(1)
+    expect(history[0].cards['GPU-A']).toEqual({ compute: null, memory: 0 })
+    expect(appendGpuHistory(history, [gpu], 902_000)).toEqual([])
+  })
   it('distinguishes an idle GPU from an unavailable reading', () => {
     expect(gpuMemoryUsedPercent(gpu)).toBe(0)
     expect(gpuFreeMemoryMb(gpu)).toBe(8192)

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronDown, CircleHelp, Moon, Settings2, Sun, X } from 'lucide-react'
+import { ArrowUpRight, Check, ChevronDown, CircleHelp, Moon, Settings2, Sun, X } from 'lucide-react'
 import clsx from 'clsx'
 import { setLanguage, useTranslation, type Language } from '@/i18n'
 import { useOnboardingStore } from '@/components/onboarding/store'
@@ -155,6 +155,15 @@ export default function PreferencesDialog() {
               }} className="touch-target min-h-11 rounded-lg px-3 py-2 text-xs font-medium text-txt-secondary transition-colors hover:bg-surface-overlay sm:min-h-9">{t('Reset search settings')}</button>
             </div>
           </section>
+          <a
+            href="https://github.com/LthreeC/pyruns"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="touch-target mt-3 inline-flex min-h-11 items-center gap-1.5 rounded text-xs text-txt-secondary underline-offset-4 hover:text-txt-primary hover:underline focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-9"
+          >
+            {t('GitHub repository')}
+            <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+          </a>
         </div>
 
         <footer className="flex flex-none items-center justify-between gap-3 border-t border-border-subtle bg-surface-base/60 px-5 py-3 sm:px-6">

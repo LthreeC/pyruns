@@ -1296,23 +1296,27 @@ def build_parser(
     )
     _add_json_option(config_path)
 
-    command(
+    metrics = command(
         "metrics",
         help_text="print a CPU, memory, and GPU snapshot",
         description=(
             "Sample host CPU, memory, and available GPU metrics once, print the result, and exit.\n"
-            "This command does not require a workspace and does not start a live monitor."
+            "This command does not require a workspace. With --record, write timestamped samples until Ctrl+C or --count."
         ),
         epilog=_example_block(
             program,
             "metrics",
             "metrics --json",
+            "metrics --record host.csv --interval 60",
             notes=(
-                "Use Web UI Monitor for a continuously updated view.",
+                "Use Home > Host > Host history to open a recording.",
                 "Use --json for a strict, versioned machine-readable snapshot.",
             ),
         ),
     )
+    metrics.add_argument("--record", metavar="NEW.csv", help="write a new host history CSV; existing files are protected")
+    metrics.add_argument("--interval", type=_positive_int, metavar="SECONDS", help="recording interval (default: 60)")
+    metrics.add_argument("--count", type=_positive_int, metavar="N", help="finish after N recorded samples")
 
     command(
         "doctor",

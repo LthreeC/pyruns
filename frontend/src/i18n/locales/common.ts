@@ -19,6 +19,7 @@ export default {
   'Generator': '任务生成',
   'Manager': '任务管理',
   'Monitor': '日志监控',
+  'GitHub repository': 'GitHub 仓库',
   'Launcher': '工作区选择',
   'Workspace': '工作区',
   'Choose': '选择',

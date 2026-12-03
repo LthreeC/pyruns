@@ -2936,6 +2936,17 @@ def dispatch(context: Any, args: Any) -> int:
     if handler == "exec":
         return cmd_exec(context, args)
     if handler == "metrics":
+        if args.record is not None:
+            from pyruns.cli.metrics_record import record_metrics
+            if context.json_output or not args.record.strip():
+                raise CliUsageError("metrics --record requires a CSV path and cannot be combined with --json")
+            try:
+                record_metrics(Path(context.directory) / args.record, args.interval or 60, args.count)
+            except OSError as exc:
+                raise CliError(f"could not record host metrics: {exc}") from exc
+            return 0
+        if args.interval is not None or args.count is not None:
+            raise CliUsageError("--interval and --count require --record")
         return cmd_metrics(context)
     if handler == "ui":
         return cmd_ui(context, args)

@@ -883,7 +883,7 @@ test('GPU card opens detailed device and process information', async ({ page, is
   await expect(dialog.getByText('researcher')).toBeVisible()
   await expect(dialog.getByText('/workspace')).toBeVisible()
   await expect(dialog.getByText('1000', { exact: true })).toBeVisible()
-  await expect(dialog.getByText('1.5 GB (6.3% RAM)')).toBeVisible()
+  await expect(dialog.getByText('1.5 GiB (6.3% RAM)')).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Copy command line for PID 4321' })).toBeVisible()
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
   const command = dialog.getByText('python train.py --epochs 10')

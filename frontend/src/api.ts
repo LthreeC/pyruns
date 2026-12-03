@@ -12,6 +12,14 @@ import type {
   TemplateContent,
   WorkspaceInfo,
   SystemMetrics,
+  MemoryProcess,
+  HostProcess,
+  ActivityKind,
+  DeviceSnapshot,
+  NetworkLink,
+  HostMetrics,
+  DiskIoMetrics,
+  DiskIoCounters,
   GPUProcessDetails,
   ScriptCandidate,
   ConfigCandidate,
@@ -549,6 +557,31 @@ export const getMetrics = (
   `/api/system/metrics?include_processes=${options.includeProcesses ? 'true' : 'false'}&detail=${options.detail ? 'true' : 'false'}`,
   { signal },
 )
+
+export const getCpuCoreMetrics = (signal?: AbortSignal) => request<{ per_core_percent: number[]; time_percent?: Record<string, number> }>(
+  '/api/system/metrics/cpu',
+  { signal },
+)
+
+export const getMemoryProcesses = (signal?: AbortSignal) => request<MemoryProcess[]>('/api/system/metrics/memory/processes', { signal })
+export const getHostProcesses = (signal: AbortSignal) => request<HostProcess[]>('/api/system/processes', { signal })
+export const getLocalFilesystems = (signal: AbortSignal) => request<{
+  mount: string; kind: string; free: number; total: number
+}[]>('/api/system/metrics/filesystems', { signal })
+export const getCpuProcesses = (signal: AbortSignal) =>
+  request<{ pid: number; name: string; cpu_percent: number }[]>('/api/system/metrics/cpu/processes', { signal })
+export const getHostMetrics = (signal: AbortSignal) => request<HostMetrics>('/api/system/metrics/host', { signal })
+export const getTemperatures = (signal: AbortSignal) => request<{
+  chip: string; label: string; current: number; high: number | null; critical: number | null
+}[]>('/api/system/metrics/host/temperatures', { signal })
+export const getDeviceActivity = (kind: ActivityKind, initial: boolean, signal: AbortSignal) =>
+  request<{ current: DeviceSnapshot | null; previous: DeviceSnapshot | null; links?: Record<string, NetworkLink> }>(
+    `/api/system/metrics/devices/${kind}?initial=${initial}`, { signal },
+  )
+export const getDiskIo = (signal: AbortSignal, countersOnly: boolean) =>
+  request<(DiskIoMetrics & { counters?: DiskIoCounters }) | { counters: DiskIoCounters } | null>(
+    '/api/system/metrics/disk-io' + (countersOnly ? '?counters_only=true' : ''), { signal },
+  )
 
 export const getGpuProcessDetails = (pid: number, signal?: AbortSignal) => request<GPUProcessDetails>(
   `/api/system/processes/${encodeURIComponent(String(pid))}`,

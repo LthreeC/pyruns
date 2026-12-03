@@ -2,6 +2,25 @@ import type { GPUMetric } from '@/types'
 
 type GpuMemory = Pick<GPUMetric, 'mem_used' | 'mem_total'>
 
+export interface GpuHistoryFrame {
+  time: number
+  received: number
+  cards: Record<string, { compute: number | null; memory: number | null }>
+}
+
+export function appendGpuHistory(history: GpuHistoryFrame[], gpus: GPUMetric[], received: number) {
+  const time = gpus[0]?.sampled_at
+  if (time == null || !Number.isFinite(time)) return []
+  const last = history[history.length - 1]
+  if (last?.time === time) return history
+  const cards = Object.fromEntries(gpus.map(gpu => [gpu.uuid || String(gpu.id), {
+    compute: gpu.util != null && gpu.util >= 0 && gpu.util <= 100 ? gpu.util : null,
+    memory: gpuMemoryUsedPercent(gpu),
+  }]))
+  const recent = history.filter(frame => frame.time < time && time - frame.time <= 120)
+  return [...recent.slice(-119), { time, received, cards }]
+}
+
 function memoryValues(gpu: GpuMemory): [number, number] | null {
   const used = gpu.mem_used
   const total = gpu.mem_total

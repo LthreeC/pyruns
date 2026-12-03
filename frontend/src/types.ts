@@ -392,6 +392,7 @@ export interface GPUProcessDetails {
 }
 
 export interface GPUMetric {
+  sampled_at?: number
   id: number
   index: number
   name: string
@@ -419,7 +420,73 @@ export interface SystemMetrics {
   host?: string
   cpu_percent: number
   mem_percent: number
+  mem_total_bytes?: number
+  mem_available_bytes?: number
+  memory_details?: MemoryDetails
   gpus: GPUMetric[]
+}
+
+export interface MemoryDetails {
+  free_bytes?: number
+  slab_bytes?: number
+  wired_bytes?: number
+  active_bytes?: number
+  inactive_bytes?: number
+  shared_bytes?: number
+  cached_bytes: number | null
+  buffers_bytes: number | null
+  swap_used_bytes: number | null
+  swap_total_bytes: number | null
+}
+
+export interface MemoryProcess {
+  pid: number
+  name: string
+  rss_bytes: number
+}
+
+export interface HostProcess {
+  pid: number
+  parent_pid: number | null
+  name: string
+  rss_bytes: number | null
+  cpu_percent: number | null
+  created_at: number | null
+}
+
+export type ActivityKind = 'network' | 'disk'
+export interface NetworkLink {
+  up: boolean
+  speed_mbps: number
+  mtu: number
+}
+export interface DeviceSnapshot {
+  time: number
+  devices: Record<string, Record<string, number>>
+}
+
+export interface HostMetrics {
+  os: string
+  architecture: string
+  logical_cpus: number | null
+  uptime_seconds: number
+  load_average: number[] | null
+  pressure: Record<string, { avg10: number; avg60: number; avg300: number }>
+}
+
+export interface DiskIoMetrics {
+  read_bytes_per_sec: number
+  write_bytes_per_sec: number
+  reads_per_sec: number
+  writes_per_sec: number
+}
+
+export interface DiskIoCounters {
+  time: number
+  read_bytes: number
+  write_bytes: number
+  reads: number
+  writes: number
 }
 
 export interface ScriptCandidate {

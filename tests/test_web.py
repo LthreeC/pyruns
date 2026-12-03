@@ -9413,6 +9413,7 @@ def test_metrics_endpoint_returns_sampler_payload(tmp_path):
     runtime.metrics_sampler.sample.assert_called_once_with(
         include_processes=False,
         detail=False,
+        include_memory_details=True,
     )
 
     response = client.get(
@@ -9423,7 +9424,21 @@ def test_metrics_endpoint_returns_sampler_payload(tmp_path):
     runtime.metrics_sampler.sample.assert_called_with(
         include_processes=True,
         detail=True,
+        include_memory_details=True,
     )
+
+
+def test_cpu_core_metrics_endpoint_samples_on_demand_without_gpu_query(tmp_path):
+    runtime = _build_runtime(_make_workspace(tmp_path, "main"))
+    with patch("pyruns.core.system_metrics.psutil.cpu_percent", return_value=[20.0, 80.0]) as sample_cpu:
+        with patch.object(runtime.metrics_sampler, "sample") as sample_system:
+            response = TestClient(create_app(runtime)).get("/api/system/metrics/cpu")
+
+    assert response.status_code == 200
+    assert response.json()["per_core_percent"] == [20.0, 80.0]
+    assert "time_percent" in response.json()
+    sample_cpu.assert_called_once_with(interval=0.2, percpu=True)
+    sample_system.assert_not_called()
 
 
 def test_process_details_endpoint_reads_only_requested_pid(tmp_path):

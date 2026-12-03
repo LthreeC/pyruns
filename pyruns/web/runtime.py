@@ -2435,6 +2435,7 @@ class PyrunsRuntime:
         return self.metrics_sampler.sample(
             include_processes=include_processes,
             detail=detail,
+            include_memory_details=True,
         )
 
     def get_process_details(self, pid: int) -> Dict[str, Any]:

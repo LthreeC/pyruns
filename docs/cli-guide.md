@@ -629,7 +629,7 @@ pyr metrics
 pyr metrics --json
 ```
 
-它输出一次 CPU、内存和 GPU 快照并退出，不进入持续刷新的仪表盘。
+默认输出一次 CPU、内存和 GPU 快照并退出。使用 `pyr metrics --record night.csv --interval 60` 可在无网页的情况下按分钟记录本机资源。为避免覆盖历史，目标文件必须是新文件。录制到 Ctrl+C 为止；加 `--count 480` 可在第 480 个采样后退出。记录可在 Home → 主机 → 主机负载历史中打开。
 
 安装或运行异常时可执行一次诊断：
 

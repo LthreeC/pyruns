@@ -2376,6 +2376,46 @@ def create_app(
         )
         return {**metrics, "host": socket.gethostname()}
 
+    @app.get("/api/system/metrics/cpu")
+    def get_cpu_core_metrics() -> dict[str, Any]:
+        return get_runtime().metrics_sampler.sample_cpu_details()
+
+    @app.get("/api/system/metrics/memory")
+    def get_memory_details() -> dict[str, int | None]:
+        return get_runtime().metrics_sampler.sample_memory_details()
+
+    @app.get("/api/system/metrics/memory/processes")
+    def get_memory_processes() -> list[dict[str, Any]]:
+        return get_runtime().metrics_sampler.top_memory_processes()
+
+    @app.get("/api/system/metrics/cpu/processes")
+    def get_busy_processes() -> list[dict[str, Any]]:
+        return get_runtime().metrics_sampler.top_cpu_processes()
+
+    @app.get("/api/system/metrics/devices/{kind}")
+    def get_device_activity(kind: Literal["network", "disk"], initial: bool = False) -> dict[str, Any]:
+        return get_runtime().metrics_sampler.device_activity(kind, initial=initial)
+
+    @app.get("/api/system/metrics/host")
+    def get_host_details() -> dict[str, Any]:
+        return get_runtime().metrics_sampler.host_details()
+
+    @app.get("/api/system/metrics/host/temperatures")
+    def get_host_temperatures() -> list[dict[str, Any]]:
+        return get_runtime().metrics_sampler.temperatures()
+
+    @app.get("/api/system/metrics/disk-io")
+    def get_disk_io(counters_only: bool = False) -> dict[str, Any] | None:
+        return get_runtime().metrics_sampler.sample_disk_io(counters_only=counters_only)
+
+    @app.get("/api/system/metrics/filesystems")
+    def get_local_filesystems() -> list[dict[str, Any]]:
+        return get_runtime().metrics_sampler.local_filesystems()
+
+    @app.get("/api/system/processes")
+    def get_process_snapshot() -> list[dict[str, Any]]:
+        return get_runtime().metrics_sampler.process_snapshot()
+
     @app.get("/api/system/processes/{pid}")
     def get_process_details(pid: int) -> dict[str, Any]:
         try:

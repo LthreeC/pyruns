@@ -218,7 +218,7 @@ test('unavailable GPU readings remain visible and cannot pass the scheduling pre
   const dialog = page.getByRole('dialog', { name: 'GPU 0 | Unknown readings GPU' })
   await expect(dialog).toBeVisible()
   await expect(dialog.getByText('Unknown', { exact: true })).toHaveCount(2)
-  await expect(dialog.getByText('Unknown / 80 GB', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('Unknown / 80 GiB', { exact: true })).toBeVisible()
   await dialog.getByRole('button', { name: 'Close GPU details' }).click()
 
   // Pin the preview policy without toggling a switch while runtime settings load.

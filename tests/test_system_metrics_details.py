@@ -1,6 +1,8 @@
 import json
+import os
 import subprocess
 import threading
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,6 +12,89 @@ import psutil
 
 from pyruns.core.system_metrics import SystemMonitor
 from pyruns.utils.process_utils import hidden_subprocess_kwargs
+
+
+def test_cpu_details_reuse_core_sample_and_exclude_duplicate_guest_ticks():
+    times = namedtuple("CpuTimes", "user system idle iowait guest")
+    with patch.object(psutil, "cpu_times", side_effect=[times(0, 0, 0, 0, 0), times(3, 2, 4, 1, 2)]), \
+            patch.object(SystemMonitor, "sample_cpu_cores", return_value=[60]) as cores:
+        result = SystemMonitor().sample_cpu_details()
+    assert result == {"per_core_percent": [60], "time_percent": {"user": 30, "system": 20, "idle": 40, "iowait": 10}}
+    cores.assert_called_once_with()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="mount tables are a POSIX interface")
+def test_capacity_skips_remote_volumes_before_querying_usage():
+    mounts = [SimpleNamespace(mountpoint=p, fstype=f) for p, f in [
+        ("/", "overlay"), ("/ssh", "fuse.sshfs"), ("/nfs", "nfs4"), ("/smb", "cifs"),
+        ("/auto", "autofs"), ("/auto/child", "ext4"), ("/data", "xfs")]]
+    with patch.object(psutil, "disk_partitions", return_value=mounts), \
+            patch.object(psutil, "disk_usage", return_value=SimpleNamespace(free=5, total=20)) as usage:
+        assert [r["mount"] for r in SystemMonitor.local_filesystems()] == ["/", "/data"]
+    assert [c.args[0] for c in usage.call_args_list] == ["/", "/data"]
+
+
+def test_host_snapshot_preserves_unreadable_fields_and_ignores_recycled_cpu_times():
+    with patch("pyruns.core.system_metrics._process_cpu_times", side_effect=[
+        {(42, 1): 2.0, (43, 2): 0.0}, {(42, 1): 2.0, (43, 5): 10.0}]), \
+            patch("pyruns.core.system_metrics.time") as clock, \
+            patch("pyruns.core.system_metrics._process_directory", return_value=[
+                (42, 1, "trainer", 200), (43, 1, "new", None), (44, None, "", None)]):
+        clock.monotonic.side_effect = [1.0, 1.05, 1.25]
+        rows = SystemMonitor.process_snapshot()
+    assert [r["pid"] for r in rows] == [42, 44]
+    assert [r["cpu_percent"] for r in rows] == [0, None]
+    assert rows[1]["rss_bytes"] is None and rows[1]["created_at"] is None
+
+
+def test_temperatures_preserve_missing_thresholds_and_skip_unreadable_sensors(monkeypatch):
+    sensors = [SimpleNamespace(label="Package", current=42.5, high=None, critical=100),
+               SimpleNamespace(label="offline", current=float("nan"), high=90, critical=100)]
+    monkeypatch.setattr(psutil, "sensors_temperatures", lambda: {"hwmon": sensors}, raising=False)
+    assert SystemMonitor.temperatures() == [dict(chip="hwmon", label="Package", current=42.5, high=None, critical=100)]
+    monkeypatch.delattr(psutil, "sensors_temperatures")
+    assert SystemMonitor.temperatures() == []
+
+
+def test_cpu_ranking_compares_same_process_and_keeps_multicore_percent():
+    snapshots = [
+        {(11, 1): 2.0, (12, 2): 1.0, (13, 3): 8.0},
+        {(11, 1): 3.0, (12, 7): 9.0, (13, 3): 8.0, (14, 9): 80.0},
+    ]
+    with patch("pyruns.core.system_metrics._process_cpu_times", side_effect=snapshots), \
+            patch("pyruns.core.system_metrics.time") as clock, \
+            patch("pyruns.core.system_metrics._process_name", return_value="trainer"):
+        clock.monotonic.side_effect = [10, 10.5]
+        assert SystemMonitor.top_cpu_processes() == [{"pid": 11, "name": "trainer", "cpu_percent": 200.0}]
+
+
+@pytest.mark.parametrize("kind,call,args,counters", [
+    ("network", "net_io_counters", {"pernic": True}, {"bytes_recv": 120, "bytes_sent": 45, "dropin": 0}),
+    ("disk", "disk_io_counters", {"perdisk": True}, {"read_bytes": 50, "write_bytes": 90, "read_count": 0}),
+])
+def test_device_samples_warm_up_once_and_preserve_optional_counters(kind, call, args, counters):
+    with patch.object(psutil, call, return_value={"dev0": SimpleNamespace(**counters)}) as read, \
+            patch.object(psutil, "net_if_stats", return_value={"dev0": SimpleNamespace(isup=True, speed=1000, mtu=1500)}) as links, \
+            patch("pyruns.core.system_metrics.time") as clock:
+        clock.monotonic.side_effect = [5, 5.25, 8.25]
+        first = SystemMonitor.device_activity(kind, initial=True)
+        follow = SystemMonitor.device_activity(kind, initial=False)
+        assert first["previous"]["time"] == 5 and first["current"]["time"] == 5.25
+        assert follow == {"previous": None, "current": {"time": 8.25, "devices": {"dev0": counters}}}
+        assert read.call_count == 3
+        read.assert_called_with(**args, nowrap=False)
+        clock.sleep.assert_called_once_with(0.25)
+        if kind == "network":
+            assert first["links"]["dev0"] == dict(up=True, speed_mbps=1000, mtu=1500)
+            links.assert_called_once_with()
+        else:
+            links.assert_not_called()
+
+
+def test_unavailable_network_does_not_probe_again_during_warmup():
+    with patch.object(psutil, "net_io_counters", side_effect=PermissionError) as read:
+        assert SystemMonitor.device_activity("network", initial=True) == {"previous": None, "current": None}
+        assert read.call_count == 1
 
 
 @patch("pyruns.core.system_metrics.psutil")
@@ -183,6 +268,7 @@ def test_metrics_expose_detailed_gpu_device_fields(
         detail=True,
     )["gpus"][0]
 
+    assert gpu.pop("sampled_at") > 0
     assert gpu == {
         "id": 0,
         "index": 0,
@@ -345,7 +431,9 @@ def test_slow_gpu_query_cache_lasts_from_query_completion(monkeypatch):
         assert query.call_count == 1
 
         now[0] += 0.3
-        assert monitor._get_gpu_metrics(include_processes=False) == first
+        latest = monitor._get_gpu_metrics(include_processes=False)
+        assert latest == [{**first[0], "sampled_at": now[0]}]
+        assert latest[0]["sampled_at"] > first[0]["sampled_at"]
         assert query.call_count == 2
 
 
@@ -364,11 +452,14 @@ def test_slow_gpu_process_query_is_cached_after_completion(monkeypatch):
     ):
         first = monitor._get_gpu_metrics(detail=False)
         assert first[0]["processes"][0]["pid"] == 1234
-        assert monitor._get_gpu_metrics(detail=False) == first
+        second = monitor._get_gpu_metrics(detail=False)
+        assert second == [{**first[0], "sampled_at": now[0]}]
         assert query.call_count == 1
 
         now[0] += 1.6
-        assert monitor._get_gpu_metrics(detail=False) == first
+        third = monitor._get_gpu_metrics(detail=False)
+        assert third[0]["sampled_at"] > second[0]["sampled_at"]
+        assert third[0]["processes"] == first[0]["processes"]
         assert query.call_count == 2
 
 
@@ -503,7 +594,8 @@ def test_slow_gpu_process_failure_is_cached_then_recovery_clears_error(monkeypat
         assert "timed out" in failed[0]["processes_error"]
         assert failed[0]["processes"] == (previous["GPU-AAA"] if has_previous else [])
         now[0] += 1.0
-        assert monitor._get_gpu_metrics(detail=False) == failed
+        retry = monitor._get_gpu_metrics(detail=False)
+        assert retry == [{**failed[0], "sampled_at": now[0]}]
         assert query.call_count == 1
 
         now[0] += 1.0

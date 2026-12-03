@@ -23,6 +23,8 @@ import {
 } from './utils/monitorSettings'
 import { configPathId } from './utils/configPaths'
 import { retainTaskSnapshots } from './utils/taskSnapshots'
+import { appendGpuHistory, type GpuHistoryFrame } from './utils/gpuMetrics'
+import type { HostFrame } from './utils/hostHistory'
 import { t as translate } from './i18n'
 
 let taskRequestSeq = 0
@@ -292,7 +294,7 @@ function resetWorkspaceScopedState(nextWorkspaceKey: string) {
   })
   useDashboardStore.setState({
     data: null, loading: false, error: null,
-    metrics: null, metricsLoading: false, metricsError: null, metricsUpdatedAt: null,
+    metrics: null, metricsLoading: false, metricsError: null, metricsUpdatedAt: null, gpuHistory: [], hostHistory: [],
   })
   const storage = readWorkspacePreference(GENERATOR_STORAGE_PREFERENCE_KEY, nextWorkspaceKey)
   useGeneratorStore.setState({
@@ -1139,6 +1141,8 @@ interface DashboardState {
   metricsLoading: boolean
   metricsError: string | null
   metricsUpdatedAt: number | null
+  gpuHistory: GpuHistoryFrame[]
+  hostHistory: HostFrame[]
   fetchMetrics: (signal?: AbortSignal) => Promise<void>
 }
 
@@ -1150,6 +1154,8 @@ export const useDashboardStore = create<DashboardState>((set) => ({
   metricsLoading: false,
   metricsError: null,
   metricsUpdatedAt: null,
+  gpuHistory: [],
+  hostHistory: [],
   async fetch(signal) {
     const requestId = ++dashboardRequestSeq
     const workspaceKey = currentWorkspaceKey()
@@ -1180,7 +1186,11 @@ export const useDashboardStore = create<DashboardState>((set) => ({
       const metrics = await api.getMetrics({}, signal)
       signal?.throwIfAborted()
       if (requestId === metricsRequestSeq && workspaceKey === currentWorkspaceKey()) {
-        set({ metrics, metricsError: null, metricsUpdatedAt: Date.now() })
+        const now = Date.now()
+        set(state => ({ metrics, metricsError: null, metricsUpdatedAt: now,
+          hostHistory: [...(state.metrics?.host === metrics.host ? state.hostHistory.filter(r => r.time < now && now - r.time <= 120_000).slice(-119) : []),
+            { time: now, cpu_percent: metrics.cpu_percent ?? undefined, ram_percent: metrics.mem_percent ?? undefined }],
+          gpuHistory: appendGpuHistory(state.metrics?.host === metrics.host ? state.gpuHistory : [], metrics.gpus, now) }))
       }
     } catch (err) {
       if (requestId === metricsRequestSeq && workspaceKey === currentWorkspaceKey()
