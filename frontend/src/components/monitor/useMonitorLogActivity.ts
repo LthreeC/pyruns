@@ -5,14 +5,12 @@ import type { MonitorLogPosition, Task } from '@/types'
 
 const ACTIVITY_POLL_MS = 2000
 const ACTIVITY_REQUEST_TIMEOUT_MS = 8000
-// Training can run for several dozen seconds between progress messages.
-const ACTIVITY_IDLE_MS = 90_000
 const MAX_WATCHED_TASKS = 200
 const SAMPLE_BATCH_SIZE = 32
 const PRIORITY_ROWS = 24
 const NO_ACTIVITY: ReadonlySet<string> = new Set()
 type Sample = Pick<MonitorLogPosition, 'identity' | 'size' | 'modified_at_ms' | 'revision'> & { seen: number }
-let retainedActivity: { workspace: string; deadlines: Map<string, number>; samples: Map<string, Sample> } | undefined
+let retainedActivity: { workspace: string; idleMs: number; deadlines: Map<string, number>; samples: Map<string, Sample> } | undefined
 
 function activityKey(workspace: string, task: Task) {
   return JSON.stringify([workspace, task.name, task.task_identity || task.dir, task.run_index])
@@ -20,11 +18,12 @@ function activityKey(workspace: string, task: Task) {
 
 export function useMonitorLogActivity(
   tasks: Task[], workspace: string, visible: boolean, selectedTask: string | null, sidebar: RefObject<HTMLDivElement>,
+  idleMs: number,
 ) {
   const observations = useMemo(() => {
-    return retainedActivity?.workspace === workspace ? retainedActivity
-      : { workspace, deadlines: new Map<string, number>(), samples: new Map<string, Sample>() }
-  }, [workspace])
+    return retainedActivity?.workspace === workspace && retainedActivity.idleMs === idleMs ? retainedActivity
+      : { workspace, idleMs, deadlines: new Map<string, number>(), samples: new Map<string, Sample>() }
+  }, [workspace, idleMs])
   const { deadlines: expires, samples } = observations
   const timer = useRef<number | undefined>(undefined)
   const request = useRef<AbortController | null>(null)
@@ -40,7 +39,7 @@ export function useMonitorLogActivity(
   }, [tasks, workspace])
   const watchedRef = useRef(watched)
   watchedRef.current = watched
-  const polling = visible && Boolean(workspace) && watched.size > 0
+  const polling = idleMs > 0 && visible && Boolean(workspace) && watched.size > 0
 
   const publish = useCallback(function expireLogActivity(added = false) {
     window.clearTimeout(timer.current)
@@ -79,7 +78,7 @@ export function useMonitorLogActivity(
     }
   }, [observations, publish, workspace, visible])
 
-  useEffect(() => () => request.current?.abort(), [workspace, polling])
+  useEffect(() => () => request.current?.abort(), [workspace, polling, idleMs])
 
   useEffect(() => {
     const current = new Set(tasks.filter(task => task.status === 'running').map(task => activityKey(workspace, task)))
@@ -118,15 +117,15 @@ export function useMonitorLogActivity(
         if (typeof sampled_at_ms === 'number' && typeof modified_at_ms === 'number') {
           if (previous?.identity === identity && previous.size === size
             && previous.modified_at_ms === modified_at_ms && previous.revision === revision) continue
-          if (previous && now - previous.seen < ACTIVITY_IDLE_MS) {
+          if (previous && now - previous.seen < idleMs) {
             // We observed the mutation locally, even when a sync preserves the writer's old timestamp.
-            deadlines.push([row.key, now + ACTIVITY_IDLE_MS])
+            deadlines.push([row.key, now + idleMs])
           } else {
             const age = sampled_at_ms - modified_at_ms
-            if (size > 0 && age >= 0 && age < ACTIVITY_IDLE_MS) deadlines.push([row.key, now + ACTIVITY_IDLE_MS - age])
+            if (size > 0 && age >= 0 && age < idleMs) deadlines.push([row.key, now + idleMs - age])
           }
         } else if (previous?.identity === identity && size > previous.size) {
-          deadlines.push([row.key, now + ACTIVITY_IDLE_MS])
+          deadlines.push([row.key, now + idleMs])
         }
       }
       if (deadlines.length) record(deadlines)
@@ -137,10 +136,10 @@ export function useMonitorLogActivity(
   }, ACTIVITY_POLL_MS, polling)
 
   const markLogActivity = useCallback((task: Task | undefined) => {
-    if (task?.status !== 'running' || document.visibilityState === 'hidden') return
+    if (!idleMs || task?.status !== 'running' || document.visibilityState === 'hidden') return
     const key = activityKey(workspace, task)
-    record([[key, performance.now() + ACTIVITY_IDLE_MS]])
-  }, [record, workspace])
+    record([[key, performance.now() + idleMs]])
+  }, [record, workspace, idleMs])
 
   const hasLogActivity = useCallback((task: Task) => visible && task.status === 'running' && active.size > 0
     && active.has(activityKey(workspace, task)), [active, visible, workspace])

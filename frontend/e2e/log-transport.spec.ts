@@ -271,6 +271,38 @@ test('shared logs use their last change on the first sample and detect writes of
   await expect(oldRow).not.toHaveAttribute('data-log-activity')
 })
 
+for (const seconds of [5, 0]) {
+  test(`workspace activity window of ${seconds}s applies to file and live output`, async ({ page }) => {
+    await page.route('**/api/workspace', async route => {
+      const response = await route.fetch()
+      const data = await response.json()
+      await route.fulfill({ json: { ...data, settings: { ...data.settings, monitor_log_activity_seconds: seconds } } })
+    })
+    let polls = 0
+    await page.route('**/api/monitor/log-positions', route => {
+      polls++
+      return route.fulfill({ json: { sampled_at_ms: 10000, items: [
+        { name: 'live-task', run_index: 1, identity: 'original', size: 8, modified_at_ms: 9000 },
+      ] } })
+    })
+    await prepareMonitor(page)
+    const row = page.locator('[data-monitor-page-task="live-task"]')
+    if (seconds) await expect(row).toHaveAttribute('data-log-activity', 'true')
+    await page.clock.runFor(5100)
+    await expect(row).not.toHaveAttribute('data-log-activity')
+    await stream(page, first, byteLength(initial + first), 'original', false, true)
+    await page.clock.runFor(150)
+    if (seconds) {
+      await expect(row).toHaveAttribute('data-log-activity', 'true')
+      expect(polls).toBeGreaterThan(0)
+      await page.clock.runFor(5100)
+    } else {
+      expect(polls).toBe(0)
+    }
+    await expect(row).not.toHaveAttribute('data-log-activity')
+  })
+}
+
 test('open terminal and HTTP fallback carry the preview revision across equal-length resets', async ({ page }) => {
   const rows = await prepareMonitor(page)
   const transport = await snapshot(page)

@@ -48,6 +48,12 @@ export function resolveMonitorChunkSize(settings: Record<string, any> | null | u
   return resolveIntegerSetting(settings, 'monitor_chunk_size', DEFAULT_MONITOR_CHUNK_SIZE, 1, MAX_MONITOR_CHUNK_SIZE)
 }
 
+export function resolveMonitorActivityMs(settings: Record<string, unknown> | null | undefined) {
+  const seconds = settings?.monitor_log_activity_seconds
+  return typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 0 && seconds <= 2_147_483
+    ? seconds * 1000 : 90_000
+}
+
 export function resolveMonitorScrollback(settings: Record<string, any> | null | undefined) {
   return resolveIntegerSetting(settings, 'monitor_scrollback', DEFAULT_MONITOR_SCROLLBACK, 0, MAX_MONITOR_SCROLLBACK)
 }

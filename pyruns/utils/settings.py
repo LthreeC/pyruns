@@ -45,10 +45,12 @@ SETTINGS_DEFAULTS: Dict[str, Any] = {
     # Monitor
     "monitor_chunk_size": DEFAULT_MONITOR_CHUNK_SIZE,
     "monitor_scrollback": DEFAULT_MONITOR_SCROLLBACK,
+    "monitor_log_activity_seconds": 90,
     "monitor_line_height": DEFAULT_MONITOR_LINE_HEIGHT,
     "monitor_sidebar_width_pct": DEFAULT_MONITOR_SIDEBAR_WIDTH_PCT,
     # Logging
     "log_enabled": False,
+    "nfs_log_spool": "auto",
     "log_level": "INFO",
     # Shell
     "shell_mode": DEFAULT_SHELL_MODE,
@@ -90,10 +92,12 @@ header_refresh_interval: {SETTINGS_DEFAULTS.get("header_refresh_interval")}
 # Monitor
 monitor_chunk_size: {SETTINGS_DEFAULTS.get("monitor_chunk_size")}            # bytes per chunk
 monitor_scrollback: {SETTINGS_DEFAULTS.get("monitor_scrollback")}           # retained terminal rows and expanded history
+monitor_log_activity_seconds: {SETTINGS_DEFAULTS["monitor_log_activity_seconds"]}   # seconds since the last log change; 0 disables the strip
 monitor_line_height: {SETTINGS_DEFAULTS.get("monitor_line_height")}         # terminal row height multiplier (1.0 = normal)
 monitor_sidebar_width_pct: {SETTINGS_DEFAULTS.get("monitor_sidebar_width_pct")}     # monitor sidebar width (% of page)
 
 # Logging
+nfs_log_spool: {SETTINGS_DEFAULTS["nfs_log_spool"]}                # auto | workspace (direct) | absolute node-local scratch directory
 log_enabled: {SETTINGS_DEFAULTS.get("log_enabled")}
 log_level: {SETTINGS_DEFAULTS.get("log_level")}                    # DEBUG | INFO | WARNING | ERROR | CRITICAL
 

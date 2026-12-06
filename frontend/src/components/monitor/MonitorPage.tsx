@@ -70,6 +70,7 @@ import {
   MAX_RECENT_MONITOR_LOGS,
   MONITOR_INITIAL_TAIL_LINES,
   monitorPreviewTailLines,
+  resolveMonitorActivityMs,
   resolveMonitorChunkSize,
   resolveMonitorLineHeight,
   resolveMonitorScrollback,
@@ -335,6 +336,7 @@ export default function MonitorPage() {
   ))
   const { markLogActivity, hasLogActivity } = useMonitorLogActivity(
     monitorTasks, workspaceKey, pageVisible, selectedTaskName, sidebarListRef,
+    resolveMonitorActivityMs(workspace?.settings),
   )
   const activeLogRows = useMemo(
     () => new Set(monitorTasks.filter(hasLogActivity).map(task => task.name)), [hasLogActivity, monitorTasks],

@@ -118,6 +118,12 @@ tasks/<task_name>/
 - 变化的是 payload 文件名与执行 wrapper，不是任务模型
 - `artifacts/runN/` 只在脚本通过 `pyruns.artifact_dir()` 写入时创建
 
+| 随运行或编辑产生的文件 | 使用场景 |
+| --- | --- |
+| `run_logs/run1.input.json` | Python 配置任务第 1 次启动时的配置、命令参数等输入。之后即使改过配置，仍可在 Run History 的 Saved input 或 Compare runs 查看当时用了什么。 |
+| `task_info.json.revisions/` | 两个进程同时改任务信息时，例如 UI 保存备注、运行器写入退出码，后提交的一方会基于最新内容重做修改，保留双方的改动。这个目录供程序协调写入，运行中应保留。 |
+| `.run-result-<摘要>.json` | 运行器拿到退出码后先保存这一轮的结果。若共享盘暂时读到的任务状态还是 running，其他节点可凭匹配的回执显示终态。摘要用来区分不同运行尝试。 |
+
 ## 4. `script_info.json`
 
 ### Script Workspace 示例
@@ -198,6 +204,8 @@ header_refresh_interval: 3
 
 monitor_chunk_size: 50000      # bytes per incremental log response
 monitor_scrollback: 10000      # retained terminal rows and expanded history
+monitor_log_activity_seconds: 90
+nfs_log_spool: auto
 monitor_sidebar_width_pct: 14
 
 log_enabled: false
@@ -249,6 +257,16 @@ Env 编辑器支持 `KEY=value`、`export KEY=value`、单双引号和注释，�
 Manager 的并发数不是持久设置。CLI 在每次批量运行时用 `run -j/--jobs`
 明确选择；Web UI 则在当次批量运行面板中填写 Workers。这样配置文件不会保留
 一个与实际操作不一致的隐式并发策略。
+
+### NFS 任务日志与 Monitor 活动条
+
+在项目中执行 `pyr config path` 可查看生效的 YAML 路径。已有配置可以直接添加上面两个键。
+
+- `nfs_log_spool: auto` 保留 Linux NFS 上的后台日志复制。启动前依次检查节点的 `TMPDIR`、`/var/tmp`、`/tmp`。暂存目录须位于节点本地、至少有 64 MiB 可用，并能实际创建和写入文件。候选位置都不可用时，新任务直接写入自己的 `run_logs/runN.log`。
+- `nfs_log_spool: workspace` 让新任务直接写工作区，适合共享盘空间充足、节点系统盘紧张的环境。也可以填一个已存在的节点本地绝对路径，例如 `/scratch/ywl`，让运行器优先使用这块盘暂存，失败时直接写工作区。直接写入时，共享盘写入变慢可能使高输出量的任务等待。空间检查只在启动时执行，长任务应按预期日志总量选择磁盘。
+- 后台复制只向共享日志写入新增字节。本地保留本轮的完整日志，共享文件写完并刷盘成功后自动清理。如果结束时等待 2 秒仍未确认，运行器会记录保留路径，供取回尚未传完的输出。多个并发任务的本地日志占用会相加。
+- 供子进程导入的 Pyruns 副本使用启动进程的临时目录。NFS 任务遇到临时盘空间或配额不足时会尝试 Linux 的 `/dev/shm`。训练脚本的 checkpoint、Conda 和其他工具各自使用的临时目录由它们的配置决定。
+- `monitor_log_activity_seconds: 90` 表示日志变化后活动条保持可见的秒数。设为 `0` 可关闭活动条及其专用轮询。编辑 YAML 后重新打开工作区或重启 UI 以载入显示设置。
 
 ### `shell_mode`
 

@@ -7,6 +7,7 @@ import locale
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 _COPY_BYTES = 64 * 1024
 _COPY_INTERVAL = 0.025
 _FINAL_SYNC_TIMEOUT = 2.0
+_MIN_SPOOL_FREE_BYTES = 64 * 1024 * 1024
 
 
 def _decode_mount_path(value: str) -> str:
@@ -42,8 +44,8 @@ def _is_active_nfs_export(path: str) -> bool:
     return False
 
 
-def nfs_log_spool_directory(log_path: str) -> str | None:
-    """Return a node-local staging directory for an NFS mount or active export."""
+def nfs_log_spool_directories(log_path: str, workspace_dir: str) -> tuple[str, ...] | None:
+    """Return local candidates in preference order, or None for an ordinary workspace."""
     if not sys.platform.startswith("linux"):
         return None
     mounts: list[tuple[str, str]] = []
@@ -65,10 +67,33 @@ def nfs_log_spool_directory(log_path: str) -> str | None:
     log_path = os.path.realpath(log_path)
     if filesystem(log_path) not in {"nfs", "nfs4"} and not _is_active_nfs_export(log_path):
         return None
-    for directory in ("/var/tmp", "/tmp"):
-        if filesystem(os.path.realpath(directory)) not in {"", "nfs", "nfs4", "cifs", "smb3"} and os.access(directory, os.W_OK):
-            return directory
-    raise OSError("A node-local /var/tmp or /tmp is required to capture output for this NFS task.")
+    from pyruns.utils.settings import read_settings
+
+    setting = read_settings(workspace_dir)["nfs_log_spool"]
+    if setting == "workspace":
+        return ()
+    if setting == "auto":
+        candidates = (os.environ.get("TMPDIR", ""), "/var/tmp", "/tmp")
+    elif isinstance(setting, str) and os.path.isabs(setting):
+        candidates = (setting,)
+    else:
+        raise ValueError("nfs_log_spool expects auto, workspace, or an absolute scratch directory")
+
+    usable = []
+    for directory in dict.fromkeys(candidates):
+        if not os.path.isabs(directory):
+            continue
+        directory = os.path.realpath(directory)
+        if filesystem(directory) in {"", "nfs", "nfs4", "cifs", "smb3"} or _is_active_nfs_export(directory):
+            continue
+        try:
+            if shutil.disk_usage(directory).free >= _MIN_SPOOL_FREE_BYTES:
+                usable.append(directory)
+        except OSError:
+            continue
+    if not usable:
+        logger.warning("No usable local log scratch with 64 MiB free; writing directly to %s", log_path)
+    return tuple(usable)
 
 
 class RunLogMirror:
@@ -80,7 +105,17 @@ class RunLogMirror:
     ) -> None:
         safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", task_name)[:48]
         fd, self.path = tempfile.mkstemp(prefix=f"pyruns-{safe_name}-run{run_index}-", suffix=".log", dir=directory)
-        os.close(fd)
+        # Creating an empty inode can succeed even when the first data block is
+        # denied by the filesystem or the user's quota. Check before spawning.
+        try:
+            with os.fdopen(fd, "wb") as probe:
+                probe.write(b"\0")
+                probe.flush()
+                os.fsync(probe.fileno())
+                probe.truncate(0)
+        except OSError:
+            os.unlink(self.path)
+            raise
         self._changed = threading.Event()
         self._sealed = threading.Event()
         self._stop = threading.Event()

@@ -56,7 +56,7 @@ from pyruns.utils.info_io import (
     task_attempt_matches,
     update_task_metadata,
 )
-from pyruns.utils.log_io import RunLogMirror, nfs_log_spool_directory, normalize_log_newlines
+from pyruns.utils.log_io import RunLogMirror, nfs_log_spool_directories, normalize_log_newlines
 from pyruns.utils.run_result import write_run_result
 from pyruns.utils.runner_device import record_runner_device
 from pyruns.utils.process_utils import (
@@ -83,7 +83,7 @@ from pyruns.utils.terminal_capture import _SgrOutputFilter, spawn_terminal_proce
 
 logger = get_logger(__name__)
 _ISOLATED_IMPORT_ROOT_LOCK = threading.Lock()
-_ISOLATED_IMPORT_ROOT_CACHE: Dict[str, str] = {}
+_ISOLATED_IMPORT_ROOT_CACHE: Dict[tuple[str, str | None], str] = {}
 _SITE_GUARD_ROOT_CACHE: Dict[str, str] = {}
 _PRIVATE_RUNTIME_ROOTS: set[str] = set()
 _PRIVATE_RUNTIME_ROOT_OWNER_PID = os.getpid()
@@ -240,12 +240,12 @@ def _copy_dist_info(package_parent: str, import_root: str) -> None:
             logger.debug("Skipping pyruns dist-info copy for %s", source, exc_info=True)
 
 
-def _new_private_runtime_root(prefix: str) -> str:
+def _new_private_runtime_root(prefix: str, directory: str | None = None) -> str:
     """Create an unpredictable process-private directory for executable support code."""
 
     # Runtime import guards and sitecustomize copies may contain executable
     # support code, so keep this directory private to the current process.
-    root = tempfile.mkdtemp(prefix=prefix)
+    root = tempfile.mkdtemp(prefix=prefix, dir=directory)
     # A few managed Windows/OneDrive profiles create the private root but
     # reject child directories.  Probe before copying support code and fall
     # back to a uniquely named ordinary directory only in that environment.
@@ -255,7 +255,9 @@ def _new_private_runtime_root(prefix: str) -> str:
         os.rmdir(probe)
     except OSError:
         shutil.rmtree(root, ignore_errors=True)
-        root = str(create_inherited_temp_dir(prefix))
+        if os.name != "nt":
+            raise
+        root = str(create_inherited_temp_dir(prefix, parent=directory))
     try:
         if os.name != "nt":
             os.chmod(root, 0o700)
@@ -310,18 +312,18 @@ def _pyruns_package_fingerprint(package_dir: str) -> str:
     return hasher.hexdigest()
 
 
-def _isolated_pyruns_import_root(package_dir: str) -> str:
+def _isolated_pyruns_import_root(package_dir: str, directory: str | None = None) -> str:
     """Expose only the current pyruns package, not its parent import root."""
 
     package_dir = os.path.abspath(package_dir)
     package_parent = os.path.dirname(package_dir)
-    fingerprint = _pyruns_package_fingerprint(package_dir)
+    cache_key = (_pyruns_package_fingerprint(package_dir), directory)
 
     with _ISOLATED_IMPORT_ROOT_LOCK:
-        cached_root = _ISOLATED_IMPORT_ROOT_CACHE.get(fingerprint)
+        cached_root = _ISOLATED_IMPORT_ROOT_CACHE.get(cache_key)
         if cached_root and os.path.isdir(os.path.join(cached_root, "pyruns")):
             return cached_root
-        import_root = _new_private_runtime_root("pyruns-import-")
+        import_root = _new_private_runtime_root("pyruns-import-", directory)
         target_package = os.path.join(import_root, "pyruns")
         try:
             shutil.copytree(package_dir, target_package, ignore=_copy_ignore)
@@ -330,7 +332,7 @@ def _isolated_pyruns_import_root(package_dir: str) -> str:
             _PRIVATE_RUNTIME_ROOTS.discard(import_root)
             shutil.rmtree(import_root, ignore_errors=True)
             raise RuntimeError("Unable to isolate the current pyruns package for child tasks.") from exc
-        _ISOLATED_IMPORT_ROOT_CACHE[fingerprint] = import_root
+        _ISOLATED_IMPORT_ROOT_CACHE[cache_key] = import_root
     return import_root
 
 
@@ -412,7 +414,7 @@ def _pyruns_sitecustomize_guard_root(import_root: str) -> str:
                         return cached_root
             except OSError:
                 pass
-        guard_root = _new_private_runtime_root("pyruns-guard-")
+        guard_root = _new_private_runtime_root("pyruns-guard-", os.path.dirname(import_root))
         guard_path = os.path.join(guard_root, "sitecustomize.py")
         try:
             with open(guard_path, "x", encoding="utf-8") as handle:
@@ -425,9 +427,23 @@ def _pyruns_sitecustomize_guard_root(import_root: str) -> str:
     return guard_root
 
 
-def _current_pyruns_import_root() -> str:
+def _runtime_import_paths(nfs_workspace: bool) -> tuple[str, str]:
     package_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
-    return _isolated_pyruns_import_root(package_dir)
+
+    def prepare(directory: str | None) -> tuple[str, str]:
+        root = _isolated_pyruns_import_root(package_dir, directory)
+        return root, _pyruns_sitecustomize_guard_root(root)
+
+    if not nfs_workspace:
+        return prepare(None)
+    # These files contain executable Python. Use the process's temp location,
+    # separately from the log-data directory supplied by a shared workspace.
+    try:
+        if tempfile.gettempdir() != os.getcwd():
+            return prepare(None)
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not prepare the runner SDK in the system temp directory: %s", exc)
+    return prepare("/dev/shm")
 
 
 def _is_windows() -> bool:
@@ -672,6 +688,7 @@ def _prepare_env(
     config_file: str = CONFIG_FILENAME,
     python_runtime: Optional[Dict[str, str]] = None,
     wsl_env_keys: Optional[set[str]] = None,
+    nfs_workspace: bool = False,
 ) -> Dict[str, str]:
     """Build the subprocess environment."""
 
@@ -694,9 +711,9 @@ def _prepare_env(
     # part of a user task's environment, including through workspace overrides.
     env.pop("PYRUNS_UI_TOKEN", None)
     _prepend_runtime_python_to_path(env, python_runtime)
-    pyruns_import_root = _current_pyruns_import_root()
+    pyruns_import_root, guard_root = _runtime_import_paths(nfs_workspace)
     _prepend_pythonpath(env, pyruns_import_root)
-    _prepend_pythonpath(env, _pyruns_sitecustomize_guard_root(pyruns_import_root))
+    _prepend_pythonpath(env, guard_root)
     if wsl_env_keys is not None:
         wsl_env_keys.update(
             {
@@ -715,6 +732,28 @@ def _get_log_path(task_dir: str, run_index: int) -> str:
     """Return ``run_logs/runN.log`` and create the directory when needed."""
 
     return prepare_task_log_path(task_dir, f"run{run_index}.log")
+
+
+def _open_log_mirror(
+    directories: tuple[str, ...], task_dir: str, name: str, run_index: int, attempt_id: str | None,
+    emit: Callable[[str, int, int], None],
+) -> RunLogMirror | None:
+    original_task = os.lstat(task_dir)
+
+    def destination() -> str:
+        if not os.path.samestat(original_task, os.lstat(task_dir)) or not task_attempt_matches(
+            load_task_metadata(task_dir, raise_error=True), attempt_id, run_index=run_index,
+        ):
+            raise ValueError(f"Task changed before publishing its log: {task_dir}")
+        return _get_log_path(task_dir, run_index)
+
+    for directory in directories:
+        try:
+            return RunLogMirror(directory, name, run_index, destination, emit)
+        except OSError as exc:
+            logger.warning("Cannot stage run log in %s: %s", directory, exc)
+    logger.warning("Writing run output directly to %s", task_dir)
+    return None
 
 
 def _file_sha256(path: str | None) -> str:
@@ -1946,6 +1985,7 @@ def run_task_worker(
                 tempfile.SpooledTemporaryFile(
                     max_size=_SOURCE_OUTPUT_SPOOL_MAX_BYTES,
                     mode="w+b",
+                    dir=os.path.dirname(current_log_path) if spool_dirs is not None else None,
                 ) as pending,
                 open(current_log_path, "ab") as handle,
             ):
@@ -2080,6 +2120,10 @@ def run_task_worker(
         if not command:
             raise NotImplementedError("No command to run (simulation mode not implemented)")
 
+        spool_dirs = nfs_log_spool_directories(log_path, workspace_dir)
+        if spool_dirs:
+            mirrored_log = _open_log_mirror(spool_dirs, task_dir, name, run_index, attempt_id, _emit_mirrored_log)
+
         wsl_env_keys: set[str] = set()
         env = _prepare_env(
             env_vars,
@@ -2088,6 +2132,7 @@ def run_task_worker(
             config_file=execution_config_file or CONFIG_FILENAME,
             python_runtime=python_runtime,
             wsl_env_keys=wsl_env_keys,
+            nfs_workspace=spool_dirs is not None,
         )
         env[ENV_KEY_RUN_INDEX] = str(run_index)
         env.pop(ENV_KEY_METRIC_SPOOL, None)
@@ -2151,25 +2196,15 @@ def run_task_worker(
                 runner_id=runner_id,
                 expected_attempt_id=attempt_id,
             )
-        if (spool_dir := nfs_log_spool_directory(log_path)) is not None:
-            original_task = os.lstat(task_dir)
-
-            def _mirror_destination() -> str:
-                if not os.path.samestat(original_task, os.lstat(task_dir)) or not task_attempt_matches(
-                    load_task_metadata(task_dir, raise_error=True), attempt_id, run_index=run_index,
-                ):
-                    raise ValueError(f"Task changed before publishing its log: {task_dir}")
-                return _get_log_path(task_dir, run_index)
-
-            mirrored_log = RunLogMirror(spool_dir, name, run_index, _mirror_destination, _emit_mirrored_log)
-            if attempt_id and env.get(ENV_KEY_CONFIG):
-                try:
-                    metric_spool_dir = tempfile.mkdtemp(prefix="pyruns-metrics-", dir=spool_dir)
-                except OSError as exc:
-                    logger.warning("Could not create a per-run local metric directory: %s", exc)
-                env[ENV_KEY_METRIC_SPOOL] = json.dumps(
-                    [metric_spool_dir or spool_dir, os.path.abspath(task_dir), run_index, attempt_id],
-                )
+        if mirrored_log is not None and attempt_id and env.get(ENV_KEY_CONFIG):
+            spool_dir = os.path.dirname(mirrored_log.path)
+            try:
+                metric_spool_dir = tempfile.mkdtemp(prefix="pyruns-metrics-", dir=spool_dir)
+            except OSError as exc:
+                logger.warning("Could not create a per-run local metric directory: %s", exc)
+            env[ENV_KEY_METRIC_SPOOL] = json.dumps(
+                [metric_spool_dir or spool_dir, os.path.abspath(task_dir), run_index, attempt_id],
+            )
         try:
             proc = _spawn_captured_process(
                 command,
@@ -2215,9 +2250,28 @@ def run_task_worker(
         start_str = get_now_str()
         start_log = _lifecycle_banner("start", name, start_str)
         start_payload = start_log + _gpu_assignment_log(env, run_index=run_index)
+
+        def write_start_banner() -> None:
+            try:
+                if mirrored_log is not None:
+                    _append_owned_run_log(start_payload)
+                    return
+                path = _get_log_path(task_dir, run_index)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(start_payload)
+                log_emitter.emit(
+                    name, start_payload.replace("\n", "\r\n"), offset=os.path.getsize(path),
+                    byte_length=_text_log_write_size(start_payload),
+                    log_file_name=os.path.basename(path), task_dir=task_dir,
+                )
+            except (OSError, ValueError) as exc:
+                # The process is already alive. Let stdout capture proceed even
+                # if this diagnostic line could not be saved.
+                logger.warning("Could not write start banner for %s: %s", name, exc)
+
         if mirrored_log is not None:
             # Drain stdout before reading or writing any more shared metadata.
-            _append_owned_run_log(start_payload)
+            write_start_banner()
             reader_thread = threading.Thread(target=_tee_output, args=(proc,), daemon=True)
             reader_thread.start()
 
@@ -2231,18 +2285,7 @@ def run_task_worker(
             )
 
         if mirrored_log is None:
-            log_path = _get_log_path(task_dir, run_index)
-            with open(log_path, "w", encoding="utf-8") as handle:
-                handle.write(start_payload)
-            start_offset = os.path.getsize(log_path)
-            log_emitter.emit(
-                name,
-                start_payload.replace("\n", "\r\n"),
-                offset=start_offset,
-                byte_length=_text_log_write_size(start_payload),
-                log_file_name=os.path.basename(log_path),
-                task_dir=task_dir,
-            )
+            write_start_banner()
 
         started_state_applied = False
 

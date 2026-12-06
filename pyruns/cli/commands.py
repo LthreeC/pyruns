@@ -2604,6 +2604,7 @@ _SETTING_MINIMUMS: dict[str, float] = {
     "header_refresh_interval": 1,
     "monitor_chunk_size": 1,
     "monitor_scrollback": 0,
+    "monitor_log_activity_seconds": 0,
     "monitor_line_height": 1e-12,
     "monitor_sidebar_width_pct": 1,
     "gpu_scheduler_gpus_per_task": 1,
@@ -2614,6 +2615,7 @@ _SETTING_MINIMUMS: dict[str, float] = {
 _SETTING_MAXIMUMS: dict[str, float] = {
     "monitor_chunk_size": MAX_MONITOR_CHUNK_SIZE,
     "monitor_scrollback": MAX_MONITOR_SCROLLBACK,
+    "monitor_log_activity_seconds": 2_147_483,
     "monitor_line_height": MAX_MONITOR_LINE_HEIGHT,
     "monitor_sidebar_width_pct": 100,
 }
@@ -2652,6 +2654,8 @@ def _validate_setting_value(key: str, value: Any) -> Any:
             raise CliUsageError(str(exc)) from exc
     if key == "log_level":
         normalized_value = value.upper()
+    if key == "nfs_log_spool" and value not in {"auto", "workspace"} and not os.path.isabs(value):
+        raise CliUsageError("nfs_log_spool expects auto, workspace, or an absolute scratch directory")
     choices = _SETTING_CHOICES.get(key)
     if choices and normalized_value not in choices:
         raise CliUsageError(f"{key} expects one of: {', '.join(sorted(choices))}")

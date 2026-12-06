@@ -2321,8 +2321,9 @@ def test_run_task_worker_drains_output_after_capture_storage_failure(
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mount and export detection")
-def test_node_local_spool_covers_mount_clients_and_active_server_exports(monkeypatch):
+def test_node_local_spool_covers_mount_clients_and_active_server_exports(monkeypatch, tmp_path):
     from io import StringIO
+    from types import SimpleNamespace
 
     mounts = (
         "1 0 0:1 / / rw - ext4 /dev/root rw\n"
@@ -2331,10 +2332,119 @@ def test_node_local_spool_covers_mount_clients_and_active_server_exports(monkeyp
     exports = "# Path Client(Flags)\n/project\\040shared client(rw)\n"
     files = {"/proc/self/mountinfo": mounts, "/proc/fs/nfsd/exports": exports}
     monkeypatch.setattr(log_io, "open", lambda path, **_kwargs: StringIO(files[path]), raising=False)
-    monkeypatch.setattr(log_io.os, "access", lambda _path, _mode: True)
-    assert log_io.nfs_log_spool_directory("/nfs/task/run1.log") == "/var/tmp"
-    assert log_io.nfs_log_spool_directory("/project shared/task/run1.log") == "/var/tmp"
-    assert log_io.nfs_log_spool_directory("/project shared-local/task/run1.log") is None
+    monkeypatch.setattr(log_io.shutil, "disk_usage", lambda _: SimpleNamespace(free=1024**3))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    for path in ("/nfs/task/run1.log", "/project shared/task/run1.log"):
+        assert log_io.nfs_log_spool_directories(path, str(tmp_path)) == ("/var/tmp", "/tmp")
+    assert log_io.nfs_log_spool_directories("/project shared-local/task/run1.log", str(tmp_path)) is None
+    settings = tmp_path / "_pyruns_settings.yaml"
+    for value, expected in (("workspace", ()), ("/nfs", ()), ("/project shared", ()), (str(tmp_path), (str(tmp_path),))):
+        settings.write_text(f"nfs_log_spool: {value}\n")
+        assert log_io.nfs_log_spool_directories("/nfs/task/run1.log", str(tmp_path)) == expected
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Simulates node-local Linux scratch")
+@pytest.mark.parametrize("fault", ["full", "quota", "retry", "workspace", "sdk-quota"])
+def test_nfs_task_runs_once_with_unusable_log_scratch(tmp_path, monkeypatch, fault):
+    import errno
+    from types import SimpleNamespace
+    from pyruns.core.task_generator import TaskGenerator
+    from pyruns.launcher import bootstrap_shell_workspace
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / DEFAULT_ROOT_NAME)))
+    spool = tmp_path / "scratch"
+    spool.mkdir()
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    task = TaskGenerator(str(workspace / TASKS_DIR)).create_shell_task(
+        "fixture", "echo ran >> launches; echo experiment-output", exact_name=True, workdir=str(tmp_path),
+    )
+    monkeypatch.setenv("TMPDIR", str(spool))
+    monkeypatch.setattr(log_io, "_is_active_nfs_export", lambda path: Path(path).is_relative_to(workspace))
+    disk_usage = log_io.shutil.disk_usage
+
+    def usage(path):
+        if fault == "full" and str(path) in {str(spool), "/var/tmp", "/tmp", executor.tempfile.gettempdir()}:
+            return SimpleNamespace(free=0)
+        return disk_usage(path)
+
+    monkeypatch.setattr(log_io.shutil, "disk_usage", usage)
+    monkeypatch.setattr(executor, "_ISOLATED_IMPORT_ROOT_CACHE", {})
+    if fault == "quota":
+        (workspace.parent / "_pyruns_settings.yaml").write_text(f"nfs_log_spool: {spool}\n")
+    elif fault in {"workspace", "sdk-quota"}:
+        (workspace.parent / "_pyruns_settings.yaml").write_text("nfs_log_spool: workspace\n")
+    elif fault == "retry":
+        monkeypatch.setattr(executor, "nfs_log_spool_directories", lambda *args: (str(spool), str(backup)))
+
+    fsync = os.fsync
+    probes = []
+    if fault in {"full", "sdk-quota"}:
+        allocate = executor._new_private_runtime_root
+
+        def allocate_with_quota(prefix, directory=None):
+            if directory is None:
+                raise OSError(errno.ENOSPC if fault == "full" else errno.EDQUOT, "system tmp rejects SDK creation")
+            assert directory == "/dev/shm"
+            return allocate(prefix, directory)
+
+        monkeypatch.setattr(executor, "_new_private_runtime_root", allocate_with_quota)
+
+    def check_quota(fd):
+        parent = Path(os.readlink(f"/proc/self/fd/{fd}")).parent
+        if parent in {backup, spool}:
+            probes.append(parent)
+        if parent == spool:
+            raise OSError(errno.EDQUOT, "simulated quota at first write")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", check_quota)
+    result = run_task_worker(task["dir"], "fixture", "now", {})
+    assert (result["status"], result["exit_code"]) == ("completed", 0)
+    assert (tmp_path / "launches").read_text().splitlines() == ["ran"]
+    output = (Path(task["dir"]) / RUN_LOGS_DIR / "run1.log").read_text()
+    assert output.count("experiment-output") == 1 and "[PYRUNS] Exit code: 0" in output
+    assert probes == {"quota": [spool], "retry": [spool, backup]}.get(fault, [])
+    assert not list(spool.glob("*.log")) and not list(backup.glob("*.log"))
+    assert load_task_info(task["dir"])["status"] == "completed"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses a real Linux shell task")
+@pytest.mark.parametrize("staged", [False, True])
+def test_first_log_write_failure_after_spawn_preserves_experiment(tmp_path, monkeypatch, staged):
+    import builtins
+    import errno
+    from pyruns.core.task_generator import TaskGenerator
+    from pyruns.launcher import bootstrap_shell_workspace
+
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / DEFAULT_ROOT_NAME)))
+    task = TaskGenerator(str(workspace / TASKS_DIR)).create_shell_task(
+        "fixture", 'sleep 0.2; echo done >> launches; echo "$MARKER"; exit 7',
+        exact_name=True, workdir=str(tmp_path),
+    )
+    log = Path(task["dir"]) / RUN_LOGS_DIR / "run1.log"
+    spool = tmp_path / "scratch"
+    spool.mkdir()
+    monkeypatch.setattr(executor, "nfs_log_spool_directories", lambda *_: (str(spool),) if staged else ())
+    rejected = []
+
+    def open_log(path, mode="r", *args, **kwargs):
+        if not rejected and ((staged and Path(path).parent == spool and mode == "a")
+                             or (not staged and Path(path) == log and mode == "w")):
+            rejected.append(path)
+            raise OSError(errno.ENOSPC, "injected full disk after spawn")
+        return builtins.open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(executor, "open", open_log, raising=False)
+    result = run_task_worker(task["dir"], "fixture", "now", {}, {"MARKER": "expected-env"})
+    assert len(rejected) == 1
+    assert (result["status"], result["exit_code"]) == ("failed", 7)
+    assert (tmp_path / "launches").read_text().splitlines() == ["done"]
+    info = load_task_info(task["dir"])
+    assert info["exit_codes"] == [7] and info["status"] == "failed"
+    output = log.read_text()
+    assert "expected-env" in output and "[PYRUNS] Exit code: 7" in output
+    assert not list(spool.iterdir())
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Simulates a Linux NFS run log")
@@ -2394,7 +2504,7 @@ def test_blocked_shared_write_does_not_block_child_output(tmp_path, monkeypatch,
         handle = builtins.open(path, mode, *args, **kwargs)
         return DelayedLog(handle) if Path(path) == shared_log and mode == "xb" else handle
 
-    monkeypatch.setattr(executor, "nfs_log_spool_directory", lambda _path: str(spool))
+    monkeypatch.setattr(executor, "nfs_log_spool_directories", lambda *_: (str(spool),))
     if blocked_write == "start-metadata":
         update = executor.update_task_metadata
 
@@ -2486,7 +2596,7 @@ def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, o
         tracks=[{"previous": [0] * track_store.INLINE_TRACK_POINTS}],
     ))
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent.parent))
-    monkeypatch.setattr(executor, "nfs_log_spool_directory", lambda _path: str(spool))
+    monkeypatch.setattr(executor, "nfs_log_spool_directories", lambda *_: (str(spool),))
     database = Path(task["dir"]) / track_store.TRACK_STORE_FILENAME
     notifications = []
     old_handler = signal.signal(signal.SIGIO, lambda *_args: notifications.append(True))
