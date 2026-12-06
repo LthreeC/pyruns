@@ -554,6 +554,42 @@ def test_storage_rejects_linked_database_and_sidecars(task, tmp_path, suffix):
     assert victim.read_bytes() == b"protected"
 
 
+def test_append_survives_journal_disappearing_during_path_validation(task, monkeypatch):
+    externalize(task)
+    journal = task / (track_store.TRACK_STORE_FILENAME + "-journal")
+    journal.touch()
+    original_lstat, original_realpath = os.lstat, os.path.realpath
+    removed = False
+
+    def lstat(path, *args, **kwargs):
+        nonlocal removed
+        info = original_lstat(path, *args, **kwargs)
+        if not removed and os.fspath(path) == str(journal):
+            journal.unlink()
+            removed = True
+        return info
+
+    def realpath(path, *args, **kwargs):
+        if removed and os.fspath(path) == str(journal):
+            raise FileNotFoundError(path)
+        return original_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    append_task_track(str(task), {"loss": 4})
+    assert removed
+    assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [0, 1, 2, 3, 4]}]
+
+
+def test_storage_rejects_regular_looking_reparse_sidecar(task, simulate_reparse):
+    externalize(task)
+    sidecar = task / (track_store.TRACK_STORE_FILENAME + "-wal")
+    sidecar.touch()
+    simulate_reparse(sidecar)
+    with pytest.raises(ValueError, match="reparse"):
+        append_task_track(str(task), {"loss": 4})
+
+
 def test_reserved_database_path_does_not_adopt_unrelated_sqlite_file(task):
     with sqlite3.connect(task / track_store.TRACK_STORE_FILENAME) as connection:
         connection.execute("CREATE TABLE unrelated(value)")

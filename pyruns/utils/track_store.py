@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 from contextlib import contextmanager
@@ -88,12 +89,21 @@ def should_externalize(tracks: list) -> bool:
 
 
 def _database_path(task_dir: str) -> str:
-    from pyruns.utils.info_io import validate_task_directory, validate_workspace_file
+    from pyruns.utils.info_io import _stat_is_link_or_reparse, validate_task_directory, validate_workspace_file
 
     validate_task_directory(task_dir)
     path = os.path.join(task_dir, TRACK_STORE_FILENAME)
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        validate_workspace_file(path + suffix, task_dir, label="Track storage")
+    validate_workspace_file(path, task_dir, label="Track storage")
+    # SQLite can remove its journal between lstat and realpath. These fixed
+    # sibling names share the validated database parent; inspect each leaf once.
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = path + suffix
+        try:
+            info = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        if _stat_is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Track storage must be a regular file, not a symlink or reparse point: {sidecar}")
     return path
 
 
