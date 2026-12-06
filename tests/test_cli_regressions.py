@@ -618,6 +618,9 @@ def test_detached_submission_never_installs_foreground_interrupt_cleanup(monkeyp
 
 
 def test_foreground_exec_sigint_stops_and_verifies_the_managed_process(tmp_path):
+    from pyruns.utils.process_utils import process_identity_matches
+    from pyruns.utils.run_result import recover_run_result
+
     workspace = Path(bootstrap_shell_workspace(str(tmp_path / "_pyruns_")))
     args = [
         "exec",
@@ -663,16 +666,22 @@ def test_foreground_exec_sigint_stops_and_verifies_the_managed_process(tmp_path)
 
     assert process.returncode == 130, stdout + stderr
     assert "interrupted; stopping submitted task: foreground-sigint" in stderr
+    assert "warning: cancellation" not in stderr, stderr
     task_dir = workspace / TASKS_DIR / "foreground-sigint"
     info = load_task_info(str(task_dir))
-    assert info["status"] == "cancelled"
-    assert info["run_statuses"][-1] == "cancelled"
-    assert info["pids"][-1]
-    assert info["pid_create_times"][-1]
+    # The CLI can confirm exit from this attempt's receipt before its metadata write finishes.
+    observed, _ = recover_run_result(str(task_dir), info, read_only=True)
+    assert observed["status"] == observed["run_statuses"][-1] == "cancelled", stderr
+    pid, created = observed["pids"][-1], observed["pid_create_times"][-1]
+    assert pid and created
+    assert not process_identity_matches(pid, created)
 
-    from pyruns.utils.process_utils import process_identity_matches
-
-    assert not process_identity_matches(info["pids"][-1], info["pid_create_times"][-1])
+    deadline = time.monotonic() + 5
+    while info.get("status") == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        info = load_task_info(str(task_dir))
+    assert info["status"] == info["run_statuses"][-1] == "cancelled", stderr
+    assert (info["pids"][-1], info["pid_create_times"][-1]) == (pid, created)
 
 
 def test_log_follow_sigint_stops_observing_without_stopping_the_task(tmp_path):
