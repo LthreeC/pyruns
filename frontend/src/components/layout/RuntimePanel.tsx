@@ -269,7 +269,7 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
   const [condaExecutable, setCondaExecutable] = useState('conda')
   const [runtimeMode, setRuntimeMode] = useState<PythonRuntimeMode>('follow')
   const gpuPanel = section === 'gpu'
-  const title = t(gpuPanel ? 'GPU scheduling' : 'Runtime')
+  const title = t(gpuPanel ? 'GPU Queue' : 'Runtime')
   const [activePage, setActivePage] = useState<RuntimePage>(gpuPanel ? 'gpu' : 'python')
   const [envVisited, setEnvVisited] = useState(false)
   const activatePage = (page: typeof RUNTIME_PAGES[number]) => {
@@ -862,7 +862,7 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
     if (gpuValidationMessage) {
       const message = gpuValidationMessage
       setError(message)
-      notify({ tone: 'error', title: t('Fix GPU scheduling settings'), detail: message })
+      notify({ tone: 'error', title: t('Fix GPU Queue settings'), detail: message })
       return
     }
 
@@ -880,7 +880,7 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
         respect_cuda_visible_devices: gpuRespectCudaVisibleDevices,
         require_same_gpu_model: gpuRequireSameModel,
       },
-    }, t('GPU scheduler saved'))
+    }, t('GPU Queue settings saved'))
   }
 
   const resetGpuScheduler = () => {
@@ -962,8 +962,8 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
             data-tour-close={gpuPanel ? undefined : 'runtime'}
             data-runtime-initial-focus={gpuPanel ? 'true' : undefined}
             className="touch-target inline-flex h-11 w-11 items-center justify-center rounded-md text-txt-tertiary transition-colors hover:bg-surface-overlay hover:text-txt-primary sm:h-8 sm:w-8"
-            aria-label={t(gpuPanel ? 'Close GPU scheduling' : 'Close runtime panel')}
-            title={t(gpuPanel ? 'Close GPU scheduling' : 'Close runtime panel')}
+            aria-label={t(gpuPanel ? 'Close GPU Queue' : 'Close runtime panel')}
+            title={t(gpuPanel ? 'Close GPU Queue' : 'Close runtime panel')}
           >
             <X aria-hidden="true" className="size-4" />
           </button>
@@ -1165,10 +1165,10 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
         {activePage === 'gpu' && (
           <section className="space-y-4">
             <div className="flex min-h-8 items-center justify-between gap-3">
-              <h3 className="text-sm font-medium text-txt-primary">{t('Wait for GPUs')}</h3>
+              <h3 className="text-sm font-medium text-txt-primary">{t('Enable GPU Queue')}</h3>
               <ToggleSwitch
                 checked={gpuSchedulerEnabled}
-                label={t('GPU scheduling')}
+                label={t('Enable GPU Queue')}
                 title={t('Start tasks only when requested GPUs are ready.')}
                 onChange={checked => {
                   setGpuSchedulerEnabled(checked)

@@ -85,6 +85,7 @@ export interface Task {
   pinned: boolean
   task_order?: number | null
   notes: string
+  notes_revision?: string
   env: Record<string, string>
   created_at: string
   start_times: string[]

@@ -71,7 +71,7 @@ const steps: TourStep[] = [
   {
     target: 'runtime', route: '/monitor', click: 'next', next: 'View runtime settings',
     title: 'Check the runtime',
-    description: 'Runtime opens Python, environment-variable, and GPU-wait settings for this workspace.',
+    description: 'Set Python and environment variables in Runtime. Open GPU Queue in the sidebar to set GPU requirements.',
   },
   {
     target: 'runtime-controls', route: '/monitor', panel: 'runtime',

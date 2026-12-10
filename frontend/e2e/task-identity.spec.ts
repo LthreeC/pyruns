@@ -1,4 +1,50 @@
 import { expect, test, type Page } from '@playwright/test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+test('two editors can preview separate changes and save both', async ({ page, context }) => {
+  const root = await mkdtemp(join(tmpdir(), 'pyruns-notes-'))
+  await page.goto('/?token=pyruns-e2e-access-token')
+  const original = await (await page.request.get('/api/workspace')).json()
+  const other = await context.newPage()
+  try {
+    await expect(await page.request.post('/api/launcher/open-shell-root', { data: { path: root } })).toBeOK()
+    await expect(await page.request.post('/api/generator/create', { data: {
+      name_prefix: 'trial', mode: 'shell', shell_text: 'echo trial', append_timestamp: false,
+    } })).toBeOK()
+    const base = 'epoch 1\nloss 0.5'
+    await expect(await page.request.patch('/api/tasks/trial/notes', { data: { notes: base, expected_notes: '' } })).toBeOK()
+    for (const editor of [page, other]) {
+      await editor.goto('/manager')
+      await editor.getByRole('button', { name: 'Open details for trial' }).click()
+      await editor.getByRole('tab', { name: 'Notes', exact: true }).click()
+      await expect(editor.getByRole('textbox', { name: 'Task notes' })).toHaveValue(base)
+    }
+    const draft = page.getByRole('textbox', { name: 'Task notes' })
+    await draft.fill('epoch 2\nloss 0.5')
+    const remote = 'epoch 1\nloss 0.25'
+    await other.getByRole('textbox', { name: 'Task notes' }).fill(remote)
+    await other.getByRole('button', { name: 'Save Notes' }).click()
+    await expect(other.getByRole('button', { name: 'Save Notes' })).toBeDisabled()
+    await page.getByRole('button', { name: 'Save Notes' }).click()
+    const combine = page.getByRole('radio', { name: 'Combine separate edits' })
+    await combine.check()
+    const merged = 'epoch 2\nloss 0.25'
+    await expect(draft).toHaveValue(merged)
+    const readNotes = async () => (await (await page.request.get('/api/tasks/trial')).json()).notes
+    expect(await readNotes()).toBe(remote)
+    await page.getByRole('radio', { name: 'My draft' }).check()
+    await expect(draft).toHaveValue('epoch 2\nloss 0.5')
+    await combine.check()
+    await page.getByRole('button', { name: 'Save combined notes' }).click()
+    await expect.poll(readNotes).toBe(merged)
+  } finally {
+    await other.close()
+    await page.request.post('/api/workspace/run-root', { data: { path: original.run_root } })
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 for (const field of ['notes', 'env'] as const) {
   test(`a ${field} draft cannot overwrite a replacement task with the same name`, async ({ page }) => {
@@ -44,7 +90,8 @@ for (const field of ['notes', 'env'] as const) {
     await save.click()
     await expect(page.getByText('This task was replaced. Your draft is safe. Close and reopen task details before editing the new task.')).toBeVisible()
     await expect(draft).toHaveValue('original draft')
-    await expect(page.getByRole('button', { name: field === 'notes' ? 'Replace Notes' : 'Replace Env' })).toBeHidden()
+    if (field === 'notes') await expect(page.getByRole('group', { name: 'Resolve note changes' })).toBeHidden()
+    else await expect(page.getByRole('button', { name: 'Replace Env' })).toBeHidden()
     // Retrying must retain the original identity instead of rebasing onto the replacement.
     await save.click()
     await expect.poll(() => writes.length).toBe(2)

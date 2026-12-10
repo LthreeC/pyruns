@@ -108,14 +108,14 @@ pyr stop train
 
 取消请求会送到真正拥有该任务的 runner，而不是只修改显示状态。
 
-### 等待 GPU 空闲后自动运行
+### GPU 队列
 
-GPU 任务可同时使用 `-d` 和 `--gpu-wait`，在后台排队，达标后自动执行：
+GPU 任务可同时使用 `-d` 和 `--gpu-queue`，在后台排队，达标后自动执行：
 
 ```bash
-pyr exec -n gpu-train -d --gpu-wait 2-20-70-15-2 -c "python train.py"
+pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
 # 多行脚本也支持 GPU 等待，并保存完整正文
-pyr exec -nt gpu-pipeline -d --gpu-wait 1-8-70-15-2 --stdin < pipeline.sh
+pyr exec -nt gpu-pipeline -d --gpu-queue 1-8-70-15-2 --stdin < pipeline.sh
 ```
 
 规则依次为 **卡数-每卡空闲 GiB-最低 GPU 空闲率 %-连续满足秒数-最长等待小时**，五项必须完整填写。
@@ -126,14 +126,14 @@ pyr exec -nt gpu-pipeline -d --gpu-wait 1-8-70-15-2 --stdin < pipeline.sh
 所需的每张卡都必须达标；显存或空闲率不达标、指标缺失或采样中断时，其连续达标时间会重置。
 指标缺失、GPU 不可见或被本工作区其他任务预留时，也会说明原因。
 
-CLI 规则仅本次运行生效，再次 `run` 时需要重新传入；不传 `--gpu-wait` 就不进行 GPU 等待。
-UI 的 Runtime 开关只影响之后从 UI 提交的任务。
+CLI 规则仅本次运行生效，再次 `run` 时需要重新传入；不传 `--gpu-queue` 就不进行 GPU 等待。
+网页侧栏的 GPU 队列开关只影响之后从网页提交的任务。
 用 `pyr show gpu-train` 查看本次规则和等待状态，`pyr metrics` 查看当前 GPU 指标。
-指定卡、单位和其他细节见 [GPU 等待规则](cli-guide.md#gpu-wait) 或 `pyr exec --help`。
+指定卡、单位和其他细节见 [GPU 队列规则](cli-guide.md#gpu-wait) 或 `pyr exec --help`。
 
-如果要让后续从 Web UI 提交的任务持续使用 GPU wait scheduler，运行 `pyr ui` 或 `pyr ui shell`，
-在 `Runtime -> GPU` 打开并保存 `GPU scheduling`。UI 的 `GPUs required`、空闲显存、GPU 空闲率、
-稳定时间和最长等待与 CLI 的五项规则含义一致；UI 设置持续生效，CLI 的 `--gpu-wait` 仍只对当前一次运行生效。
+如果要让后续从 Web UI 提交的任务使用 GPU 队列，运行 `pyr ui` 或 `pyr ui shell`，
+在侧栏打开 `GPU 队列`，启用并保存。UI 的 `GPUs required`、空闲显存、GPU 空闲率、
+稳定时间和最长等待与 CLI 的五项规则含义一致；UI 设置持续生效，CLI 的 `--gpu-queue` 仍只对当前一次运行生效。
 
 ## 4. 使用 `-c` 执行完整命令
 

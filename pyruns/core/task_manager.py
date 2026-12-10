@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import copy
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -31,6 +32,7 @@ from pyruns._config import (
     ENV_KEY_RUN_ATTEMPT_ID,
     ENV_KEY_RUN_INDEX,
     ERROR_LOG_FILENAME,
+    MAX_TASK_NOTES_CHARS,
     QUEUE_LOG_FILENAME,
     TASK_KIND_CONFIG,
     TASK_KIND_SHELL,
@@ -52,6 +54,7 @@ from pyruns.utils import get_logger, get_now_str
 from pyruns.utils.file_io import map_disk_reads
 from pyruns.utils.info_io import (
     MAX_RUN_HISTORY_SLOTS,
+    RECORD_NOTES_START,
     NAMESPACE_OPERATION_KEY as _NAMESPACE_OPERATION_KEY,
     _workspace_abspath,
     ensure_run_slot,
@@ -407,6 +410,7 @@ class TaskManager:
         "source_states",
         "run_environments",
         "notes",
+        "notes_revision",
         "run_index",
         "queued_at",
         "runner_host",
@@ -424,7 +428,7 @@ class TaskManager:
     _COMPACT_SUMMARY_OMIT_FIELDS = frozenset({
         "env", "cmd", "start_times", "finish_times", "pids", "pid_create_times",
         "run_statuses", "durations", "exit_codes", "source_states", "run_environments",
-        "notes", "preview_text", "search_text",
+        "notes", "notes_revision", "preview_text", "search_text",
     })
 
     @classmethod
@@ -623,6 +627,7 @@ class TaskManager:
                 "records": [],
                 "tracks": [],
                 "notes": task.get("notes", ""),
+                "notes_revision": task.get("notes_revision", ""),
                 "run_index": task.get("run_index", 0),
                 "queued_at": task.get("queued_at"),
                 "runner_host": task.get("runner_host"),
@@ -1842,6 +1847,7 @@ class TaskManager:
             "records": info.get("records", []),
             "tracks": info.get("tracks", []),
             "notes": info.get("notes", ""),
+            "notes_revision": info.get("notes_revision", ""),
             "runner_id": info.get("runner_id"),
             "runner_host": info.get("runner_host"),
             "runner_device": info.get("runner_device"),
@@ -2741,7 +2747,7 @@ class TaskManager:
                         or current.get("task_order") != info.get("task_order")
                     )
                     notes_changed = current.get("notes", "") != info.get("notes", "")
-                    for field, default in (("pinned", False), ("task_order", None), ("notes", ""), ("env", {})):
+                    for field, default in (("pinned", False), ("task_order", None), ("notes", ""), ("notes_revision", ""), ("env", {})):
                         current[field] = copy.deepcopy(info.get(field, default))
                     current["_info_signature"] = None
                     if notes_changed:
@@ -2933,6 +2939,8 @@ class TaskManager:
         expected_notes: str,
         *,
         expected_task_identity: str | None = None,
+        save_id: str | None = None,
+        expected_notes_revision: str | None = None,
     ) -> tuple[bool, str]:
         """Persist task notes and refresh derived search/preview fields."""
         with self._lock:
@@ -2943,13 +2951,40 @@ class TaskManager:
             revision = target.get("_registry_revision", 0)
             expected_identity = expected_task_identity if expected_task_identity is not None else target.get("task_identity")
 
+        # Older clients lack a per-edit ID. Identical payloads from those clients count as retries.
+        if save_id is None:
+            payload = json.dumps([expected_notes, notes]).encode("ascii")
+            save_id = "legacy:" + hashlib.sha256(payload).hexdigest()
+
         def _apply(task_info: Dict[str, Any]) -> None:
             self._guard_namespace_operation(task_info)
             self._require_task_identity(task_dir, expected_identity)
             current_notes = str(task_info.get("notes", "") or "")
-            if current_notes != expected_notes:
+            revision = task_info.get("notes_revision", "")
+            if revision == save_id:
+                return
+            if expected_notes_revision is not None and revision != expected_notes_revision:
                 raise TaskStateConflict("Task notes changed since they were loaded.")
-            task_info["notes"] = str(notes or "")
+            # A matching draft can coincide with a new SDK append. Versioned
+            # clients identify retries by save_id, so preserve both new entries.
+            if current_notes == notes and (current_notes == expected_notes or expected_notes_revision is None):
+                return
+            if current_notes == expected_notes:
+                merged = notes
+                task_info.pop(RECORD_NOTES_START, None)
+            else:
+                start = task_info.get(RECORD_NOTES_START)
+                prefix = expected_notes + ("\n\n" if expected_notes else "")
+                if (type(start) is not int or not 0 <= start <= len(expected_notes)
+                        or not current_notes.startswith(prefix + "[Run #")):
+                    raise TaskStateConflict("Task notes changed since they were loaded.")
+                suffix = current_notes[len(prefix):]
+                merged = notes + ("\n\n" if notes else "") + suffix
+                if len(merged) > MAX_TASK_NOTES_CHARS:
+                    raise ValueError(f"Shorten your draft to keep the new run notes within {MAX_TASK_NOTES_CHARS} characters.")
+                task_info[RECORD_NOTES_START] = len(notes)
+            task_info["notes"] = merged
+            task_info["notes_revision"] = save_id
 
         updated = update_task_metadata(task_dir, _apply)
         self._apply_task_metadata_update(task_name, task_dir, target, revision, updated)
@@ -6451,6 +6486,7 @@ class TaskManager:
                 "records": info.get("records", []),
                 "tracks": info.get("tracks", []),
                 "notes": info.get("notes", ""),
+                "notes_revision": info.get("notes_revision", ""),
                 "run_index": int(info.get("run_index", info.get("_run_index", task.get("run_index", 0))) or 0),
                 "runner_id": info.get("runner_id"),
                 "runner_host": info.get("runner_host"),

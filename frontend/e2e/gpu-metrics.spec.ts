@@ -16,12 +16,12 @@ test('GPU rules use free GiB and idle percent and retain fractional wait hours',
     gpu_scheduler: { enabled: false, selection_mode: 'auto', device_ids: [], respect_cuda_visible_devices: true },
   } })).toBeOK()
   await page.reload()
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
-  const panel = page.getByRole('dialog', { name: 'GPU scheduling', exact: true })
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: 'GPU Queue', exact: true })
   const panelBounds = (await panel.boundingBox())!
-  const closeBounds = (await panel.getByRole('button', { name: 'Close GPU scheduling' }).boundingBox())!
+  const closeBounds = (await panel.getByRole('button', { name: 'Close GPU Queue' }).boundingBox())!
   expect(closeBounds.x + closeBounds.width).toBeLessThanOrEqual(panelBounds.x + panelBounds.width)
-  const enabled = panel.getByRole('switch', { name: 'GPU scheduling', exact: true })
+  const enabled = panel.getByRole('switch', { name: 'Enable GPU Queue', exact: true })
   await expect(enabled).toHaveAttribute('aria-checked', 'false')
   const maximumWait = panel.getByLabel('Maximum wait', { exact: false })
   const freeMemory = panel.getByLabel('Minimum free memory', { exact: false })
@@ -101,8 +101,8 @@ test('GPU rules preserve old policies until migrated to CUDA_VISIBLE_DEVICES', a
   } })
   await expect(seeded).toBeOK()
   await page.reload()
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
-  const panel = page.getByRole('dialog', { name: 'GPU scheduling', exact: true })
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: 'GPU Queue', exact: true })
   const migration = panel.getByRole('button', { name: 'Use CUDA_VISIBLE_DEVICES' })
   const save = panel.getByRole('button', { name: 'Save', exact: true })
   const waitForSave = () => page.waitForResponse(response => response.url().includes('/api/runtime') && response.request().method() === 'PATCH')
@@ -120,9 +120,9 @@ test('GPU rules preserve old policies until migrated to CUDA_VISIBLE_DEVICES', a
   expect(legacy.gpu_scheduler).toMatchObject({
     selection_mode: 'specified', device_ids: [0], respect_cuda_visible_devices: false, min_idle_pct: 60,
   })
-  await expect(panel.getByText('GPU scheduler saved', { exact: true })).toBeVisible()
+  await expect(panel.getByText('GPU Queue settings saved', { exact: true })).toBeVisible()
 
-  await panel.getByRole('button', { name: 'Close GPU scheduling' }).click()
+  await panel.getByRole('button', { name: 'Close GPU Queue' }).click()
   await page.getByRole('button', { name: 'Runtime', exact: true }).click()
   const runtimePanel = page.getByRole('dialog', { name: 'Runtime settings' })
   const pythonTab = runtimePanel.getByRole('tab', { name: 'Python', exact: true })
@@ -140,10 +140,10 @@ test('GPU rules preserve old policies until migrated to CUDA_VISIBLE_DEVICES', a
   expect((await (await envSave).json()).global_env.CUDA_VISIBLE_DEVICES).toBe('1,0')
   await expect(runtimePanel.getByText('Workspace env saved', { exact: true })).toBeVisible()
   await runtimePanel.getByRole('button', { name: 'Close runtime panel' }).click()
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
   await expect(panel.getByText('1,0', { exact: true })).toHaveCount(0)
   await migration.click()
-  await expect(panel.getByRole('switch', { name: 'GPU scheduling' })).toBeFocused()
+  await expect(panel.getByRole('switch', { name: 'Enable GPU Queue' })).toBeFocused()
   await expect(migration).toBeHidden()
   await panel.getByLabel('GPUs required', { exact: false }).fill('2')
   await expect(panel.getByRole('button', { name: 'Specific indices', exact: true })).toHaveCount(0)
@@ -186,8 +186,8 @@ test('GPU workspace fallback preserves legacy utilization limits when runtime lo
   })
   await page.route('**/api/runtime?refresh_providers=false', route => route.fulfill({ status: 503, json: { detail: 'Runtime unavailable' } }))
   await page.goto('/?token=pyruns-e2e-access-token')
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
-  const panel = page.getByRole('dialog', { name: 'GPU scheduling', exact: true })
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: 'GPU Queue', exact: true })
   await expect(panel.getByLabel('GPUs required', { exact: false })).toHaveValue('2')
   await expect(panel.getByLabel('Minimum GPU idle', { exact: false })).toHaveValue('90')
   await expect(panel.getByLabel('Maximum wait', { exact: false })).toHaveValue('0.25')
@@ -227,9 +227,9 @@ test('unavailable GPU readings remain visible and cannot pass the scheduling pre
   await page.route('**' + runtimePath, route => route.fulfill({ json: {
     ...runtime, gpu_scheduler: { ...runtime.gpu_scheduler, enabled: true },
   } }))
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
-  const panel = page.getByRole('dialog', { name: 'GPU scheduling', exact: true })
-  const enabled = panel.getByRole('switch', { name: 'GPU scheduling', exact: true })
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: 'GPU Queue', exact: true })
+  const enabled = panel.getByRole('switch', { name: 'Enable GPU Queue', exact: true })
   await expect(enabled).toBeChecked()
   const preview = panel.getByRole('button', { name: /GPU 0 · Unknown readings GPU/ })
   await expect(preview).toContainText('Blocked')

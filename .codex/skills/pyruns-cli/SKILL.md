@@ -191,6 +191,12 @@ pyr -w train run --config configs/quick.yaml -n quick --dry-run --json
 
 `run --config ... --dry-run` reads and validates the YAML, reports expanded task candidates, and creates nothing. Dry-run is intentionally rejected for rerunning existing tasks and cannot be combined with `--detach`. Normal `run` waits for all requested tasks by default. It exits `1` if any task fails. `--detach` changes only waiting behavior. `-j/--jobs` is capped at the number of selected tasks. If a runner accepts only part of a batch, Pyruns reports exact `claimed` and `unclaimed` names and exits `1`.
 
+## Record Experiment Results From Python
+
+Run `pyr help record` for a complete Python example and the commands to start it and read its results. In Python scripts launched by a Pyruns task, use `import pyruns as pyr` and `pyr.record("Validation finished.", accuracy=0.93)`. Positional text appends to editable task Notes with the run number. Named fields and dictionaries merge into the current run's summary. Outside a managed task the call returns without saving.
+
+Use `pyr -w shell show TASK@1` to read the Notes and summary. With `--json`, read `notes` and `selected_run.record`. Use `pyr.track()` or `pyr.track_many()` for a metric series.
+
 ## Inspect And Control Tasks
 
 Use these one-shot commands after either shell or script tasks exist:

@@ -27,6 +27,7 @@ import { useTaskDetailDraftStore, useToastStore } from '@/store'
 import type { RunEnvironment, Task } from '@/types'
 import { taskStatusLabel } from '@/theme/tokens'
 import { errorMessage } from '@/utils/errors'
+import { mergeSeparateNoteChanges } from '@/utils/mergeNotes'
 import { formatElapsedDuration, formatStoredCommand, parseTaskTimestampMillis } from '@/utils/taskRuntime'
 import { summarizeGpuWait } from '@/utils/gpuWait'
 import * as api from '@/api'
@@ -145,7 +146,9 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
   const [newName, setNewName] = useState(displayName)
   const [notesDirty, setNotesDirty] = useState(false)
   const [notesSaved, setNotesSaved] = useState(false)
-  const [notesConflict, setNotesConflict] = useState(false)
+  const [notesConflict, setNotesConflict] = useState<'choose' | 'saved' | 'draft' | 'merged' | null>(null)
+  const [mergedPreview, setMergedPreview] = useState<string | null>(null)
+  const displayedNotes = notesConflict === 'merged' ? mergedPreview ?? notes : notes
   const [notesSaveError, setNotesSaveError] = useState('')
   const [envDirty, setEnvDirty] = useState(false)
   const [envConflict, setEnvConflict] = useState(false)
@@ -168,9 +171,11 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
   const previousFocusRef = useRef<HTMLElement | null>(null)
   const taskRequestSeqRef = useRef(0)
   const notesDraftRevisionRef = useRef(0)
+  const notesSaveIdRef = useRef<string | undefined>(undefined)
   const envDraftRevisionRef = useRef(0)
   const envBaseRef = useRef(copyEnv(task.env || {}))
   const notesBaseRef = useRef(task.notes || '')
+  const notesRevisionRef = useRef(task.notes_revision ?? '')
   const envTaskIdentityRef = useRef(task.task_identity)
   const notesTaskIdentityRef = useRef(task.task_identity)
   const notify = useToastStore(state => state.notify)
@@ -219,6 +224,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     }
 
     notesDraftRevisionRef.current += 1
+    notesSaveIdRef.current = undefined
     envDraftRevisionRef.current += 1
     setTab('info')
     setNotes(task.notes || '')
@@ -228,7 +234,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setRenaming(false)
     setNotesDirty(false)
     setNotesSaved(false)
-    setNotesConflict(false)
+    setNotesConflict(null)
     setNotesSaveError('')
     setEnvDirty(false)
     setEnvConflict(false)
@@ -237,6 +243,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setPendingEnvFocusId(null)
     setDiscardConfirmOpen(false)
     notesBaseRef.current = task.notes || ''
+    notesRevisionRef.current = task.notes_revision ?? ''
     envBaseRef.current = copyEnv(task.env || {})
     notesTaskIdentityRef.current = task.task_identity
     envTaskIdentityRef.current = task.task_identity
@@ -252,11 +259,12 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     }
     const incomingNotes = task.notes || ''
     notesBaseRef.current = incomingNotes
+    notesRevisionRef.current = task.notes_revision ?? ''
     notesTaskIdentityRef.current = task.task_identity
     setNotes(incomingNotes)
-    setNotesConflict(false)
+    setNotesConflict(null)
     setNotesSaveError('')
-  }, [task.name, task.notes, task.task_identity, notesDirty])
+  }, [task.name, task.notes, task.notes_revision, task.task_identity, notesDirty])
 
   useEffect(() => {
     if (envDirty || previousTaskNameRef.current !== task.name) {
@@ -365,22 +373,39 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
       && currentTaskNameRef.current === taskName && currentTaskIdentityRef.current === taskIdentity
     const draftRevision = notesDraftRevisionRef.current
     const expectedNotes = notesBaseRef.current
+    const expectedRevision = notesRevisionRef.current
     const expectedIdentity = notesTaskIdentityRef.current
+    const useSavedVersion = notesConflict === 'saved'
     setSaving(true)
     setNotesSaved(false)
     setNotesSaveError('')
     try {
-      const response = await api.updateNotes(taskName, notes, expectedNotes, expectedIdentity)
+      // If the response is lost, retry the same edit even when two run notes have identical text.
+      const saveId = notesSaveIdRef.current ??= crypto.getRandomValues(new Uint32Array(4)).join('-')
+      const savedTask = useSavedVersion
+        ? await api.getTask(taskName, true)
+        : (await api.updateNotes(taskName, displayedNotes, expectedNotes, expectedIdentity, saveId, expectedRevision)).task
       if (!requestIsCurrent()) return
-      const savedNotes = response.task?.notes ?? notes
-      notesBaseRef.current = savedNotes
-      onTaskUpdated(response.task)
-      setNotesConflict(false)
+      if (expectedIdentity && savedTask.task_identity !== expectedIdentity) {
+        setNotesConflict(null)
+        setNotesSaveError(t('This task was replaced. Your draft is safe. Close and reopen task details before editing the new task.'))
+        onRefresh()
+        return
+      }
+      const savedNotes = savedTask.notes ?? ''
+      // A newer local draft is based on the submitted text, before the server appended run notes.
+      const continuedTyping = notesDraftRevisionRef.current !== draftRevision
+      if (useSavedVersion && continuedTyping) return
+      const savedRevision = savedTask.notes_revision ?? ''
+      notesBaseRef.current = continuedTyping ? displayedNotes : savedNotes
+      notesRevisionRef.current = continuedTyping && savedRevision !== expectedRevision ? saveId : savedRevision
+      onTaskUpdated(savedTask)
+      setNotesConflict(null)
       setNotesSaveError('')
-      if (notesDraftRevisionRef.current === draftRevision) {
+      if (!continuedTyping) {
         setNotes(savedNotes)
         setNotesDirty(false)
-        setNotesSaved(true)
+        setNotesSaved(!useSavedVersion)
       }
       onRefresh()
     } catch (err) {
@@ -390,30 +415,39 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
           const latestTask = await api.getTask(taskName, true)
           if (!requestIsCurrent()) return
           if (expectedIdentity && latestTask.task_identity !== expectedIdentity) {
-            setNotesConflict(false)
+            setNotesConflict(null)
             setNotesSaveError(t('This task was replaced. Your draft is safe. Close and reopen task details before editing the new task.'))
             onRefresh()
             return
           }
-          notesBaseRef.current = latestTask.notes || ''
+          const latest = latestTask.notes || ''
+          // Keep keystrokes that arrived during the PATCH or the follow-up GET.
+          const unchangedDraft = notesDraftRevisionRef.current === draftRevision
+          setMergedPreview(unchangedDraft ? mergeSeparateNoteChanges(expectedNotes, displayedNotes, latest) : null)
+          if (unchangedDraft) setNotes(displayedNotes)
+          notesBaseRef.current = latest
+          notesRevisionRef.current = latestTask.notes_revision ?? ''
+          notesSaveIdRef.current = undefined
         } catch {
           if (!requestIsCurrent()) return
-          setNotesConflict(false)
+          setNotesConflict(null)
           setNotesSaveError(t("Newer notes exist, but their latest version could not be loaded. Your draft is safe. Retry Save Notes before replacing anything."))
           onRefresh()
           return
         }
-        setNotesConflict(true)
+        setNotesConflict('choose')
         setNotesSaveError('')
         onRefresh()
         return
       }
       const message = errorMessage(err)
-      setNotesSaveError(t('Could not save notes. Your draft is safe. {{message}}', { message }))
+      setNotesSaveError(useSavedVersion
+        ? t('Could not load saved notes. Your draft is safe. {{message}}', { message })
+        : t('Could not save notes. Your draft is safe. {{message}}', { message }))
     } finally {
       if (requestId === taskRequestSeqRef.current) setSaving(false)
     }
-  }, [task.name, task.task_identity, notes, onTaskUpdated, onRefresh])
+  }, [task.name, task.task_identity, displayedNotes, notesConflict, onTaskUpdated, onRefresh])
 
   const handleSaveEnv = useCallback(async () => {
     const validationMessage = getEnvValidationMessage(envPairs)
@@ -575,9 +609,14 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
       : envDirty
         ? t("Save environment variables")
         : t("No environment changes to save"))
-  const notesFeedback = notesConflict
-    ? t("Another editor saved newer notes. Your draft is unchanged.")
-    : notesSaveError
+  const notesActionLabel = notesConflict === 'saved' ? t('Discard draft and use saved version')
+    : notesConflict === 'merged' ? t('Save combined notes')
+    : notesConflict === 'draft' ? t('Replace saved notes with draft')
+    : notesConflict === 'choose' ? t('Choose a version') : t('Save Notes')
+  function chooseNoteVersion(version: 'saved' | 'draft' | 'merged') {
+    notesSaveIdRef.current = undefined
+    setNotesConflict(version)
+  }
   const renameDirty = renaming && newName.trim() !== '' && newName.trim() !== task.name
   const hasUnsavedChanges = notesDirty || envDirty || renameDirty
 
@@ -823,13 +862,42 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
           {tab === 'config' && <ConfigTab task={task} />}
           {tab === 'notes' && (
             <div className="flex min-h-full flex-col gap-3">
+              {notesConflict && (
+                <fieldset className="space-y-2">
+                  <legend className="mb-2 text-sm font-medium text-txt-primary">{t('Resolve note changes')}</legend>
+                  <p role="status" className="text-xs text-txt-secondary">{t('Another editor saved changes. Choose a version or edit your draft to merge.')}</p>
+                  <label className="flex cursor-pointer items-center gap-2 text-sm text-txt-primary">
+                    <input type="radio" name="note-version" checked={notesConflict === 'saved'} disabled={saving}
+                      onChange={() => chooseNoteVersion('saved')} />
+                    {t('Saved version')}
+                  </label>
+                  <pre className="max-h-40 select-text overflow-auto whitespace-pre-wrap break-words border-l-2 border-border pl-4 font-sans text-sm text-txt-secondary">{notesBaseRef.current || t('(empty)')}</pre>
+                  <label className="flex cursor-pointer items-center gap-2 pt-2 text-sm text-txt-primary">
+                    <input type="radio" name="note-version" checked={notesConflict === 'draft'} disabled={saving}
+                      onChange={() => chooseNoteVersion('draft')} />
+                    {t('My draft')}
+                  </label>
+                  {mergedPreview !== null && (
+                    <label className="flex cursor-pointer items-center gap-2 text-sm text-txt-primary">
+                      <input type="radio" name="note-version" checked={notesConflict === 'merged'} disabled={saving}
+                        onChange={() => chooseNoteVersion('merged')} />
+                      {t('Combine separate edits')}
+                    </label>
+                  )}
+                </fieldset>
+              )}
               <label htmlFor="task-notes" className="sr-only">{t("Notes")}</label>
               <textarea
                 id="task-notes"
-                value={notes}
+                value={displayedNotes}
                 onChange={event => {
                   notesDraftRevisionRef.current += 1
+                  notesSaveIdRef.current = undefined
                   setNotes(event.target.value)
+                  if (notesConflict) {
+                    setMergedPreview(null)
+                    setNotesConflict('draft')
+                  }
                   setNotesDirty(true)
                   setNotesSaved(false)
                 }}
@@ -837,28 +905,20 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                 aria-label={t("Task notes")}
                 className="min-h-[220px] flex-1 resize-y rounded-lg border border-border-subtle bg-surface-base p-4 text-sm leading-relaxed text-txt-primary placeholder:text-txt-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
               />
-              {notesFeedback && (
-                <div
-                  role="alert"
-                  className={clsx(
-                    'rounded-md border px-3 py-2 text-xs',
-                    notesConflict
-                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
-                  )}
-                >
-                  {notesFeedback}
+              {notesSaveError && (
+                <div role="alert" className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                  {notesSaveError}
                 </div>
               )}
               <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle bg-surface-raised py-3">
-                <span role="status" className="text-xs text-txt-secondary">{notesFeedback ? '' : notesDirty ? t("Unsaved changes") : notesSaved ? t("Saved") : ''}</span>
+                <span role="status" className="text-xs text-txt-secondary">{notesSaveError || notesConflict ? '' : notesDirty ? t("Unsaved changes") : notesSaved ? t("Saved") : ''}</span>
                 <ActionButton
                   onClick={() => void handleSaveNotes()}
-                  disabled={saving || !notesDirty}
+                  disabled={saving || !notesDirty || notesConflict === 'choose'}
                   variant="primary"
-                  icon={saving ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                  icon={saving ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : notesConflict === 'saved' ? <Check className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
                 >
-                  {saving ? t("Saving...") : notesConflict ? t("Replace Notes") : t("Save Notes")}
+                  {saving ? (notesConflict === 'saved' ? t('Loading...') : t('Saving...')) : notesActionLabel}
                 </ActionButton>
               </div>
             </div>

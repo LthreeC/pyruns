@@ -371,13 +371,73 @@ class TestAddMonitor:
         for idx in range(8):
             assert row[f"k{idx}"] == idx
 
-    def test_type_error_on_invalid_data(self):
-        """record(non_dict) should raise TypeError."""
+    def test_record_print_style_values(self, tmp_path, monkeypatch):
         import pyruns
-        with pytest.raises(TypeError):
-            pyruns.record("not a dict")
-        with pytest.raises(TypeError):
-            pyruns.record(42)
+        from pyruns.utils.info_io import load_task_metadata
+
+        task = self._make_task_dir(tmp_path)
+        monkeypatch.setenv(pyruns.ENV_KEY_METRIC_TASK_DIR, task)
+        monkeypatch.setenv(pyruns.ENV_KEY_RUN_INDEX, "1")
+        pyruns.record(42)
+        pyruns.record("epoch", 3, "loss", 0.125, loss=0.125)
+        pyruns.record("details", {"ok": False}, None, [2, 4])
+        pyruns.record(data={"score": 1}, score=2)
+        info = load_task_metadata(task, raise_error=True)
+        assert info["notes"].split("\n\n") == [
+            "[Run #1]\n42", "[Run #1]\nepoch 3 loss 0.125", "[Run #1]\ndetails {'ok': False} None [2, 4]",
+        ]
+        assert info["records"] == [{"loss": 0.125, "score": 2}]
+
+    def test_record_formatting_failure_keeps_summary_and_prior_notes(self, tmp_path, monkeypatch):
+        import pyruns
+        from pyruns.utils.info_io import load_task_metadata
+
+        class Unprintable:
+            def __str__(self):
+                raise ValueError("cannot format this value")
+
+        task = self._make_task_dir(tmp_path)
+        monkeypatch.setenv(pyruns.ENV_KEY_METRIC_TASK_DIR, task)
+        monkeypatch.setenv(pyruns.ENV_KEY_RUN_INDEX, "1")
+        pyruns.record("original")
+        pyruns.record("bad", Unprintable(), score=1)
+        monkeypatch.setattr(pyruns, "MAX_TASK_NOTES_CHARS", 3)
+        pyruns.record("ab", "c", score=2)
+        info = load_task_metadata(task, raise_error=True)
+        assert info["notes"] == "[Run #1]\noriginal"
+        assert info["records"] == [{"score": 2}]
+
+    def test_record_text_appends_once_across_retries_and_keeps_manual_edits(self, tmp_path, monkeypatch):
+        import pyruns
+        from pyruns.utils.info_io import load_task_metadata, update_task_metadata
+
+        task = self._make_task_dir(tmp_path)
+        monkeypatch.setenv(pyruns.ENV_KEY_CONFIG, os.path.join(task, "config.yaml"))
+        update_task_metadata(task, lambda info: info.update(notes="handwritten"))
+        original = pyruns.update_task_info
+        attempts = 0
+
+        def uncertain_commit(*args, **kwargs):
+            nonlocal attempts
+            result = original(*args, **kwargs)
+            attempts += 1
+            if attempts == 1:
+                def newer_edit(info):
+                    info["notes"] += " [edited]"
+                    info["records"][0]["score"] = 2
+
+                update_task_metadata(task, newer_edit)
+                raise OSError("acknowledgement lost")
+            return result
+
+        monkeypatch.setattr(pyruns, "update_task_info", uncertain_commit)
+        pyruns.record("first\nline", score=1)
+        monkeypatch.setenv(pyruns.ENV_KEY_RUN_INDEX, "2")
+        pyruns.record("first\nline", label="validation")
+        pyruns.record(note="ordinary summary field")
+        info = load_task_metadata(task, raise_error=True)
+        assert info["notes"] == "handwritten\n\n[Run #1]\nfirst\nline [edited]\n\n[Run #2]\nfirst\nline"
+        assert info["records"] == [{"score": 2}, {"label": "validation", "note": "ordinary summary field"}]
 
     def test_silent_outside_pyr(self, monkeypatch):
         """record should silently return when PYRUNS_CONFIG is not set."""

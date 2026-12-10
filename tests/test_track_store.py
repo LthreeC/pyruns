@@ -63,6 +63,27 @@ def test_inline_migration_and_append_preserve_exact_history(task, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("initial", [0, 2, 4], ids=["inline", "migration", "sqlite"])
+def test_local_sdk_retry_after_publication_appends_batch_only_once(task, monkeypatch, initial):
+    pyruns.track_many({"step": index} for index in range(initial))
+    original = info_io.append_task_track_payloads
+    calls = 0
+
+    def lose_first_confirmation(*args, **kwargs):
+        nonlocal calls
+        original(*args, **kwargs)
+        calls += 1
+        if calls == 1:
+            # A different producer can publish between the commit and its retry.
+            original(str(task), ('{"step":99}',), run_index=1)
+            raise OSError("publication confirmation lost")
+
+    monkeypatch.setattr(info_io, "append_task_track_payloads", lose_first_confirmation)
+    pyruns.track_many([{"step": 10}, {"step": 11}])
+    assert calls == 2
+    assert load_task_info(str(task))["tracks"] == [{"step": [*range(initial), 10, 11, 99]}]
+
+
 def test_track_many_snapshots_input_before_retrying(task, monkeypatch):
     original = info_io.append_task_track_payloads
     point = {"loss": [0]}
@@ -142,6 +163,23 @@ def test_recovering_one_producer_does_not_overwrite_a_newer_producers_record(tas
     assert load_task_info(str(task), raise_error=True)["records"] == [{"phase": "end", "seed": 7}]
 
 
+def test_replayed_notes_preserve_edits_and_later_fields_when_full(task, tmp_path, monkeypatch):
+    monkeypatch.setattr(info_io, "MAX_TASK_NOTES_CHARS", 32)
+    update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"], notes="manual"))
+    spool = MetricSpool.create(str(tmp_path), str(task), 1, "attempt")
+    append_metric_event(spool.path, record={"score": 1}, note="first")
+    replay_metric_journal(spool.path)
+    assert load_task_metadata(str(task))["notes"] == "manual\n\n[Run #1]\nfirst"
+    update_task_metadata(str(task), lambda info: info.update(notes="edited"))
+    append_metric_event(spool.path, record={"score": 2}, note="second")
+    append_metric_event(spool.path, record={"score": 3}, note="too long to fit")
+    replay_metric_journal(spool.path)
+    replay_metric_journal(spool.path)
+    info = load_task_metadata(str(task))
+    assert info["notes"] == "edited\n\n[Run #1]\nsecond"
+    assert info["records"] == [{"score": 3}]
+
+
 @pytest.mark.parametrize("invalid", ["item", "key", "nan", "bytes", "count", "iterator"])
 def test_track_many_rejects_the_entire_invalid_batch(task, monkeypatch, capsys, invalid):
     externalize(task)
@@ -178,6 +216,15 @@ def test_track_many_skips_empty_batches_and_untracked_iterators(task, monkeypatc
         yield {}
 
     pyruns.track_many(unused())
+
+
+def test_record_repeated_summary_does_not_publish_and_preserves_json_types(task, monkeypatch):
+    pyruns.record(score=1, label="validation")
+    with monkeypatch.context() as patch:
+        patch.setattr(info_io.RevisionFile, "_publish", lambda *a: pytest.fail("unchanged summary was rewritten"))
+        pyruns.record(score=1)
+    pyruns.record(score=True)
+    assert load_task_metadata(str(task))["records"][0]["score"] is True
 
 
 def test_record_and_lifecycle_updates_do_not_read_external_history(task, monkeypatch):
@@ -768,7 +815,7 @@ def test_queued_placeholder_trimming_keeps_external_curve_only_run(task):
 def test_failed_append_to_new_slot_can_resume_without_losing_existing_runs(task, monkeypatch):
     externalize(task)
     with monkeypatch.context() as patch:
-        patch.setattr(track_store, "append_points", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("full")))
+        patch.setattr(track_store, "append_points", lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("full")))
         with pytest.raises(sqlite3.OperationalError):
             append_task_track(str(task), {"loss": 10}, run_index=2)
     # Reserving a slot precedes the append, so a failed first write can leave

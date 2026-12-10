@@ -16,8 +16,10 @@ from ._config import (
     CONFIG_DEFAULT_FILENAME,
     ENV_KEY_CONFIG,
     ENV_KEY_METRIC_SPOOL,
+    ENV_KEY_METRIC_TASK_DIR,
     ENV_KEY_RUN_ATTEMPT_ID,
     ENV_KEY_RUN_INDEX,
+    MAX_TASK_NOTES_CHARS,
     RECORDS_KEY,
     ROOT_DIR,
     TRACKS_KEY,
@@ -110,7 +112,7 @@ def _write_metrics(
 def _write_metrics(
     operation: str,
     task_dir: str,
-    apply_update: Callable[[Dict[str, Any], int], None],
+    apply_update: Callable[[Dict[str, Any], int], bool],
 ) -> None: ...
 
 
@@ -126,40 +128,53 @@ def _write_metrics(
 def _write_metrics(
     operation: str,
     task_dir: str,
-    apply_update: Callable[[Dict[str, Any], int], None] | None = None,
+    apply_update: Callable[[Dict[str, Any], int], bool] | None = None,
     *,
     track_data: Dict[str, Any] | None = None,
     track_payloads: tuple[str, ...] | None = None,
 ) -> None:
     """Persist metrics with bounded I/O retries and best-effort diagnostics."""
     max_attempts = 5
+    receipt = None
     for attempt in range(1, max_attempts + 1):
         try:
+            from .utils.info_io import next_metric_position
+
+            if receipt is None:
+                receipt = next_metric_position()
             run_index = _get_env_run_index()
             attempt_id = str(os.environ.get(ENV_KEY_RUN_ATTEMPT_ID, "") or "").strip()
             if track_data is not None:
                 from .utils.info_io import append_task_track
 
-                append_task_track(task_dir, track_data, run_index=run_index, expected_attempt_id=attempt_id)
+                append_task_track(
+                    task_dir, track_data, run_index=run_index, expected_attempt_id=attempt_id, receipt=receipt,
+                )
                 return
 
             if track_payloads is not None:
                 from .utils.info_io import append_task_track_payloads
 
-                append_task_track_payloads(task_dir, track_payloads, run_index=run_index, expected_attempt_id=attempt_id)
+                append_task_track_payloads(
+                    task_dir, track_payloads, run_index=run_index, expected_attempt_id=attempt_id, receipt=receipt,
+                )
                 return
 
             assert apply_update is not None, "record updates require a callback"
 
             def _apply(
                 info: Dict[str, Any], run_index: int | None = run_index, attempt_id: str = attempt_id,
+                receipt: tuple[str, int] = receipt,
             ) -> None:
-                from .utils.info_io import guard_task_metric_write
+                from .utils.info_io import guard_task_metric_write, metric_position_applied, remember_metric_position
 
                 guard_task_metric_write(info, run_index=run_index, expected_attempt_id=attempt_id)
+                if metric_position_applied(info, receipt):
+                    return
                 target = run_index if run_index is not None else max(1, _lazy_export("run_slot_count")(info))
                 slot = _lazy_export("ensure_run_slot")(info, target)
-                apply_update(info, slot)
+                if apply_update(info, slot):
+                    remember_metric_position(info, receipt)
 
             _lazy_export("update_task_info")(task_dir, _apply, include_tracks=False)
             return
@@ -332,9 +347,10 @@ def _get_env_run_index() -> Optional[int]:
 
 def _stage_run_metrics(
     operation: str,
-    config_path: str,
+    task_dir: str,
     *,
     record_data: Dict[str, Any] | None = None,
+    note: str | None = None,
     track_data: Dict[str, Any] | None = None,
     track_payloads: tuple[str, ...] = (),
 ) -> bool:
@@ -348,9 +364,9 @@ def _stage_run_metrics(
         from .utils.metric_spool import stage_metric_event
         from .utils.track_store import encode_values
 
-        directory, task_dir, run_index, attempt_id = json.loads(address)
+        directory, spool_task_dir, run_index, attempt_id = json.loads(address)
         if (
-            os.path.abspath(os.path.dirname(config_path)) != task_dir
+            os.path.abspath(task_dir) != spool_task_dir
             or _get_env_run_index() != run_index
             or os.environ.get(ENV_KEY_RUN_ATTEMPT_ID) != attempt_id
         ):
@@ -358,41 +374,93 @@ def _stage_run_metrics(
         if track_data is not None:
             track_payloads = (encode_values(track_data),)
         stage_metric_event(
-            directory, task_dir, run_index, attempt_id, record=record_data, tracks=track_payloads,
+            directory, spool_task_dir, run_index, attempt_id, record=record_data, tracks=track_payloads, note=note,
         )
     except Exception as error:
         _warn_metric_write_failure(operation, error)
     return True
 
 
-def record(data: Optional[Dict[str, Any]] = None, **kwargs) -> None:
-    """Append or merge record data into the current task's ``records`` slot."""
-    if data is not None and not isinstance(data, dict):
-        raise TypeError("record expects a dict or keyword arguments")
+def _metric_task_dir() -> str | None:
+    # Older config runners provide only the payload path.
+    return os.environ.get(ENV_KEY_METRIC_TASK_DIR) or get_task_dir()
 
-    pyr_config = os.environ.get(ENV_KEY_CONFIG)
-    if not pyr_config:
+
+def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
+    """Record notes and summary fields from Python code running in a Pyruns task.
+
+    Example Python file (example.py):
+
+        import pyruns as pyr
+        pyr.record("Validation finished.")
+        pyr.record({"split": "validation"}, accuracy=0.91)
+        correct, total = 3, 4
+        pyr.record("Correct:", correct, "of", total, accuracy=correct / total)
+
+    Like print(), message arguments are converted with str() and separated by
+    spaces. Each call with a nonempty message appends one [Run #N] paragraph
+    to editable Notes. The last call writes "Correct: 3 of 4". Keyword fields
+    and a single positional dictionary update this run's summary. The example
+    leaves accuracy=0.75 and split="validation".
+    Saving a draft in the web UI preserves run notes appended while it was open.
+
+    Outside a Pyruns task, record() returns without saving. Use track() or
+    track_many() for a series of measurements over time.
+    """
+    task_dir = _metric_task_dir()
+    if not task_dir:
         return
 
-    update_data: Dict[str, Any] = {}
-    if data:
-        update_data.update(data)
-    update_data.update(kwargs)
-    if not update_data:
+    note = None
+    update_data = kwargs
+    if isinstance(data, dict) and not values:
+        update_data = {**data, **kwargs}
+    elif data is not None or values:
+        try:
+            parts = []
+            remaining = MAX_TASK_NOTES_CHARS
+            for value in (data, *values):
+                part = str(value)
+                remaining -= len(part) + (1 if parts else 0)
+                if remaining < 0:
+                    raise ValueError(f"Notes exceed {MAX_TASK_NOTES_CHARS} characters")
+                parts.append(part)
+            note = " ".join(parts) or None
+        except Exception as error:
+            _warn_metric_write_failure("record(text)", error)
+    if not update_data and note is None:
         return
-    if _stage_run_metrics("record", pyr_config, record_data=update_data):
+    if _stage_run_metrics("record", task_dir, record_data=update_data, note=note):
         return
 
-    def _apply_record(info: Dict[str, Any], slot: int) -> None:
-        info[RECORDS_KEY][slot].update(update_data)
+    def _apply_record(info: Dict[str, Any], slot: int) -> bool:
+        fields = info[RECORDS_KEY][slot]
+        if note is None and update_data.keys() <= fields.keys():
+            import json
 
-    _write_metrics("record", os.path.dirname(pyr_config), _apply_record)
+            # Compare the stored representation: Python considers True, 1 and 1.0 equal.
+            previous = {key: fields[key] for key in update_data}
+            if json.dumps(previous) == json.dumps(update_data, allow_nan=False):
+                return False
+        fields.update(update_data)
+        if note is not None:
+            from .utils.info_io import append_record_note
+
+            append_record_note(info, slot + 1, note)
+        return True
+
+    _write_metrics("record", task_dir, _apply_record)
 
 
 def track(key: Optional[str] = None, value: Any = None, **kwargs) -> None:
-    """Append time-series track data into the current task's ``tracks`` slot."""
-    pyr_config = os.environ.get(ENV_KEY_CONFIG)
-    if not pyr_config:
+    """Append an observation to the current run, e.g. track(step=1, loss=0.4).
+
+    Each key has its own sequence. For a sparse validation metric, pass both
+    val_step and val_loss whenever validating. Use track_many() for batches.
+    Read a run's series in selected_run.track from `pyr show TASK@1 --json`.
+    """
+    task_dir = _metric_task_dir()
+    if not task_dir:
         return
 
     update_data = {}
@@ -401,16 +469,16 @@ def track(key: Optional[str] = None, value: Any = None, **kwargs) -> None:
     update_data.update(kwargs)
     if not update_data:
         return
-    if _stage_run_metrics("track", pyr_config, track_data=update_data):
+    if _stage_run_metrics("track", task_dir, track_data=update_data):
         return
 
-    _write_metrics("track", os.path.dirname(pyr_config), track_data=update_data)
+    _write_metrics("track", task_dir, track_data=update_data)
 
 
 def track_many(points: Iterable[Dict[str, Any]]) -> None:
     """Append up to 1,024 points, persisting the complete batch before returning."""
-    pyr_config = os.environ.get(ENV_KEY_CONFIG)
-    if not pyr_config:
+    task_dir = _metric_task_dir()
+    if not task_dir:
         return
     try:
         from .utils.track_store import encode_batch
@@ -419,8 +487,8 @@ def track_many(points: Iterable[Dict[str, Any]]) -> None:
     except Exception as error:
         _warn_metric_write_failure("track_many", error)
         return
-    if payloads and not _stage_run_metrics("track_many", pyr_config, track_payloads=payloads):
-        _write_metrics("track_many", os.path.dirname(pyr_config), track_payloads=payloads)
+    if payloads and not _stage_run_metrics("track_many", task_dir, track_payloads=payloads):
+        _write_metrics("track_many", task_dir, track_payloads=payloads)
 
 
 def get_task_dir() -> Optional[str]:

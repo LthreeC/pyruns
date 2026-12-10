@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, Optional
 from pyruns._config import (
     DEFAULT_ROOT_NAME,
     ERROR_LOG_FILENAME,
+    MAX_TASK_NOTES_CHARS,
     QUEUE_LOG_FILENAME,
     RUN_LOGS_DIR,
     SCRIPT_INFO_FILENAME,
@@ -124,6 +125,50 @@ def guard_task_metric_write(
         raise RuntimeError(f"task directory is being prepared for {kind}")
     if expected_attempt_id and (run_index is None or read_run_attempt_id(info, run_index) != expected_attempt_id):
         raise RuntimeError("task run identity changed; SDK data belongs to a different execution")
+
+
+_metric_producer = threading.local()
+
+
+def next_metric_position() -> tuple[str, int]:
+    """Give each direct writer an ordered receipt, including after fork."""
+    from uuid import uuid4
+
+    pid = os.getpid()
+    if getattr(_metric_producer, "pid", None) != pid:
+        _metric_producer.pid = pid
+        _metric_producer.writer = uuid4().hex
+        _metric_producer.position = 0
+    _metric_producer.position += 1
+    return _metric_producer.writer, _metric_producer.position
+
+
+def metric_position_applied(info: dict, receipt: tuple[str, int]) -> bool:
+    writer, position = receipt
+    positions = info.get("_metric_positions", info.get("_record_note_positions", {}))
+    return position <= positions.get(writer, 0)
+
+
+def remember_metric_position(info: dict, receipt: tuple[str, int]) -> None:
+    writer, position = receipt
+    positions = info.setdefault("_metric_positions", info.pop("_record_note_positions", {}))
+    positions[writer] = position
+
+
+RECORD_NOTES_START = "_record_notes_start"
+
+
+def append_record_note(info: dict, run: int, text: str) -> None:
+    notes = info.get("notes") or ""
+    entry = ("\n\n" if notes else "") + f"[Run #{run}]\n" + text
+    if len(notes) + len(entry) <= MAX_TASK_NOTES_CHARS:
+        # The suffix from this offset contains only appends since the last manual edit.
+        info.setdefault(RECORD_NOTES_START, len(notes))
+        info["notes"] = notes + entry
+    else:
+        from pyruns import _warn_metric_write_failure
+
+        _warn_metric_write_failure("record(text)", ValueError(f"Notes exceed {MAX_TASK_NOTES_CHARS} characters"))
 
 
 def _replace_with_retry(src: str, dst: str, move: Callable[[str, str], None] | None = None) -> None:
@@ -768,12 +813,13 @@ def update_task_metadata(
 
 def append_task_track(
     task_dir: str, data: Dict[str, Any], *, run_index: int | None = None, expected_attempt_id: str = "",
+    receipt: tuple[str, int] | None = None,
 ) -> None:
     """Persist one SDK track update without rewriting a large history."""
     from pyruns.utils.track_store import encode_values
 
     append_task_track_payloads(
-        task_dir, (encode_values(data),), run_index=run_index, expected_attempt_id=expected_attempt_id,
+        task_dir, (encode_values(data),), run_index=run_index, expected_attempt_id=expected_attempt_id, receipt=receipt,
     )
 
 
@@ -784,6 +830,7 @@ def append_task_track_payloads(
     run_index: int | None = None,
     expected_attempt_id: str = "",
     operation_ids: tuple[str, ...] | None = None,
+    receipt: tuple[str, int] | None = None,
 ) -> None:
     """Append to the current history, allowing the initial migration to race safely."""
     from pyruns.utils.track_store import TRACK_STORE_KEY, MissingTrackGeneration, append_points
@@ -797,12 +844,17 @@ def append_task_track_payloads(
     for attempt in range(_READ_RETRY_COUNT):
         info = load_task_metadata(task_dir, raise_error=True)
         guard_task_metric_write(info, run_index=run_index, expected_attempt_id=expected_attempt_id)
+        if receipt is not None and metric_position_applied(info, receipt):
+            return  # Already included inline, possibly in a snapshot now held in SQLite.
         target = run_index if run_index is not None else max(1, run_slot_count(info))
         descriptor = info.get(TRACK_STORE_KEY)
         if descriptor is None or target > min(run_slot_count(info), int(descriptor.get("max_run_index", 0))):
             def change(current: Dict[str, Any]) -> None:
                 nonlocal target, descriptor
                 guard_task_metric_write(current, run_index=run_index, expected_attempt_id=expected_attempt_id)
+                if receipt is not None and metric_position_applied(current, receipt):
+                    descriptor = None  # This metadata revision already includes the entire batch.
+                    return
                 target = run_index if run_index is not None else max(1, run_slot_count(current))
                 slot = ensure_run_slot(current, target)
                 descriptor = current.get(TRACK_STORE_KEY)
@@ -816,6 +868,8 @@ def append_task_track_payloads(
                 for payload in payloads:
                     for key, value in json.loads(payload).items():
                         current["tracks"][slot].setdefault(key, []).append(value)
+                if receipt is not None:
+                    remember_metric_position(current, receipt)
 
             if operation_ids is None:
                 update_task_metadata(task_dir, change)
@@ -824,11 +878,12 @@ def append_task_track_payloads(
                 descriptor = updated[TRACK_STORE_KEY]
         if descriptor is None:
             return  # Appended inline, or included in the first external snapshot.
+        point_ids = operation_ids
+        if receipt is not None:
+            writer, position = receipt
+            point_ids = tuple(f"{writer}:{position}:{index}" for index in range(len(payloads)))
         try:
-            if operation_ids is None:
-                append_points(task_dir, descriptor, target, payloads)
-            else:
-                append_points(task_dir, descriptor, target, payloads, operation_ids=operation_ids)
+            append_points(task_dir, descriptor, target, payloads, operation_ids=point_ids)
             return
         except MissingTrackGeneration:
             if attempt == _READ_RETRY_COUNT - 1:

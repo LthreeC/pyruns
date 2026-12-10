@@ -1115,7 +1115,7 @@ test('runtime GPU preview cancels hidden requests and recovers from timeout', as
   } }))
   await page.goto('/manager?token=pyruns-e2e-access-token')
   await page.getByRole('button', { name: 'Runtime', exact: true }).click()
-  const panel = page.getByRole('dialog', { name: 'GPU scheduling', exact: true })
+  const panel = page.getByRole('dialog', { name: 'GPU Queue', exact: true })
   // Rule validation may remain visible after the preview request recovers.
   const previewAlert = panel.getByRole('alert').filter({
     has: page.getByRole('button', { name: 'Retry', exact: true }),
@@ -1124,11 +1124,11 @@ test('runtime GPU preview cancels hidden requests and recovers from timeout', as
     gpuPreviewTest: { requests: number; aborts: number; stall: boolean }
   }).gpuPreviewTest)
   expect((await previewState()).requests).toBe(0)
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
   await expect.poll(async () => (await previewState()).requests).toBe(1)
   await page.getByRole('button', { name: 'Runtime', exact: true }).click()
   await expect.poll(async () => (await previewState()).aborts).toBe(1)
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
   await expect.poll(async () => (await previewState()).requests).toBe(2)
   await page.clock.fastForward(10_001)
   await expect(previewAlert).toContainText('GPU preview timed out.')
@@ -2230,9 +2230,12 @@ test('task detail conflicts and session recovery preserve local drafts', async (
     },
   }))
   await page.route('**/api/tasks/alpha?*', route => route.fulfill({ json: taskPayload() }))
-  const writes: { notes: string; expected_notes: string }[] = []
+  const writes: { notes: string; expected_notes: string; save_id: string }[] = []
+  let finishMergedSave!: () => void
+  const mergedSave = new Promise<void>(resolve => { finishMergedSave = resolve })
+  const runNote = '\n\n[Run #1]\nValidation finished.'
   await page.route('**/api/tasks/alpha/notes?*', async route => {
-    const payload = route.request().postDataJSON() as { notes: string; expected_notes: string }
+    const payload = route.request().postDataJSON() as typeof writes[number]
     writes.push(payload)
     if (writes.length === 1) {
       latestNotes = 'newer remote notes'
@@ -2241,6 +2244,12 @@ test('task detail conflicts and session recovery preserve local drafts', async (
         contentType: 'application/json',
         body: JSON.stringify({ detail: 'Task notes changed since they were loaded.' }),
       })
+    }
+    if (writes.length >= 3) {
+      if (writes.length === 3) await mergedSave
+      latestNotes = payload.notes + runNote
+      if (writes.length === 5) return route.abort('failed')
+      return route.fulfill({ json: { ok: true, task: taskPayload() } })
     }
     latestNotes = payload.notes
     const savedTask = taskPayload()
@@ -2282,20 +2291,43 @@ test('task detail conflicts and session recovery preserve local drafts', async (
   await notes.fill('local draft')
   await page.getByRole('button', { name: 'Save Notes' }).click()
 
-  const conflictAlert = page.getByText('Another editor saved newer notes. Your draft is unchanged.')
+  const conflictAlert = page.getByText('Another editor saved changes. Choose a version or edit your draft to merge.')
   await expect(conflictAlert).toBeVisible()
+  await expect(page.getByRole('radio', { name: 'Combine separate edits' })).toHaveCount(0)
   await expect(notes).toHaveValue('local draft')
-  await expect(page.getByRole('button', { name: 'Replace Notes' })).toBeVisible()
-  expect(writes).toEqual([{ notes: 'local draft', expected_notes: '' }])
+  await expect(page.getByText('newer remote notes', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Choose a version' })).toBeDisabled()
+  await page.getByRole('radio', { name: 'Saved version' }).check()
+  await expect(notes).toHaveValue('local draft')
+  await notes.fill('newer remote notes + local observation')
+  await expect(page.getByRole('radio', { name: 'My draft' })).toBeChecked()
+  expect(writes).toMatchObject([{ notes: 'local draft', expected_notes: '', save_id: expect.any(String) }])
 
-  await page.getByRole('button', { name: 'Replace Notes' }).click()
+  await page.getByRole('button', { name: 'Replace saved notes with draft' }).click()
   await expect(page.getByRole('button', { name: 'Save Notes' })).toBeVisible()
   await expect(conflictAlert).toBeHidden()
   await expect(notes).toHaveValue('newer remote notes')
-  expect(writes).toEqual([
+  expect(writes).toMatchObject([
     { notes: 'local draft', expected_notes: '' },
-    { notes: 'local draft', expected_notes: 'newer remote notes' },
+    { notes: 'newer remote notes + local observation', expected_notes: 'newer remote notes' },
   ])
+
+  await notes.fill('first edit')
+  await page.getByRole('button', { name: 'Save Notes' }).click()
+  await expect.poll(() => writes.length).toBe(3)
+  await notes.fill('continued typing')
+  finishMergedSave()
+  await page.getByRole('button', { name: 'Save Notes' }).click()
+  await expect(notes).toHaveValue('continued typing' + runNote)
+  expect(writes[3]).toMatchObject({ notes: 'continued typing', expected_notes: 'first edit' })
+  expect(new Set(writes.map(write => write.save_id)).size).toBe(4)
+
+  await notes.fill('retry this edit')
+  await page.getByRole('button', { name: 'Save Notes' }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Could not save notes' })).toBeVisible()
+  await page.getByRole('button', { name: 'Save Notes' }).click()
+  await expect(notes).toHaveValue('retry this edit' + runNote)
+  expect(writes[5]).toEqual(writes[4])
 
   await page.getByRole('tab', { name: 'Env' }).click()
   await page.getByRole('button', { name: 'Add environment variable' }).click()
@@ -2336,7 +2368,7 @@ test('task detail conflicts and session recovery preserve local drafts', async (
     .evaluate(panel => panel.contains(document.activeElement))).toBe(true)
 })
 
-test('task detail only offers replacement after loading the newer value', async ({ page }) => {
+test('task detail only offers conflict choices after loading the newer value', async ({ page }) => {
   let latestNotes = ''
   let latestEnv: Record<string, string> = {}
   let failNextDetailRead = false
@@ -2416,13 +2448,25 @@ test('task detail only offers replacement after loading the newer value', async 
     'Newer notes exist, but their latest version could not be loaded. Your draft is safe. Retry Save Notes before replacing anything.',
   )).toBeVisible()
   await expect(notes).toHaveValue('local draft')
-  await expect(page.getByRole('button', { name: 'Replace Notes' })).toHaveCount(0)
+  await expect(page.getByRole('radio', { name: 'Saved version' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Save Notes' })).toBeVisible()
   await expect(page.getByText('Could not load newer notes', { exact: true })).toHaveCount(0)
 
   await page.getByRole('button', { name: 'Save Notes' }).click()
-  await expect(page.getByText('Another editor saved newer notes. Your draft is unchanged.')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Replace Notes' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Choose a version' })).toBeDisabled()
+  await page.getByRole('radio', { name: 'My draft' }).check()
+  await expect(page.getByRole('button', { name: 'Replace saved notes with draft' })).toBeEnabled()
+  await page.getByRole('radio', { name: 'Saved version' }).check()
+  latestNotes = 'another update after the comparison opened'
+  failNextDetailRead = true
+  const useSaved = page.getByRole('button', { name: 'Discard draft and use saved version' })
+  await useSaved.click()
+  await expect(page.getByRole('alert')).toContainText('Could not load saved notes')
+  await expect(notes).toHaveValue('local draft')
+  await useSaved.click()
+  await expect(notes).toHaveValue(latestNotes)
+  await expect(page.getByRole('button', { name: 'Save Notes' })).toBeDisabled()
+  expect(notesWrites).toBe(2)
 
   await page.getByRole('tab', { name: 'Env' }).click()
   await page.getByRole('button', { name: 'Add environment variable' }).click()
@@ -2506,14 +2550,14 @@ test('mobile navigation and runtime controls stay touch friendly without overflo
     expect(box?.height).toBeGreaterThanOrEqual(44)
   }
   await page.getByRole('button', { name: 'Close runtime panel' }).click()
-  await page.getByRole('button', { name: 'GPU scheduling', exact: true }).click()
-  const gpuScheduler = page.getByRole('switch', { name: 'GPU scheduling' })
+  await page.getByRole('button', { name: 'GPU Queue', exact: true }).click()
+  const gpuScheduler = page.getByRole('switch', { name: 'Enable GPU Queue' })
   const gpuSchedulerBox = await gpuScheduler.boundingBox()
   expect(gpuSchedulerBox?.width).toBeGreaterThanOrEqual(44)
   expect(gpuSchedulerBox?.height).toBeGreaterThanOrEqual(44)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 
-  await page.getByRole('button', { name: 'Close GPU scheduling' }).click()
+  await page.getByRole('button', { name: 'Close GPU Queue' }).click()
   await page.getByRole('link', { name: 'Generator' }).click()
   const taskPrefix = page.getByRole('textbox', { name: 'Task Prefix' })
   const editorViewButtons = await page.locator('[aria-label="Editor view"] button').all()

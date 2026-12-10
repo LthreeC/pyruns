@@ -23,7 +23,7 @@ pyr -w WORKSPACE COMMAND [OPTIONS]
 
 ### 默认行为必须安全且可预测
 
-- 裸 `pyr`、`pyruns` 或 `pyr help` 列出全部命令及用途和快速示例；命令选项统一用 `pyr COMMAND --help` 查看。
+- 裸 `pyr`、`pyruns` 或 `pyr help` 列出全部命令及快速示例。用 `pyr COMMAND --help` 查看命令选项，用 `pyr help record` 查看在 Python 脚本中写笔记、更新本轮摘要及读回结果的完整示例。
 - `run` 默认等待全部任务结束。
 - 批量任务中任意一个失败，命令退出码就是 `1`。
 - `--detach` 只改变等待方式，不改变任务语义；它不能和 `--dry-run` 同时使用。
@@ -346,9 +346,9 @@ pyr exec --name train --detach -c "python train.py --epochs 100"
 pyr -w shell wait train
 ```
 
-### GPU 空闲等待 / GPU wait scheduler：`--gpu-wait` {#gpu-wait}
+### GPU 队列 `--gpu-queue` {#gpu-wait}
 
-这是 CLI 的一次性 GPU wait 参数：它让 `pyr exec` 或 `pyr run` 在满足显存、GPU 空闲率、稳定时间和多卡数量后再启动。要记录完整的多行 Shell 命令，使用 `--stdin`；普通单行命令使用 `-c`。不传 `--gpu-wait` 就直接运行。
+旧参数 `--gpu-wait` 仍可使用。`--gpu-queue` 是本次运行的队列规则，它让 `pyr exec` 或 `pyr run` 在满足显存、GPU 空闲率、稳定时间和多卡数量后再启动。要记录完整的多行 Shell 命令，使用 `--stdin`；普通单行命令使用 `-c`。不传 `--gpu-queue` 就直接运行。
 
 `exec` 和 `run` 使用同一条规则，必须完整填写五项；裸数字的单位与 Web UI 一致：
 
@@ -357,10 +357,10 @@ pyr -w shell wait train
 ```
 
 ```bash
-pyr exec -nt train -d --gpu-wait 2-20-70-15-2 -c "python train.py"
-pyr exec -nt pipeline -d --gpu-wait 2-20-70-15-2 --stdin < pipeline.sh
-pyr -w shell run pipeline --gpu-wait 1-8-70-15-2
-pyr -w train run --config sweep.yaml --gpu-wait 1-8-70-15-2
+pyr exec -nt train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
+pyr exec -nt pipeline -d --gpu-queue 2-20-70-15-2 --stdin < pipeline.sh
+pyr -w shell run pipeline --gpu-queue 1-8-70-15-2
+pyr -w train run --config sweep.yaml --gpu-queue 1-8-70-15-2
 ```
 
 `2-20-70-15-2` 表示需要两张卡，每张至少空闲 20 GiB、GPU 空闲率至少 70%，连续满足
@@ -368,9 +368,9 @@ pyr -w train run --config sweep.yaml --gpu-wait 1-8-70-15-2
 该卡恢复后重新计算连续满足时长。空闲率等于 `100 - GPU 利用率`；70% 空闲对应利用率
 不超过 30%。超时仅限制启动前的排队时间，不限制命令执行时长，也不会自动退回 CPU。
 
-CLI 的 `--gpu-wait` 仅对本次运行生效，再次 `run` 时需要重新传入。
-不传 `--gpu-wait` 就不进行 GPU 等待，不继承 UI 设置或旧任务中的规则。
-UI 的 Runtime 开关只影响之后从 UI 提交的任务。
+CLI 的 `--gpu-queue` 仅对本次运行生效，再次 `run` 时需要重新传入。
+不传 `--gpu-queue` 就不进行 GPU 等待，不继承 UI 设置或旧任务中的规则。
+网页侧栏的 GPU 队列开关只影响之后从 UI 提交的任务。
 
 - 五项都必须提供；`1-8` 等不完整规则会报用法错误。
 - 持续时间 `0` 表示一旦满足条件即启动；超时 `0` 表示无限等待。
@@ -438,7 +438,7 @@ pyr -w train run seed1 seed2 --jobs 2
 多个任务要依次使用同一组 GPU，可一次提交任务名并设 `-j 1`。例如下面三个任务按参数顺序接力使用 GPU 1、3。首项等待 GPU 时，后续任务保留队列顺序。前项失败或被取消后，队列仍会继续。
 
 ```bash
-pyr -w train run seed1 seed2 seed3 -j 1 --gpu-wait device=1,3-8-70-0-0
+pyr -w train run seed1 seed2 seed3 -j 1 --gpu-queue device=1,3-8-70-0-0
 ```
 
 也可以创建并立即运行：
@@ -500,7 +500,7 @@ pyr -w train show baseline@2
 pyr -w train show baseline --run 2
 ```
 
-`show` 包含置顶状态、任务目录、payload、run index、PID、最新日志、配置、环境变量、备注和加载错误。`show --json` 还提供对齐的运行时长、退出码、源码状态、record 和 track 历史。`TASK@RUN` 与 `TASK --run RUN` 都可选择一个历史运行，并显示该次运行的开始时间、结束时间、时长、原始退出码、PID、源码状态、record、track 和日志路径。
+`pyr show TASK@RUN` 显示所选运行的状态、耗时、退出码和非空 Record，以及任务的可编辑 Notes。`TASK --run RUN` 同样可以选择运行。需要结构化输出和完整曲线时使用 `show TASK@RUN --json`。在训练脚本里用 `pyruns.record("epoch", epoch, "score", score, accuracy=score)` 将字符串和变量拼成一条笔记，同时更新本轮摘要的 `accuracy`。连续数值用 `track()` 或批量 `track_many()`。运行 `pyr help record` 可查看完整脚本和读取结果的命令。
 
 Python 任务使用启动时捕获的配置，并保存该次配置、工作目录、环境覆盖值与启动参数。Bash 任务直接执行当前的 `config.sh`。
 `show TASK@RUN --json` 的 `selected_run.input` 返回该次快照，也支持旧 Shell 运行保存的快照。Shell 新运行及其他缺少快照的记录返回 `null`。

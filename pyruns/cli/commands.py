@@ -1798,7 +1798,7 @@ def cmd_exec(context: Any, args: Any) -> int:
             print(f"Command:    {command_text}")
             print(f"Workdir:    {payload['workdir']}")
             if payload.get("gpu_wait_rule") is not None:
-                print(f"GPU wait:   {payload['gpu_wait_rule']}")
+                print(f"GPU Queue:  {payload['gpu_wait_rule']}")
             print("Result:     nothing was created or run")
         return 0
 
@@ -1916,7 +1916,7 @@ def cmd_run_dry_run(context: Any, args: Any, workspace: str) -> int:
                 print(f"  {task['requested_name']} (a unique suffix will be added)")
         print(f"Concurrency: {payload['jobs']} job(s)")
         if payload.get("gpu_wait_rule") is not None:
-            print(f"GPU wait:   {payload['gpu_wait_rule']}")
+            print(f"GPU Queue:  {payload['gpu_wait_rule']}")
         print("Result:     nothing was created or run")
     return 0
 
@@ -2112,12 +2112,12 @@ def cmd_show(context: Any, args: Any, manager: TaskManager) -> int:
     print(f"Status:     {_activity_label(record)}")
     print(f"Storage:    {record['task_storage']}")
     if record.get("gpu_wait_rule") is not None:
-        print(f"GPU rule:   {record['gpu_wait_rule']}")
+        print(f"GPU Queue:  {record['gpu_wait_rule']}")
     if record.get("gpu_wait"):
         wait = record["gpu_wait"]
         remaining = wait.get("remaining_seconds")
         remaining_text = "unlimited" if remaining is None else f"{remaining:.0f}s"
-        print(f"GPU wait:   {wait.get('reason', 'waiting')}")
+        print(f"Waiting:    {wait.get('reason', 'waiting')}")
         print(f"Wait time:  {wait.get('waited_seconds', 0):.0f}s; remaining {remaining_text}")
     print(f"Kind:       {record['kind']}")
     print(f"Pinned:     {'yes' if record['pinned'] else 'no'}")
@@ -2140,6 +2140,8 @@ def cmd_show(context: Any, args: Any, manager: TaskManager) -> int:
         print(f"Exit code:  {exit_code}" if exit_code is not None else "Exit code:  -")
         print(f"Source:     {run['source_state'] or '-'}")
         print(f"Run log:    {run['log'] or '-'}")
+        if run["record"]:
+            print("Record:     " + json.dumps(run["record"], ensure_ascii=False, sort_keys=True))
         saved_input = run["input"]
         if saved_input is None:
             print("Saved input: unavailable (not captured for this run)")

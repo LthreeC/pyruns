@@ -9,7 +9,7 @@ English | [简体中文](README.md)
 [![License](https://img.shields.io/pypi/l/pyruns.svg)](https://github.com/LthreeC/pyruns/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-2563eb.svg)](https://lthreec.github.io/pyruns/)
 
-Pyruns is a disk-first runner for reproducible experiments and terminal workloads. It stores commands, configurations, logs, environments, run history, and metrics under the project's `_pyruns_` directory, then exposes them through a Git-style one-shot CLI, GPU wait scheduling (GPU wait), memory and utilization thresholds, multi-GPU queueing with `--gpu-wait`, and an optional Web UI.
+Pyruns runs terminal tasks and Python experiments through a CLI and an optional web interface. Commands, configurations, logs, environments, and metrics stay in the project's `_pyruns_` directory. GPU Queue can hold a task until the GPUs it needs have enough free memory and idle capacity.
 
 ![Generator](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_generator.png)
 
@@ -76,7 +76,7 @@ pyr ui shell
 - Every task has a stable directory instead of disappearing into terminal scrollback.
 - Commands, arguments, environment variables, logs, metrics, and artifacts stay together.
 - Shell commands and Python configuration experiments share one lifecycle.
-- `--gpu-wait` starts work automatically when the requested GPUs meet free-memory and idle thresholds.
+- `--gpu-queue` starts work automatically when the requested GPUs meet free-memory and idle thresholds.
 - One command performs one operation, making the same interface useful to people, scripts, CI, and AI agents.
 - Foreground execution returns the real task result; a batch returns non-zero if any task fails.
 - Detached runners outlive the invoking terminal and do not open extra console windows on Windows.
@@ -84,38 +84,19 @@ pyr ui shell
 
 ![Home](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_home.png)
 
-## Run automatically when GPUs are free
+## GPU Queue
 
-Both `exec` and `run` accept `--gpu-wait` with all five startup fields in order:
-
-```text
-COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS
-```
+GPU Queue starts a task once all requested GPUs meet its memory and idle thresholds. Both `exec` and `run` accept `--gpu-queue`. Existing scripts can keep using `--gpu-wait`.
 
 ```bash
-pyr exec -n gpu-train -d --gpu-wait 2-20-70-15-2 -c "python train.py"
-# Save a complete multiline script and run it after GPUs become available
-pyr exec -nt gpu-pipeline -d --gpu-wait 1-8-70-15-2 --stdin < pipeline.sh
+pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
+pyr -w shell wait gpu-train
+pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
 ```
 
-`2-20-70-15-2` requires two GPUs, each with at least **20 GiB free** and **70% idle**,
-qualifying together for **15 seconds**, with at most **2 hours** of queueing.
-Idle percent is `100 - GPU utilization`; the timeout does not limit command runtime.
-All five fields are required; trailing fields cannot be omitted.
-`-d` detaches both waiting and execution.
+The five fields are **GPU count, minimum free GiB per GPU, minimum idle percentage, consecutive eligible seconds, and maximum hours in the queue**. This example requests two GPUs, each with at least 20 GiB free and 70% idle for 15 seconds. The two-hour timeout applies while waiting to start. Use `-d` to submit in the background and pass the desired rule again on a rerun.
 
-Waiting output compares current values with all five requirements: GPU count, per-GPU free memory and idle percent,
-continuous qualifying time, and queueing time, with `ready` / `blocked` states and reasons.
-For example, 93% GPU utilization means 7% idle, which does not meet a 100% idle requirement.
-
-The CLI rule applies only to this invocation and does not become a task default.
-Pass it again on a rerun. Omitting `--gpu-wait` skips GPU waiting.
-The UI Runtime switch affects only future tasks submitted from the UI; it does not change tasks that are already queued or running, and it never enables GPU waiting for CLI submissions.
-
-For the Web UI, run `pyr ui` or `pyr ui shell`, open `Runtime -> GPU`, enable `GPU scheduling`, and save. The UI GPU scheduler exposes `GPUs required`, `Minimum free memory (GiB)`, `Minimum GPU idle (%)`, `Stable for (sec)`, and `Maximum wait (hr)`. Advanced settings cover automatic or specific GPU selection, `CUDA_VISIBLE_DEVICES`, and requiring one GPU model for multi-GPU tasks. Monitor shows `ready` / `blocked` status and per-GPU reasons for queued tasks.
-Inspect this run's rule and waiting state with
-`pyr show gpu-train`, or current GPU metrics with `pyr metrics`.
-See the [CLI guide](docs/cli-guide.md) or `pyr exec --help` for device selection and units.
+In the web sidebar, open **GPU Queue** to set the same five conditions. Enable it and save to apply the rule to future web submissions. Set `CUDA_VISIBLE_DEVICES` to restrict the candidate GPUs, or require matching models for a multi-GPU task. Monitor and `pyr show gpu-train` show what is holding the task in the queue. [Rule syntax and device selection](https://lthreec.github.io/pyruns/cli-guide#gpu-wait)
 
 ## Git-style CLI
 
@@ -336,13 +317,15 @@ pyr -w train run baseline
 | --- | --- |
 | `pyruns.load()` | load the current task configuration as a dot-accessible object |
 | `pyruns.read(path=None)` | explicitly read YAML or JSON |
-| `pyruns.record(**kwargs)` | save final metrics for the current run |
+| `pyruns.record(*values, **kwargs)` | join strings and variables with spaces like `print` and append one run note. Named fields update the run summary |
 | `pyruns.track(**kwargs)` | append time-series metrics |
+| `pyruns.track_many(points)` | write a batch of up to 1,024 observations for frequent metrics |
 | `pyruns.get_task_dir()` | return the current task directory |
 | `pyruns.get_run_index()` | return the current run number |
 | `pyruns.artifact_dir()` | create and return `artifacts/runN` |
 
 ```python
+import os
 import pyruns
 
 cfg = pyruns.load()
@@ -351,9 +334,19 @@ for epoch in range(cfg.training.epochs):
     loss = train_one_epoch()
     pyruns.track(epoch=epoch, loss=loss)
 
-pyruns.record(final_loss=loss, seed=cfg.training.seed)
 model.save(os.path.join(pyruns.artifact_dir(), "model.pt"))
+pyruns.record("Training finished. Final loss:", loss, final_loss=loss, seed=cfg.training.seed)
 ```
+
+`record`, `track`, and `track_many` also work in Python scripts launched by a Pyruns shell task. The example appends a message headed `[Run #N]` to editable Notes and updates `final_loss` and `seed` in the run summary. Each call with a message adds a new entry. Saving a draft preserves messages appended while you were typing. If two people edit the notes, both versions remain available. For edits to separate passages, you can preview the combined text before saving. For edits to the same line, compare the saved version and revise your draft.
+
+```bash
+pyr help record
+pyr -w train show baseline@1
+pyr -w train show baseline@1 --json
+```
+
+Plain output includes the task Notes and run summary. In JSON, `selected_run.track` holds a separate series for each metric. When logging validation intermittently, write `val_step` alongside `val_loss` to retain the corresponding training steps.
 
 ## Inspection and lifecycle
 

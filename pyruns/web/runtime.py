@@ -2132,13 +2132,16 @@ class PyrunsRuntime:
         *,
         include_tracks: bool = True,
         expected_task_identity: str | None = None,
+        save_id: str | None = None,
+        expected_notes_revision: str | None = None,
     ) -> Dict[str, Any]:
         """Persist notes for one task."""
         self.require_task(task_name, refresh=False, summary=True)
         self.invalidate_cache([task_name])
         try:
             ok, result = self.task_manager.update_task_notes(
-                task_name, notes, expected_notes, expected_task_identity=expected_task_identity,
+                task_name, notes, expected_notes, expected_task_identity=expected_task_identity, save_id=save_id,
+                expected_notes_revision=expected_notes_revision,
             )
         except TaskStateConflict as exc:
             raise TaskNotesConflictError(str(exc)) from exc

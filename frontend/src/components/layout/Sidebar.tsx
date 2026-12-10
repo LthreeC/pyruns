@@ -199,13 +199,13 @@ export default function Sidebar({ width = 220, compact = false, onRouteIntent }:
           data-runtime-tool="gpu"
           type="button"
           onClick={() => void openRuntimeTool('gpu')}
-          aria-label={t('GPU scheduling')}
+          aria-label={t('GPU Queue')}
           aria-expanded={runtimeTool === 'gpu'}
-          title={t('GPU scheduling')}
+          title={t('GPU Queue')}
           className={clsx('touch-target mt-0.5 flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm font-medium text-txt-secondary transition-colors hover:bg-surface-overlay aria-expanded:bg-accent/10 aria-expanded:text-accent-ink sm:min-h-9', compact && 'justify-center')}
         >
           <Cpu aria-hidden="true" className="size-4 flex-none text-txt-tertiary" />
-          {!compact && <span className="min-w-0 truncate">{t('GPU scheduling')}</span>}
+          {!compact && <span className="min-w-0 truncate">{t('GPU Queue')}</span>}
         </button>
 
         <div className={clsx('mt-2 flex gap-1 border-t border-border-subtle pt-2', compact && 'flex-col')}>

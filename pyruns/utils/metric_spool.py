@@ -15,7 +15,10 @@ from typing import Any, BinaryIO
 from uuid import uuid4
 
 from pyruns.utils.file_io import regular_file_opener
-from pyruns.utils.info_io import append_task_track_payloads, ensure_run_slot, guard_task_metric_write, update_task_metadata
+from pyruns.utils.info_io import (
+    append_record_note, append_task_track_payloads, ensure_run_slot, guard_task_metric_write,
+    metric_position_applied, remember_metric_position, update_task_metadata,
+)
 from pyruns.utils.track_store import MAX_TRACK_BATCH_POINTS, MAX_TRACK_EVENT_BYTES, encode_values
 
 
@@ -28,13 +31,16 @@ logger = logging.getLogger(__name__)
 
 
 def append_metric_event(
-    path: str, *, record: dict[str, Any] | None = None, tracks: tuple[str, ...] = (),
+    path: str, *, record: dict[str, Any] | None = None, tracks: tuple[str, ...] = (), note: str | None = None,
 ) -> None:
     """Commit a single call to local disk. O_APPEND keeps local producers ordered."""
-    data = (
-        f'{{"record_order":{time.perf_counter_ns()},"record":' + encode_values(record) + "}" if record is not None
-        else '{"tracks":[' + ",".join(tracks) + "]}"
-    ).encode("utf-8")
+    if record is not None:
+        event: dict[str, Any] = {"record_order": time.perf_counter_ns(), "record": record}
+        if note is not None:
+            event["note"] = note
+        data = encode_values(event).encode("utf-8")
+    else:
+        data = ('{"tracks":[' + ",".join(tracks) + "]}").encode("utf-8")
     # A leading newline bounds the damage of a torn append if a later write succeeds.
     data = b"\n" + data + b"\n"
     fd = regular_file_opener(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
@@ -91,7 +97,7 @@ class MetricSpool:
         position = offset
         tracks: list[str] = []
         operation_ids: list[str] = []
-        records: list[tuple[list[Any], dict[str, Any]]] = []
+        records: list[tuple[list[Any], dict[str, Any], str | None]] = []
         while position - offset < _MAX_BATCH_BYTES and len(tracks) < MAX_TRACK_BATCH_POINTS:
             line = handle.readline(_MAX_LINE)
             if len(line) == _MAX_LINE:
@@ -110,9 +116,11 @@ class MetricSpool:
                 raise ValueError(f"Invalid metric event ending at byte {position} in {self.path}")
             if "record" in event:
                 recorded_at = event.get("record_order")
-                if type(recorded_at) is not int or not isinstance(event["record"], dict):
+                note = event.get("note")
+                if (type(recorded_at) is not int or not isinstance(event["record"], dict)
+                        or (note is not None and not isinstance(note, str))):
                     raise ValueError(f"Invalid record event ending at byte {position} in {self.path}")
-                records.append(([recorded_at, self.spool_id, position], event["record"]))
+                records.append(([recorded_at, self.spool_id, position], event["record"], note))
             else:
                 points = event.get("tracks")
                 if not isinstance(points, list) or not all(isinstance(point, dict) for point in points):
@@ -131,7 +139,11 @@ class MetricSpool:
                 slot = ensure_run_slot(info, self.run_index)
                 values = info["records"][slot]
                 orders = info.setdefault(_RECORD_ORDERS, {}).setdefault(str(self.run_index), {})
-                for order, record in records:
+                for order, record, note in records:
+                    receipt = (self.spool_id, order[2])
+                    if note is not None and not metric_position_applied(info, receipt):
+                        append_record_note(info, self.run_index, note)
+                        remember_metric_position(info, receipt)
                     for key, value in record.items():
                         if order > orders.get(key, []):
                             values[key] = value
@@ -211,6 +223,7 @@ def stage_metric_event(
     *,
     record: dict[str, Any] | None = None,
     tracks: tuple[str, ...] = (),
+    note: str | None = None,
 ) -> None:
     """Persist metrics locally, including from a child that outlives its launcher."""
     key = (directory, task_dir, run_index, attempt_id)
@@ -227,7 +240,7 @@ def stage_metric_event(
                 spool = MetricSpool.create(os.path.dirname(directory), task_dir, run_index, attempt_id)
             publisher = MetricPublisher(spool)
             _publishers[key] = publisher
-        append_metric_event(publisher.spool.path, record=record, tracks=tracks)
+        append_metric_event(publisher.spool.path, record=record, tracks=tracks, note=note)
 
 
 @atexit.register

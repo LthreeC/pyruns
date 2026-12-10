@@ -1585,13 +1585,13 @@ def test_executor_shell_workdir_and_wrapper_edge_paths(tmp_path):
     )
     assert env["WSLENV"] == f"{ENV_KEY_CONFIG}/p:PYRUNS_TASK_ENV"
 
-    env = {"PYRUNS_WSL_VALUE": "works"}
+    env = {"PYRUNS_WSL_VALUE": "works", executor.ENV_KEY_METRIC_TASK_DIR: r"C:\task"}
     executor._augment_wsl_env(
         [r"C:\Windows\System32\wsl.exe", "--exec", "/bin/bash", "/mnt/c/run.sh"],
         env,
         {"PYRUNS_WSL_VALUE"},
     )
-    assert env["WSLENV"] == "PYRUNS_WSL_VALUE"
+    assert env["WSLENV"] == f"{executor.ENV_KEY_METRIC_TASK_DIR}/p:PYRUNS_WSL_VALUE"
 
     env = {ENV_KEY_CONFIG: r"C:\task\config.yaml", "WSLENV": f"{ENV_KEY_CONFIG}:OTHER"}
     executor._augment_wsl_env(
@@ -2575,10 +2575,10 @@ def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, o
         "        if Path('start-descendant').exists(): break\n"
         "        time.sleep(0.02)\n"
         "    else: raise SystemExit(3)\n"
-        "record(seed=7, phase='start')\n"
+        "record('starting', seed=7, phase='start')\n"
         "track('loss', 1)\n"
         "track_many([{'loss': 2}, {'loss': 3}])\n"
-        "record(phase='end')\n"
+        "record('finished', phase='end')\n"
         "Path('posted-metrics').touch()\n"
         "for _ in range(800):\n"
         "    if Path('finish').exists(): break\n"
@@ -2608,7 +2608,6 @@ def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, o
                 pytest.skip(f"Test filesystem does not support a writable lease: {exc}")
             worker = pool.submit(
                 run_task_worker, task_dir=task["dir"], name="fixture", created_at="now", config={},
-                env_vars={ENV_KEY_CONFIG: str(Path(task["dir"]) / SHELL_CONFIG_FILENAME)},
                 runner_id="runner", attempt_id="attempt",
             )
             try:
@@ -2650,6 +2649,7 @@ def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, o
     info = load_task_info(task["dir"], raise_error=True)
     assert info["tracks"] == [{"previous": [0] * track_store.INLINE_TRACK_POINTS, "loss": [1, 2, 3]}]
     assert info["records"] == [{"seed": 7, "phase": "end"}]
+    assert info["notes"] == "[Run #1]\nstarting\n\n[Run #1]\nfinished"
 
 
 @patch("pyruns.utils.parse_utils.detect_config_source_fast")

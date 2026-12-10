@@ -16,6 +16,7 @@ ENV_KEY_SHELL = "PYRUNS_SHELL_EXECUTABLE"
 ENV_KEY_RUN_INDEX = "PYRUNS_RUN_INDEX"
 ENV_KEY_RUN_ATTEMPT_ID = "PYRUNS_RUN_ATTEMPT_ID"
 ENV_KEY_METRIC_SPOOL = "_PYRUNS_METRIC_SPOOL"
+ENV_KEY_METRIC_TASK_DIR = "_PYRUNS_METRIC_TASK_DIR"
 ENV_KEY_PYTHON_EXECUTABLE = "PYRUNS_PYTHON_EXECUTABLE"
 ENV_KEY_CONDA_ENV = "PYRUNS_CONDA_ENV"
 ENV_KEY_CONDA_EXE = "PYRUNS_CONDA_EXE"
@@ -40,6 +41,7 @@ def ensure_root_dir(root: str | None = None) -> None:
 
 TASKS_DIR = "tasks"
 STAGED_TASK_PREFIX = ".pyruns-task-"
+MAX_TASK_NOTES_CHARS = 1_000_000
 
 TASK_INFO_FILENAME = "task_info.json"
 SCRIPT_INFO_FILENAME = "script_info.json"
@@ -117,8 +119,8 @@ MAX_MONITOR_LINE_HEIGHT = 2.5
 DEFAULT_TASK_SUMMARY_SEARCH_TEXT_CHARS = 50_000
 MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024
 
-# GPU scheduling. This UI/runtime default is usable on common 8-24 GiB cards;
-# the CLI ``--gpu-wait`` rule remains explicit and does not use this setting.
+# GPU Queue. This UI/runtime default is usable on common 8-24 GiB cards;
+# the CLI ``--gpu-queue`` rule remains explicit and does not use this setting.
 DEFAULT_GPU_MIN_FREE_MEMORY_GB = 8.0
 
 DEFAULT_SHELL_MODE = "follow"

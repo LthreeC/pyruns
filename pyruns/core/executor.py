@@ -30,6 +30,7 @@ from pyruns._config import (
     ENV_KEY_CONDA_EXE,
     ENV_KEY_CONFIG,
     ENV_KEY_METRIC_SPOOL,
+    ENV_KEY_METRIC_TASK_DIR,
     ENV_KEY_PYTHON_EXECUTABLE,
     ENV_KEY_RUN_INDEX,
     ENV_KEY_RUN_ATTEMPT_ID,
@@ -1208,13 +1209,14 @@ def _augment_wsl_env(command: List[str] | str, env: Dict[str, str], task_env_key
     entries = [entry for entry in str(env.get("WSLENV", "") or "").split(":") if entry]
     for index, entry in enumerate(entries):
         base, separator, flags = entry.partition("/")
-        if base == ENV_KEY_CONFIG and "p" not in flags:
+        if base in (ENV_KEY_CONFIG, ENV_KEY_METRIC_TASK_DIR) and "p" not in flags:
             flags = f"{flags}p"
             entries[index] = f"{base}/{flags}" if separator or flags else base
     known = {entry.split("/", 1)[0] for entry in entries}
-    if ENV_KEY_CONFIG in env and ENV_KEY_CONFIG not in known:
-        entries.append(f"{ENV_KEY_CONFIG}/p")
-        known.add(ENV_KEY_CONFIG)
+    for key in (ENV_KEY_CONFIG, ENV_KEY_METRIC_TASK_DIR):
+        if key in env and key not in known:
+            entries.append(f"{key}/p")
+            known.add(key)
     for key in sorted(str(item) for item in task_env_keys):
         if key in known or key not in env or not _ENV_NAME_RE.match(key):
             continue
@@ -2135,6 +2137,7 @@ def run_task_worker(
             nfs_workspace=spool_dirs is not None,
         )
         env[ENV_KEY_RUN_INDEX] = str(run_index)
+        env[ENV_KEY_METRIC_TASK_DIR] = os.path.abspath(task_dir)
         env.pop(ENV_KEY_METRIC_SPOOL, None)
         wsl_env_keys.add(ENV_KEY_RUN_INDEX)
         if attempt_id:
@@ -2196,7 +2199,7 @@ def run_task_worker(
                 runner_id=runner_id,
                 expected_attempt_id=attempt_id,
             )
-        if mirrored_log is not None and attempt_id and env.get(ENV_KEY_CONFIG):
+        if mirrored_log is not None and attempt_id:
             spool_dir = os.path.dirname(mirrored_log.path)
             try:
                 metric_spool_dir = tempfile.mkdtemp(prefix="pyruns-metrics-", dir=spool_dir)

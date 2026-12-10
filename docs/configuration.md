@@ -219,7 +219,7 @@ conda_env: ""
 conda_executable: conda
 global_env: {}
 
-# GPU scheduler / GPU wait defaults
+# GPU Queue defaults
 gpu_scheduler_enabled: false
 gpu_scheduler_task_mode: single
 gpu_scheduler_selection_mode: auto
@@ -233,7 +233,7 @@ gpu_scheduler_respect_cuda_visible_devices: true
 gpu_scheduler_require_same_gpu_model: false
 ```
 
-网页启动任务时，先继承 `pyr ui` 的进程环境，再依次应用 Runtime 的 `global_env` 和 Details 中的任务 Env。GPU 调度开启时，本轮分配的 `CUDA_VISIBLE_DEVICES` 随启动环境传入脚本。脚本里的显式赋值在执行到该行时生效。
+网页启动任务时，先继承 `pyr ui` 的进程环境，再依次应用 Runtime 的 `global_env` 和 Details 中的任务 Env。启用 GPU 队列后，本轮分配的 `CUDA_VISIBLE_DEVICES` 随启动环境传入脚本。脚本里的显式赋值在执行到该行时生效。
 
 Env 编辑器支持 `KEY=value`、`export KEY=value`、单双引号和注释，变量值按字面保存。需要 Bash 默认值时，把 `export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-4}"` 写在脚本里。只有外层完全未设置该变量时才使用 `4`，显式空值会保留。
 
@@ -284,10 +284,9 @@ Manager 的并发数不是持久设置。CLI 在每次批量运行时用 `run -j
 
 只有在 `shell_mode: custom` 时才会生效。
 
-### GPU scheduler / GPU 空闲等待
+### GPU 队列
 
-这些 `gpu_scheduler_*` 键是 Web UI Runtime 的持久化设置，保存在项目的
-`_pyruns_settings.yaml` 中。常用设置如下：
+网页 GPU 队列的默认规则保存在项目的 `_pyruns_settings.yaml` 中，使用已有的 `gpu_scheduler_*` 键。
 
 | 设置 | 作用与单位 |
 | --- | --- |
@@ -301,7 +300,7 @@ Manager 的并发数不是持久设置。CLI 在每次批量运行时用 `run -j
 | `gpu_scheduler_respect_cuda_visible_devices` | 是否尊重任务的 `CUDA_VISIBLE_DEVICES`，默认开启 |
 | `gpu_scheduler_require_same_gpu_model` | 多 GPU 任务是否要求同型号，默认关闭 |
 
-UI 保存后只影响之后从 UI 提交的任务，不回溯修改已排队或运行中的任务，也不替 CLI 的一次性 `--gpu-wait` 规则。旧配置中的利用率上限会迁移为空闲率下限；UI 不再显示 `tasks per GPU` 或 `GPU per task` 两个容易混淆的独立字段。
+UI 保存后只影响之后从 UI 提交的任务，不回溯修改已排队或运行中的任务，也不替 CLI 的一次性 `--gpu-queue` 规则。旧配置中的利用率上限会迁移为空闲率下限；UI 不再显示 `tasks per GPU` 或 `GPU per task` 两个容易混淆的独立字段。
 
 ## 8. shell 任务执行约束
 

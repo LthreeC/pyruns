@@ -17,6 +17,9 @@ from pyruns import __version__
 from pyruns.cli.errors import CliError, CliUsageError
 
 
+_RECORD_HELP_TOPICS = ("record", "pyr.record", "pyruns.record")
+
+
 class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
     """Keep examples readable while retaining argparse's option formatting."""
 
@@ -127,6 +130,7 @@ _EXEC_VALUE_OPTIONS = frozenset(
         "--name",
         "-nt",
         "--name-timestamp",
+        "--gpu-queue",
         "--gpu-wait",
         "--env-file",
     }
@@ -321,7 +325,7 @@ def _gpu_wait_argument(value: str) -> str:
     try:
         rule = parse_gpu_wait_rule(value)
         if not rule.enabled:
-            raise ValueError("--gpu-wait requires all 5 fields; omit --gpu-wait to run without GPU waiting")
+            raise ValueError("--gpu-queue requires all 5 fields; omit the option to start immediately")
         return rule.canonical
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
@@ -329,15 +333,15 @@ def _gpu_wait_argument(value: str) -> str:
 
 def _add_gpu_wait_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--gpu-wait", type=_gpu_wait_argument, metavar="RULE",
-        help="GPU wait for this run: COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS (all required)",
+        "--gpu-queue", "--gpu-wait", dest="gpu_wait", type=_gpu_wait_argument, metavar="RULE",
+        help="GPU Queue rule for this run: COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS (all required)",
     )
 
 
 def _gpu_wait_help(program: str) -> str:
     return (
-        "GPU waiting:\n"
-        "  --gpu-wait COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS\n"
+        "GPU Queue:\n"
+        "  --gpu-queue COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS\n"
         "  Bare numbers use the same units as the Web UI: GPUs, GiB, idle %, seconds, hours.\n"
         "  Example 2-20-70-15-2: two GPUs, each with >=20 GiB free and >=70% idle,\n"
         "  continuously eligible for 15 seconds; wait at most 2 hours before starting.\n"
@@ -352,8 +356,8 @@ def _gpu_wait_help(program: str) -> str:
         "  Execution never falls back to CPU while waiting.\n"
         "  Each GPU is reserved for one task in this workspace; live metrics detect other work.\n"
         "  This rule applies only to this invocation; it does not become a task default.\n"
-        "  Pass it again on reruns. Omitting --gpu-wait skips GPU waiting.\n"
-        "  The UI Runtime switch affects only future tasks submitted from the UI.\n"
+        "  Pass it again on reruns. Existing scripts can also use --gpu-wait.\n"
+        "  The GPU Queue switch in the sidebar applies to future tasks submitted from the UI.\n"
         "  Legacy rules stored with tasks are not automatically reused.\n"
         "  CUDA_VISIBLE_DEVICES is respected; unavailable devices remain queued until timeout.\n"
         "  GPU timeout limits queueing only, not the running command's duration.\n"
@@ -363,8 +367,8 @@ def _gpu_wait_help(program: str) -> str:
         "  Stability resets on failed memory/idle thresholds, missing metrics, or interrupted sampling.\n"
         "  A reserved GPU can meet the stability target and still be blocked from allocation.\n"
         "  Missing metrics, devices outside the visible set, and workspace reservations are explicit.\n"
-        f"  {program} exec --gpu-wait 2-20-70-15-2 -c \"python train.py --epochs 10\"\n"
-        f"  {program} -w shell run TASK --gpu-wait 1-8-70-15-2\n"
+        f"  {program} exec --gpu-queue 2-20-70-15-2 -c \"python train.py --epochs 10\"\n"
+        f"  {program} -w shell run TASK --gpu-queue 1-8-70-15-2\n"
         f"  {program} -w shell show TASK --json    current run's rule and GPU wait details\n"
         f"  Inspect devices with '{program} metrics'; use '{program} ui shell' for GPU settings."
     )
@@ -629,6 +633,16 @@ def build_parser(
             f"  {program} log check                     print its output\n"
             f"  {program} run check                     rerun the saved task\n"
             f"  {program} ui shell                      open the shell workspace in the Web UI"
+            "\n\nPython code inside a Pyruns task (including a Python script started by a shell task):\n"
+            "  import pyruns as pyr\n"
+            '  score = 0.93\n'
+            '  pyr.record("Validation accuracy:", score, accuracy=score)\n'
+            "  # Text appends to editable Notes with [Run #N]. Fields update this run's summary.\n"
+            "  pyr.track(step=1, loss=0.4)     # append one observation\n"
+            '  pyr.track_many([{"step": 2, "loss": 0.2}])   # submit a batch\n\n'
+            f"  {program} help record    see a complete write-and-read example\n"
+            f"  {program} show TASK@1    read Notes and the selected run's summary\n"
+            f"  {program} show TASK@1 --json    read metric series in selected_run.track"
         ),
         epilog=(
             command_overview
@@ -976,6 +990,7 @@ def build_parser(
                 "TASK@RUN cannot be combined with --run.",
                 "With --json and a run selector, selected_run contains that run's status, index, exit_code, and log.",
                 "Top-level JSON fields still describe the current task.",
+                f"Read SDK text in notes and summary fields in selected_run.record. See '{program} help record'.",
                 "selected_run.input preserves launch-time script/config and task environment overrides; older runs may have null input.",
                 "Use 'log TASK[@RUN]' to print the corresponding log content.",
             ),
@@ -1408,9 +1423,9 @@ def build_parser(
 
     help_parser = command(
         "help",
-        help_text="show top-level or command-specific help",
+        help_text="show help for commands or the Python record() API",
         description=(
-            "Show every command and its purpose, or detailed help for one command.\n"
+            "Show every command and its purpose, help for one command, or the Python record() guide.\n"
             "Help is read-only and never creates a workspace or starts the Web UI."
         ),
         json_help=None,
@@ -1419,6 +1434,7 @@ def build_parser(
             "help",
             "help -a",
             "help exec",
+            "help record",
             "exec --help",
             notes=(
                 "'help COMMAND' and 'COMMAND --help' print the same command-specific guide.",
@@ -1429,9 +1445,9 @@ def build_parser(
     help_parser.add_argument(
         "topic",
         nargs="?",
-        metavar="COMMAND",
-        choices=tuple(command_parsers),
-        help="command name",
+        metavar="TOPIC",
+        choices=(*command_parsers, *_RECORD_HELP_TOPICS),
+        help="command name or record (Python SDK)",
     )
     help_parser.add_argument(
         "-a", "--all", action="store_true", dest="all_commands",
@@ -1517,7 +1533,23 @@ def _main(
                 command_parsers["help"].error("help does not use -w/--workspace")
             if args.all_commands and args.topic:
                 command_parsers["help"].error("--all cannot be combined with COMMAND")
-            if args.topic:
+            if args.topic in _RECORD_HELP_TOPICS:
+                from inspect import getdoc
+
+                from pyruns import record
+
+                formatter = _HelpFormatter(program)
+                formatter.add_text(getdoc(record))
+                formatter.add_text(
+                    "Run example.py and read the results:\n"
+                    f'  {program} exec -n example -c "python example.py"\n'
+                    f"  {program} -w shell show example@1\n"
+                    f"  {program} -w shell show example@1 --json\n\n"
+                    "In JSON, notes contains the editable task Notes across runs. "
+                    "selected_run.record contains the summary for the requested run."
+                )
+                print(formatter.format_help(), end="")
+            elif args.topic:
                 command_parsers[args.topic].print_help()
             elif args.all_commands:
                 full_parser, _ = build_parser(program, show_all_commands=True)

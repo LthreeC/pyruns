@@ -7846,6 +7846,110 @@ def test_batch_run_rejects_when_no_task_is_claimed(tmp_path):
     assert response.status_code == 400
     assert "could be started" in response.json()["detail"]
 
+@pytest.mark.parametrize(("base", "draft"), [("", "手写备注"), ("原来的内容", ""), ("original", "edited")])
+def test_notes_save_keeps_records_appended_while_editing(tmp_path, monkeypatch, base, draft):
+    import pyruns
+
+    workspace = _make_workspace(tmp_path, "notes")
+    _add_task(workspace, "alpha")
+    task_dir = workspace / TASKS_DIR / "alpha"
+    monkeypatch.setenv(pyruns.ENV_KEY_METRIC_TASK_DIR, str(task_dir))
+    monkeypatch.setenv(pyruns.ENV_KEY_RUN_INDEX, "1")
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    try:
+        with TestClient(create_app(runtime)) as client:
+            def save(notes, expected):
+                return client.patch("/api/tasks/alpha/notes?include_tracks=false",
+                                    json={"notes": notes, "expected_notes": expected})
+
+            assert save(base, "").status_code == 200
+            pyruns.record("first\nline", score=1)
+            pyruns.record("second", score=2)
+            tail = "[Run #1]\nfirst\nline\n\n[Run #1]\nsecond"
+            with monkeypatch.context() as limited:
+                limited.setattr("pyruns.core.task_manager.MAX_TASK_NOTES_CHARS", len(tail))
+                assert save("too long to fit with the new entries", base).status_code == 400
+                assert client.get("/api/tasks/alpha").json()["notes"] == (base + "\n\n" if base else "") + tail
+            merged = (draft + "\n\n" if draft else "") + tail
+            response = save(draft, base)
+            assert response.status_code == 200, response.text
+            assert response.json()["task"]["notes"] == merged
+            assert save(draft, base).json()["task"]["notes"] == merged
+            # Continued typing during the first save still uses its submitted draft as the base.
+            assert save("continued", draft).json()["task"]["notes"] == "continued\n\n" + tail
+            saved = "continued\n\n" + tail
+            manual = saved + "\n\n[Run #1]\nhandwritten"
+            assert save(manual, saved).status_code == 200
+            pyruns.record("later")
+            assert save("stale draft", saved).status_code == 409
+            final = client.get("/api/tasks/alpha").json()
+            assert final["notes"] == manual + "\n\n[Run #1]\nlater"
+            assert final["records"][0]["score"] == 2
+    finally:
+        runtime.shutdown()
+
+
+def test_note_draft_identical_to_unseen_script_append_keeps_both(tmp_path, monkeypatch):
+    import pyruns
+
+    workspace = _make_workspace(tmp_path, "notes")
+    _add_task(workspace, "alpha")
+    monkeypatch.setenv(pyruns.ENV_KEY_METRIC_TASK_DIR, str(workspace / TASKS_DIR / "alpha"))
+    monkeypatch.setenv(pyruns.ENV_KEY_RUN_INDEX, "1")
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    try:
+        with TestClient(create_app(runtime)) as client:
+            note = "[Run #1]\nfinished"
+            payload = {"notes": note, "expected_notes": "", "save_id": "manual", "expected_notes_revision": ""}
+            pyruns.record("finished")
+            for _ in range(2):
+                response = client.patch("/api/tasks/alpha/notes", json=payload)
+                assert response.status_code == 200
+                assert response.json()["task"]["notes"] == note + "\n\n" + note
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("next_record", ["new observation", "same observation"])
+def test_notes_delete_seen_record_during_append_and_retry(tmp_path, monkeypatch, next_record):
+    import pyruns
+
+    workspace = _make_workspace(tmp_path, "notes")
+    _add_task(workspace, "alpha")
+    monkeypatch.setenv(pyruns.ENV_KEY_METRIC_TASK_DIR, str(workspace / TASKS_DIR / "alpha"))
+    monkeypatch.setenv(pyruns.ENV_KEY_RUN_INDEX, "1")
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    try:
+        with TestClient(create_app(runtime)) as client:
+            def save(draft, expected, save_id, base_revision):
+                response = client.patch("/api/tasks/alpha/notes", json={
+                    "notes": draft, "expected_notes": expected, "save_id": save_id,
+                    "expected_notes_revision": base_revision,
+                })
+                assert response.status_code == 200, response.text
+                return response.json()["task"]["notes"]
+
+            assert save("manual", "", "initial", "") == "manual"
+            pyruns.record("same observation")
+            seen = client.get("/api/tasks/alpha").json()["notes"]
+            pyruns.record(next_record)
+            merged = "manual\n\n[Run #1]\n" + next_record
+            assert save("manual", seen, "delete-first", "initial") == merged
+            assert save("manual", seen, "delete-first", "initial") == merged
+            assert save("manual", merged, "delete-second", "delete-first") == "manual"
+            # Another editor deliberately restores the original text before a lost-response retry.
+            assert save(seen, "manual", "restore", "delete-second") == seen
+            retry = client.patch("/api/tasks/alpha/notes", json={
+                "notes": "manual", "expected_notes": seen, "save_id": "delete-first",
+                "expected_notes_revision": "initial",
+            })
+            assert retry.status_code == 409
+            latest = client.get("/api/tasks/alpha").json()
+            assert (latest["notes"], latest["notes_revision"]) == (seen, "restore")
+    finally:
+        runtime.shutdown()
+
+
 def test_pin_notes_env_and_rename_endpoints(tmp_path):
     workspace = _make_workspace(tmp_path, "main")
     _add_task(workspace, "alpha")

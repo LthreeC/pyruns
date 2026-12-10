@@ -59,25 +59,33 @@ from omegaconf import OmegaConf
 data = OmegaConf.to_container(cfg, resolve=True)
 ```
 
-### `pyruns.record(data=None, **kwargs)`
+### `pyruns.record(data=None, *values, **kwargs)`
 
-把当前运行的一次记录写入 `task_info.json["records"]`。
+在 Pyruns 启动的 Python 脚本中，可以像 `print` 一样将字符串和变量用逗号隔开。每个值经 `str()` 转成文本，值之间留一个空格，每次调用将整条消息追加到可编辑的 Notes，标注 `[Run #N]`。关键字参数更新本轮摘要。单独传一个字典也会更新摘要。若想把字典写进消息，可以用 `pyr.record("参数", params)`。
 
 示例：
 
 ```python
-pyruns.record(loss=0.31, acc=91.2)
+import pyruns as pyr
+
+epoch, loss = 3, 0.125
+pyr.record("epoch", epoch, "loss", loss)  # Notes 中显示 epoch 3 loss 0.125
+pyr.record(split="validation", acc=92.0)
 ```
 
 特点：
 
-- 同一次运行会合并到当前 run slot
+- 以上两次调用留下一个笔记段落，本轮摘要为 `{"split": "validation", "acc": 92.0}`。再次传文本会追加新段落；同名摘要字段取本轮最后一次写入的值。
+- 文本和手写笔记共同保存在任务目录 `task_info.json` 的 `notes` 字段中。Notes 总容量为 100 万字符，空间不足时保留原文、跳过整段并提示，同行的有效摘要字段仍会写入。适合实验结论和阶段备注，持续输出请用运行日志。
+- 第 N 轮的摘要在 `records[N-1]`。Manager 或 Monitor 的任务详情 → Info → 运行历史可查看该轮的 Record；Notes 页可编辑笔记。在终端用 `pyr show TASK@1` 查看，或用 `pyr export TASK -f csv` 将各轮摘要导成表。
 - 在非 Pyruns 环境下会静默返回
 - 持久化失败会在任务日志中输出一次去重 warning，但不会终止用户实验
 
 ### `pyruns.track(key=None, value=None, **kwargs)`
 
 向当前运行的指标序列追加数据，每次调用在成功持久化后返回；失败时的行为见下文说明。
+
+可以把一次调用当作一次观测，如 `pyruns.track(step=10, loss=0.4)`。每个键独立追加，缺失的键不会自动补空值。例如训练时每步记录 `step` 和 `loss`，每 100 步验证时另用 `pyruns.track(val_step=step, val_loss=val_loss)`，绘图时就能将每个验证值对应到实际训练步。高频观测可用下文的 `track_many()` 分批提交。
 
 示例：
 
@@ -89,7 +97,7 @@ pyruns.track("acc", 0.91)
 
 少量数据保存在 `task_info.json["tracks"]`。累计达到 1,024 个指标值或约 256 KiB
 曲线 JSON 时，自动迁移到任务目录的 `tracks.sqlite3`，后续调用只追加新数据。
-旧工作区无需手动迁移，`load_task_info()`、CLI `show` 和默认任务详情 API 仍返回完整曲线。
+旧工作区无需手动迁移。用 `pyr show TASK@1 --json` 读取 `selected_run.track`，第 1 轮的各指标分别对应一个数组。`load_task_info()` 和默认任务详情 API 也返回完整曲线。
 任务状态、`record()` 和摘要列表查询不会读取大曲线。
 
 Web UI 的详情和任务操作请求使用 `include_tracks=false`，跳过当前界面不展示的曲线数据；
@@ -322,7 +330,9 @@ pin / unpin 任务。
 }
 ```
 
-如果 notes 已被其他客户端修改，接口返回 `409 Conflict` 且不覆盖新内容。
+脚本在草稿打开期间通过 `pyr.record("epoch", epoch)` 追加的段落，会接在保存后的草稿末尾。用户可以编辑或删除打开草稿时已经看到的段落。
+
+网页保存时一并提交任务详情里的 `notes_revision` 作为 `expected_notes_revision`（首次为 `""`），并为本次编辑生成 `save_id`。API 客户端重试同一次保存时应复用这两个值，新编辑使用新的 `save_id`。脚本追加不改变手动编辑版本。如果其他用户修改了笔记，即使文字被改回原样，携带旧版本的请求也会收到 `409 Conflict`。这两个字段对旧客户端可选。
 
 Notes 和 Env 更新还应提交草稿载入时的 `expected_task_identity`（来自 `task_identity`）。
 原任务改名、移走后即使出现同名新任务且字段值相同，也会返回 `409`，避免写错对象。

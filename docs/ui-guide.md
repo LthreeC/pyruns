@@ -161,19 +161,19 @@ Shell 编辑器支持 `Ctrl+/`（macOS 用 `⌘+/`）给当前行或选中的多
 
 “来源模板只读”只限制保存回该模板；当前任务草稿仍然可以编辑和生成任务。
 
-## Runtime：运行环境与 GPU 调度
+## Runtime 与 GPU 队列
 
-GPU 等待（GPU wait）是 UI 的任务调度规则，适合在共享 GPU 机器上按显存与空闲率排队运行任务。
+GPU 队列（GPU Queue）按任务的 GPU 需求决定启动时机，适合在共享 GPU 机器上按显存与空闲率排队运行任务。
 
 侧栏 `Runtime` 有 `Python` 和 `Env` 两页。Python 页可以查看和复制当前解释器路径，Env 页可插入常用变量并修改值。点击 `Save` 后，修改会用于之后提交的任务。
 
-### GPU scheduling / GPU wait
+### GPU 队列
 
-在侧栏 `Runtime` 下方打开 `GPU scheduling`，开启 `Wait for GPUs` 并点击 `Save`。之后从网页提交的任务会等待 GPU 满足规则。`Reset` 恢复当前已保存的调度规则。CLI 的 `pyr exec` / `pyr run` 可通过 `--gpu-wait` 为单次提交开启等待。
+在侧栏 `Runtime` 下方打开 `GPU 队列`（GPU Queue），开启 `启用 GPU 队列` 并点击 `Save`。之后从网页提交的任务会等待 GPU 满足规则。`Reset` 恢复当前已保存的调度规则。CLI 的 `pyr exec` / `pyr run` 可通过 `--gpu-queue` 为单次提交开启等待。
 
 让多个任务依次用同一张卡时，在 `Runtime → Env` 中设置 `CUDA_VISIBLE_DEVICES=1`，确认各任务的 Env 和脚本都沿用这张卡。在 Manager 同时选中这些任务，把 `Workers` 设为 `1`，点击 `逐个运行`。任务按当前页面从上到下的顺序执行。即使首项等待 GPU，后面的任务也会等它结束或取消。失败和等待超时也会让队列继续。如果每项都要用两张卡，可将 `GPUs required` 设为 `2`，并把可见范围设为 `1,3`。
 
-顺序只限同一次批量提交。多次单独点击运行会创建独立提交。`Workers` 大于 `1` 时，满足 GPU 条件的任务可以先启动。CLI 的 `pyr -w shell run A B C -j 1 --gpu-wait device=1-8-70-0-0` 按命令中 A、B、C 的顺序使用 GPU 1，每次启动前要求至少 8 GiB 空闲显存、70% 空闲率，等待不限时。
+顺序只限同一次批量提交。多次单独点击运行会创建独立提交。`Workers` 大于 `1` 时，满足 GPU 条件的任务可以先启动。CLI 的 `pyr -w shell run A B C -j 1 --gpu-queue device=1-8-70-0-0` 按命令中 A、B、C 的顺序使用 GPU 1，每次启动前要求至少 8 GiB 空闲显存、70% 空闲率，等待不限时。
 
 `Maximum wait` 从提交时开始计时，包含前面任务的运行时间。需要排一整夜的任务时，可设为 `0`，或者给整个队列留出足够的时间。
 
@@ -191,9 +191,9 @@ GPU 页可设置多卡同型号检查。已有固定卡号或忽略可见范围�
 
 脚本会继承启动环境。此后执行 `export CUDA_VISIBLE_DEVICES=4`，后续训练进程就会看到 `4`。要保留网页选卡，同时允许脚本独立运行时默认用 `4`，可在 Bash 脚本中写 `export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-4}"`。任务详情中的运行环境记录的是启动时的值。
 
-GPU 等待参数直接显示在 GPU 页。关闭调度时可以查看当前阈值，开启后可修改。硬件预览检查当前显存、空闲率与型号条件。实际启动还会检查可见范围、GPU 预留和稳定时间。指标缺失时会继续等待有效读数。
+队列参数显示在 GPU 队列面板。关闭调度时可以查看当前阈值，开启后可修改。硬件预览检查当前显存、空闲率与型号条件。实际启动还会检查可见范围、GPU 预留和稳定时间。指标缺失时会继续等待有效读数。
 
-任务进入排队后，Monitor 会显示 `Waiting for GPU capacity`、已就绪/所需卡数、稳定时间、剩余等待时间以及每张 GPU 的显存、空闲率、预留和缺失指标等阻塞原因。完整的 CLI 五段规则、单位、指定卡写法和 `ready` / `blocked` 输出见 [GPU 空闲等待规则](cli-guide.md#gpu-wait)。
+任务进入排队后，Monitor 会显示 `Waiting for GPU capacity`、已就绪/所需卡数、稳定时间、剩余等待时间以及每张 GPU 的显存、空闲率、预留和缺失指标等阻塞原因。完整的 CLI 五段规则、单位、指定卡写法和 `ready` / `blocked` 输出见 [GPU 队列规则](cli-guide.md#gpu-wait)。
 
 ## Manager
 
@@ -257,6 +257,8 @@ Manager 和 Monitor 均支持 `Ctrl/Cmd+Shift+F` 聚焦并选中查询。在首�
 其中：
 
 - `Info` 显示任务模式、目录和完整 Run History
+- `Notes` 汇集手写笔记和脚本追加的段落。例如 `pyruns.record("epoch", epoch, "loss", loss)` 每次追加一条带运行编号的消息，可以继续编辑。打开草稿期间收到的脚本消息会在保存时保留。`pyruns.record(score=0.92)` 等摘要字段显示在 Info → Run History → 对应运行的 Record 中。
+- 两个人同时编辑时，面板保留双方版本。若双方修改了可明确区分的行，可选择「合并双方改动」，在编辑框中预览后保存。也可选择「我的草稿」，对照已保存版本手动修改。选择「已保存版本」并确认，会放弃草稿并重新读取服务器笔记。
 - `Config` 显示实际配置文件名和内容。Bash 任务直接执行 `config.sh`，Shell 新运行只写运行日志和记录。旧 Shell 快照仍可在运行历史中查看。
 - 展开一条运行记录后，点击 `Saved input` 查看可用的运行输入快照。Python 任务的 `runN.input.json` 保存启动时解析后的 YAML 和运行参数。点击 `Compare runs` 可比较已记录的输入、指标、耗时、状态、Git 来源与运行环境。
 - 比较内容仅在点击时读取，不加载训练曲线。旧运行没有保存输入时会明确提示，其余已记录信息仍可比较；正在运行的记录显示本次读取时的值。

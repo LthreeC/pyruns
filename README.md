@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/pypi/l/pyruns.svg)](https://github.com/LthreeC/pyruns/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-2563eb.svg)](https://lthreec.github.io/pyruns/)
 
-Pyruns 是一个磁盘优先、面向复现实验和终端任务的运行管理器。它把命令、配置、日志、环境、运行历史和指标保存在项目的 `_pyruns_` 目录中，并提供 Git 式一次性 CLI、GPU 空闲等待（GPU wait）、显存与利用率阈值、多 GPU 任务排队调度（`--gpu-wait`）和可选 Web UI。
+Pyruns 用 CLI 和可选的 Web 界面管理终端任务与 Python 实验。命令、配置、日志、运行环境和指标保存在项目的 `_pyruns_` 目录。需要等卡时，用 GPU 队列按显存和空闲率安排启动。
 
 ![Generator](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_generator.png)
 
@@ -74,7 +74,7 @@ pyr ui shell
 - 每个任务都有稳定目录，不再靠终端滚屏和记忆找结果。
 - 命令、参数、环境变量、日志、指标和 artifacts 一起落盘。
 - Shell 命令与 Python 配置实验使用同一套任务生命周期。
-- `--gpu-wait` 按卡数、每卡空闲显存和空闲率等待 GPU 达标后自动运行。
+- `--gpu-queue` 按卡数、每卡空闲显存和空闲率等待 GPU 达标后自动运行。
 - CLI 一次调用完成一件事，适合人、脚本、CI 和 AI agent。
 - 前台执行返回真实结果；批量任务任一失败，整体退出非零。
 - detached runner 独立于调用终端；Windows 上的任务进程和后台探测也不会弹出额外控制台窗口。
@@ -82,34 +82,19 @@ pyr ui shell
 
 ![Home](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_home.png)
 
-## 等待 GPU 空闲后自动运行
+## GPU 队列
 
-`exec` 和 `run` 都支持 `--gpu-wait`，按顺序完整填写五项启动条件：
-
-```text
-卡数-每卡空闲GiB-最低GPU空闲率%-连续满足秒数-最长等待小时
-```
+GPU 队列会在所需的卡同时满足显存和空闲率条件后启动任务。CLI 的 `exec` 和 `run` 都支持 `--gpu-queue`。已有脚本中的 `--gpu-wait` 仍然有效。
 
 ```bash
-pyr exec -n gpu-train -d --gpu-wait 2-20-70-15-2 -c "python train.py"
-# 也可保存完整的多行脚本，等待 GPU 后运行
-pyr exec -nt gpu-pipeline -d --gpu-wait 1-8-70-15-2 --stdin < pipeline.sh
+pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
+pyr -w shell wait gpu-train
+pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
 ```
 
-`2-20-70-15-2` 表示两张卡同时各自至少空闲 **20 GiB**、GPU 空闲率至少 **70%**，
-连续满足 **15 秒**后启动，最多排队 **2 小时**。空闲率是 `100 - GPU 利用率`；
-超时只限制排队，不限制命令运行时长。五项都必须提供，不能省略尾项。
-`-d` 让排队和运行都在后台进行。
+五个数依次是 **卡数、每卡最低空闲显存（GiB）、最低空闲率（%）、连续达标秒数、最长排队小时数**。上例需要两张卡，每张至少空闲 20 GiB、空闲率至少 70%，连续满足 15 秒后启动。2 小时只限制启动前的等待。`-d` 表示后台提交，重跑时可另选规则。
 
-等待输出会逐项显示卡数、每卡空闲显存与空闲率、连续达标时间、排队时长的当前值和要求，
-并标明 `ready` / `blocked` 及原因。例如 GPU 利用率 93% 对应空闲率 7%，未达到 100% 空闲的要求。
-
-CLI 规则仅本次运行生效，再次 `run` 时需要重新传入；不传 `--gpu-wait` 就不进行 GPU 等待。
-UI 的 Runtime 开关只影响之后从 UI 提交的任务，不会回溯修改已经排队或运行中的任务，也不会替 CLI 自动启用等待。
-
-使用 UI 时运行 `pyr ui` 或 `pyr ui shell`，打开侧栏 `Runtime -> GPU`，启用 `GPU scheduling` 后保存。UI 的 GPU scheduler 提供 `GPUs required`、`Minimum free memory (GiB)`、`Minimum GPU idle (%)`、`Stable for (sec)` 和 `Maximum wait (hr)`；高级设置还可选择自动分配或指定 GPU 编号、遵循 `CUDA_VISIBLE_DEVICES`、要求多卡同型号。Monitor 会显示排队任务的 `ready` / `blocked` 状态和每张卡的阻塞原因。
-用 `pyr show gpu-train` 查看本次规则和等待状态，`pyr metrics` 查看当前 GPU 指标。
-指定卡、单位等完整说明见 [CLI 指南](docs/cli-guide.md) 或 `pyr exec --help`。
+网页侧栏的 **GPU 队列** 使用相同的五项条件。启用并保存后，对之后从网页提交的任务生效。用 `CUDA_VISIBLE_DEVICES` 限定候选卡，也可要求多张卡型号相同。排队时在 Monitor 或 `pyr show gpu-train` 查看当前阻塞原因。[完整参数与指定卡示例](https://lthreec.github.io/pyruns/cli-guide#gpu-wait)
 
 ## Git 式 CLI
 
@@ -212,7 +197,7 @@ pyr exec -n pipeline -c "python preprocess.py && python train.py | tee train.log
 ```bash
 pyr exec -nt pipeline -d --stdin < pipeline.sh
 # 等待两张 GPU，每卡空闲 20 GiB、空闲率 70%，持续 15 秒，最多等 2 小时
-pyr exec -nt train -d --gpu-wait 2-20-70-15-2 --stdin < train.sh
+pyr exec -nt train -d --gpu-queue 2-20-70-15-2 --stdin < train.sh
 ```
 
 这会将全部正文保存为一个带时间戳的任务并后台执行，重跑使用保存的正文。
@@ -383,13 +368,15 @@ pyr -w train run baseline
 | --- | --- |
 | `pyruns.load()` | 加载当前任务配置并返回点号访问对象 |
 | `pyruns.read(path=None)` | 显式读取 YAML / JSON 配置 |
-| `pyruns.record(**kwargs)` | 保存当前 run 的最终指标 |
+| `pyruns.record(*values, **kwargs)` | 像 `print` 一样传入字符串和变量，按空格拼成一条 Notes；命名字段更新本轮摘要 |
 | `pyruns.track(**kwargs)` | 追加时间序列指标 |
+| `pyruns.track_many(points)` | 一次写入一批观测，适合高频指标，每批最多 1,024 条 |
 | `pyruns.get_task_dir()` | 返回当前任务目录 |
 | `pyruns.get_run_index()` | 返回当前 run 编号 |
 | `pyruns.artifact_dir()` | 创建并返回 `artifacts/runN` |
 
 ```python
+import os
 import pyruns
 
 cfg = pyruns.load()
@@ -398,9 +385,19 @@ for epoch in range(cfg.training.epochs):
     loss = train_one_epoch()
     pyruns.track(epoch=epoch, loss=loss)
 
-pyruns.record(final_loss=loss, seed=cfg.training.seed)
 model.save(os.path.join(pyruns.artifact_dir(), "model.pt"))
+pyruns.record("训练完成，最终损失", loss, final_loss=loss, seed=cfg.training.seed)
 ```
+
+`record`、`track` 和 `track_many` 都可以在 Pyruns 启动的 Shell 任务的 Python 子进程中使用。上例会在可编辑的 Notes 中追加一条带 `[Run #N]` 的消息，并更新本轮摘要里的 `final_loss` 和 `seed`。连续调用会留下多条消息。编辑笔记期间，脚本追加的内容会在保存时保留。两个人同时修改笔记时，页面保留双方版本。分别修改不同位置时，可预览合并结果，确认后再保存。改到同一行时，可对照已保存版本修改草稿。
+
+```bash
+pyr help record
+pyr -w train show baseline@1
+pyr -w train show baseline@1 --json
+```
+
+普通输出包含 Notes 和本轮摘要。JSON 的 `selected_run.track` 包含指标序列，各指标独立追加。只在验证时记录的数据可同时写入 `val_step` 和 `val_loss`，方便对应实际步数。
 
 ## 查询、日志和生命周期
 

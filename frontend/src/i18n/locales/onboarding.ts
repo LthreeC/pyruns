@@ -42,7 +42,7 @@ export default {
   'Select a task, read its logs': '选择任务，查看日志',
   'Find a task in this list to open its terminal output. Running tasks stream new output; completed tasks keep their logs for inspection and search.': '从这里找到并选择任务，右侧会显示终端输出。运行中的任务持续推送日志，已结束任务的日志也可以查看和搜索。',
   'Check the runtime': '认识运行环境',
-  'Runtime opens Python, environment-variable, and GPU-wait settings for this workspace.': '“运行环境”用于查看和设置当前工作区的 Python、环境变量和 GPU 等待条件。',
+  'Set Python and environment variables in Runtime. Open GPU Queue in the sidebar to set GPU requirements.': '在“运行环境”中设置 Python 和环境变量，在侧栏的“GPU 队列”中设置用卡条件。',
   'Settings for the next run': '为下一次运行准备设置',
   'These tabs separate Python, environment variables, and GPU settings. Review them before running tasks; this tour does not save any changes.': '这些标签分别管理 Python、环境变量和 GPU 设置。运行任务前可以在这里核对；引导不会保存任何更改。',
   'Choose your language': '切换界面语言',

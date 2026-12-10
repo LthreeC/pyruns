@@ -41,6 +41,7 @@ from pyruns._config import (
     ENV_KEY_CLI_TERMINAL_RUNTIME,
     MAX_MONITOR_CHUNK_SIZE,
     MAX_MONITOR_SCROLLBACK,
+    MAX_TASK_NOTES_CHARS,
     QUEUE_LOG_FILENAME,
 )
 from pyruns.core.task_manager import TaskStateConflict, stop_request_deadline
@@ -106,7 +107,6 @@ MONITOR_LOG_SAMPLE_SIZE = 32
 MONITOR_LOG_PRIORITY_SIZE = 24
 MONITOR_LOG_SAMPLE_TTL_SEC = 1.5
 MONITOR_LOG_CACHE_SIZE = 800
-MAX_TASK_NOTES_CHARS = 1_000_000
 MAX_ENVIRONMENT_ITEMS = 1_024
 MAX_UI_WORKERS = 32
 WORKSPACE_OPEN_TIMEOUT_SEC = 15.0
@@ -420,6 +420,8 @@ class TaskNotesRequest(RequestModel):
 
     notes: str = Field(default="", max_length=MAX_TASK_NOTES_CHARS)
     expected_notes: str = Field(max_length=MAX_TASK_NOTES_CHARS)
+    save_id: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_notes_revision: str | None = Field(default=None, max_length=80)
     expected_task_identity: str | None = Field(default=None, max_length=128)
 
 
@@ -1476,6 +1478,8 @@ def create_app(
                 task_name,
                 payload.notes,
                 payload.expected_notes,
+                save_id=payload.save_id,
+                expected_notes_revision=payload.expected_notes_revision,
                 include_tracks=include_tracks,
                 expected_task_identity=payload.expected_task_identity,
             )

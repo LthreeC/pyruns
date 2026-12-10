@@ -1020,7 +1020,7 @@ def test_react_runtime_panel_exposes_gpu_scheduler_settings():
     types = FRONTEND_TYPES.read_text(encoding="utf-8")
 
     assert "type RuntimePage = 'python' | 'env' | 'gpu'" in runtime_panel
-    assert "GPU scheduling" in runtime_panel
+    assert "GPU Queue" in runtime_panel
     assert "<ToggleSwitch" in runtime_panel
     assert "checked={gpuSchedulerEnabled}" in runtime_panel
     assert 'role="switch"' in toggle_switch
@@ -1309,7 +1309,8 @@ def test_react_task_detail_save_responses_only_confirm_the_submitted_draft():
     assert "const notesDraftRevisionRef = useRef(0)" in source
     assert "const envDraftRevisionRef = useRef(0)" in source
     assert "const draftRevision = notesDraftRevisionRef.current" in notes_save
-    assert "notesDraftRevisionRef.current === draftRevision" in notes_save
+    assert "const continuedTyping = notesDraftRevisionRef.current !== draftRevision" in notes_save
+    assert "if (!continuedTyping)" in notes_save
     assert "notesDraftRevisionRef.current += 1" in source
     assert "const draftRevision = envDraftRevisionRef.current" in env_save
     assert "if (envDraftRevisionRef.current === draftRevision)" in env_save

@@ -429,10 +429,16 @@ export const reorderTasks = (items: { name: string; pinned: boolean }[]) =>
     body: JSON.stringify({ items }),
   })
 
-export const updateNotes = (name: string, notes: string, expectedNotes: string, expectedTaskIdentity?: string | null) =>
+export const updateNotes = (
+  name: string, notes: string, expectedNotes: string, expectedTaskIdentity?: string | null,
+  saveId?: string, expectedNotesRevision?: string,
+) =>
   request<{ ok: boolean; task: Task }>(`/api/tasks/${encodeURIComponent(name)}/notes?include_tracks=false`, {
     method: 'PATCH',
-    body: JSON.stringify({ notes, expected_notes: expectedNotes, expected_task_identity: expectedTaskIdentity ?? undefined }),
+    body: JSON.stringify({
+      notes, expected_notes: expectedNotes, expected_task_identity: expectedTaskIdentity ?? undefined,
+      save_id: saveId, expected_notes_revision: expectedNotesRevision,
+    }),
   })
 
 export const updateEnv = (name: string, env: Record<string, any>, expectedEnv: Record<string, any>, expectedTaskIdentity?: string | null) =>

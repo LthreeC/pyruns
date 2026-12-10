@@ -617,6 +617,31 @@ def test_detached_submission_never_installs_foreground_interrupt_cleanup(monkeyp
     ) == 0
 
 
+def test_shell_python_records_text_and_batch_without_a_config_payload(tmp_path):
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / "_pyruns_")))
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import os\nimport pyruns as pyr\n"
+        "assert '__PYRUNS_CONFIG__' not in os.environ\n"
+        "score = 0.93\n"
+        "pyr.record('first\\nsecond', score, score=score)\n"
+        "pyr.track_many([{'step': 1, 'loss': 0.4}, {'step': 2, 'loss': 0.2}])\n",
+        encoding="utf-8",
+    )
+    command = _render_argument_command([sys.executable, str(probe)], str(workspace))
+    for args in (["exec", "-n", "notebook", "-c", command], ["-w", "shell", "run", "notebook"]):
+        completed = subprocess.run(
+            _source_cli_command(*args), cwd=tmp_path, env=_source_env(),
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    info = load_task_info(str(workspace / TASKS_DIR / "notebook"))
+    assert info["notes"] == "[Run #1]\nfirst\nsecond 0.93\n\n[Run #2]\nfirst\nsecond 0.93"
+    assert info["records"] == [{"score": 0.93}] * 2
+    assert info["tracks"] == [{"step": [1, 2], "loss": [0.4, 0.2]}] * 2
+
+
 def test_foreground_exec_sigint_stops_and_verifies_the_managed_process(tmp_path):
     from pyruns.utils.process_utils import process_identity_matches
     from pyruns.utils.run_result import recover_run_result

@@ -96,9 +96,10 @@ def _source_cli(*args: str) -> list[str]:
 
 
 @pytest.mark.parametrize("rule", ["2-20-70-15-2", "2-20GiB-70%-15SEC-2HR"])
-def test_exec_gpu_wait_preview_uses_fixed_ui_units_without_creating_files(tmp_path, rule):
+@pytest.mark.parametrize("option", ["--gpu-queue", "--gpu-wait"])
+def test_exec_gpu_wait_preview_uses_fixed_ui_units_without_creating_files(tmp_path, rule, option):
     result = _run_cli(
-        tmp_path, "exec", "--gpu-wait", rule, "--dry-run", "--json", "--stdin",
+        tmp_path, "exec", option, rule, "--dry-run", "--json", "--stdin",
         input_text="echo preview\n",
     )
     assert result.returncode == 0, result.stderr
@@ -135,7 +136,7 @@ def test_exec_gpu_wait_is_passed_to_submission_without_becoming_task_default(tmp
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(TaskGenerator, "create_shell_task", create)
     monkeypatch.setattr(commands, "_submit_and_wait", submit)
-    assert main(["exec", "-n", "gpu-script", "--gpu-wait", "1-8-70-0-1", "-c", "echo saved"]) == 0
+    assert main(["exec", "-n", "gpu-script", "--gpu-queue", "1-8-70-0-1", "-c", "echo saved"]) == 0
     assert submitted == [{"workers": 1, "detach": False, "gpu_wait_rule": "1-8-70-0-1", "created": True}]
     assert "gpu_wait_rule" not in load_task_info(created[0]["dir"])
 
@@ -355,6 +356,9 @@ def test_no_args_prints_layered_help_without_workspace(tmp_path, capsys, monkeyp
     assert "nearest project found from the current directory" in output
     assert "Quick start -- track one terminal command:" in output
     assert "pyr run check" in output
+    assert 'pyr.record("Validation accuracy:", score, accuracy=score)' in output
+    assert "pyr help record" in output
+    assert "pyr.track_many(" in output
     assert "pyr ui shell" in output
     assert "pyr help -a" not in output
     assert "show command options (for example, ui --port)" in output
@@ -379,6 +383,20 @@ def test_help_wraps_to_a_narrow_terminal(monkeypatch):
         lines = help_text.splitlines()
         assert lines, topic
         assert [line for line in lines if len(line) > 72] == [], topic
+
+
+def test_record_help_is_discoverable_by_python_name_without_a_workspace(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for topic in ("record", "pyr.record", "pyruns.record"):
+        assert main(["help", topic]) == 0
+        guide = capsys.readouterr().out
+        assert "import pyruns as pyr" in guide
+        assert 'pyr.record("Correct:", correct, "of", total, accuracy=correct / total)' in guide
+        assert "Outside a Pyruns task, record() returns without saving." in guide
+        assert 'pyr exec -n example -c "python example.py"' in guide
+        assert "pyr -w shell show example@1 --json" in guide
+        assert "selected_run.record" in guide
+    assert not (tmp_path / "_pyruns_").exists()
 
 
 def test_help_all_lists_advanced_commands_without_workspace(tmp_path):
@@ -439,7 +457,7 @@ def test_official_entrypoints_render_their_own_complete_help(
     assert "Pyruns options can come before or after it" in help_content
     assert "Reruns read the original script path again" in command_help.stdout
     assert "Quoted shell command (-c; also supports pipes" in command_help.stdout
-    assert "--gpu-wait COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS" in command_help.stdout
+    assert "--gpu-queue COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS" in command_help.stdout
     assert "GPU idle percent = 100 - reported GPU utilization" in command_help.stdout
     assert "All requested GPUs must qualify together" in command_help.stdout
     assert "timeout 0 waits indefinitely" in command_help.stdout
@@ -593,7 +611,7 @@ def test_exec_accepts_options_after_quoted_command_without_rewriting_command_tex
             "after-command",
             "-d",
             "--json",
-            "--gpu-wait",
+            "--gpu-queue",
             "2-20-70-15-2",
         )
     )
@@ -3131,9 +3149,9 @@ def test_show_hides_internal_gpu_disable_but_keeps_explicit_rules(tmp_path, caps
         human = capsys.readouterr().out
         assert commands.cmd_show(SimpleNamespace(json_output=True), args, manager) == 0
     if rule == "off":
-        assert "GPU rule:" not in human
+        assert "GPU Queue:" not in human
     else:
-        assert f"GPU rule:   {rule}" in human
+        assert f"GPU Queue:  {rule}" in human
     record = json.loads(capsys.readouterr().out)
     assert record["gpu_wait_rule"] == (None if rule == "off" else rule)
     assert load_task_info(task["dir"])["_gpu_wait_override"] == override
