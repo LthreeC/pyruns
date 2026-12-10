@@ -9214,13 +9214,17 @@ def test_logs_websocket_idle_tail_skips_log_listing_but_catches_up(tmp_path):
     client = TestClient(create_app(runtime))
     offset = log_file.stat().st_size
     polled = threading.Event()
+    appended = threading.Event()
     identity_calls = 0
 
     def track_stat(task_dir, name):
         nonlocal identity_calls
         identity_calls += 1
-        if identity_calls >= 3:
+        if identity_calls == 3:
             polled.set()
+            # Sample the completed append. During write(), Linux stat may
+            # already show a new mtime at the old size, warranting a reset.
+            assert appended.wait(5)
         return stat_task_log(task_dir, name)
 
     with (
@@ -9233,11 +9237,14 @@ def test_logs_websocket_idle_tail_skips_log_listing_but_catches_up(tmp_path):
         with client.websocket_connect(
             f"/api/tasks/alpha/logs/stream?log_file_name=run1.log&offset={offset}"
         ) as websocket:
-            assert polled.wait(2)
-            assert get_logs.call_count == 1
-            assert list_logs.call_count == 0
-            with log_file.open("a", encoding="utf-8") as handle:
-                handle.write("after idle\n")
+            try:
+                assert polled.wait(2)
+                assert get_logs.call_count == 1
+                assert list_logs.call_count == 0
+                with log_file.open("a", encoding="utf-8") as handle:
+                    handle.write("after idle\n")
+            finally:
+                appended.set()
             payload = _receive_stream_data(websocket)
 
     assert payload["type"] == "chunk"
