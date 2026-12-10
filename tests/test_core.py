@@ -3636,7 +3636,8 @@ def test_cold_unreadable_running_metadata_is_neutral_and_recovers(tmp_path):
     (task_dir / CONFIG_FILENAME).write_text("epochs: 1\n", encoding="utf-8")
     info_path = task_dir / TASK_INFO_FILENAME
     recorded = info_path.read_bytes()
-    manager = _make_task_manager(tmp_path, lazy_scan=True, owns_task_lifecycle=False, read_only_refresh=True)
+    # The first scan must see the injected read failure, including on fast disks.
+    manager = _make_task_manager(tmp_path, lazy_scan=None, owns_task_lifecycle=False, read_only_refresh=True)
 
     with patch("pyruns.core.task_manager.load_task_metadata", side_effect=PermissionError("temporarily unavailable")):
         manager.scan_disk()
