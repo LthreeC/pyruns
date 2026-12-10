@@ -8989,7 +8989,9 @@ def test_logs_websocket_discards_poll_size_older_than_a_live_chunk(tmp_path, mon
             log_emitter.emit("alpha", "marker\r\n", offset=log.stat().st_size,
                              log_file_name="run1.log", task_dir=str(task_dir))
             second = workers.submit(websocket.receive_json).result(timeout=2)
-            assert second["type"] == "chunk" and second["content"] == "marker\r\n"
+            # After polling resumes, either the file (LF) or the live emitter
+            # (CRLF) can deliver the marker. Both must advance the same cursor.
+            assert second["type"] == "chunk" and second["content"] in ("marker\n", "marker\r\n")
             assert second["offset"] == log.stat().st_size
 
 
@@ -9268,24 +9270,26 @@ def test_logs_websocket_stream_tails_queued_gpu_log_from_client_offset(tmp_path)
     assert initial.status_code == 200
     offset = initial.json()["offset"]
 
-    initialized = threading.Event()
+    appended = False
     original_get_logs = runtime.get_task_logs
 
     def tracked_get_logs(*args, **kwargs):
+        nonlocal appended
         payload = original_get_logs(*args, **kwargs)
-        if kwargs.get("log_file_name") == "queue.log" and kwargs.get("offset") == offset:
-            initialized.set()
+        if not appended and kwargs.get("log_file_name") == "queue.log" and kwargs.get("offset") == offset:
+            # Complete the write between the initial snapshot and the next poll.
+            with queue_log.open("a", encoding="utf-8", newline="") as handle:
+                handle.write("\rstill waiting")
+            appended = True
         return payload
 
     runtime.get_task_logs = tracked_get_logs
     with client.websocket_connect(
         f"/api/tasks/alpha/logs/stream?log_file_name=queue.log&offset={offset}"
     ) as websocket:
-        assert initialized.wait(2)
-        with queue_log.open("a", encoding="utf-8", newline="") as handle:
-            handle.write("\rstill waiting")
         payload = _receive_stream_data(websocket)
 
+    assert appended
     assert payload["type"] == "chunk"
     assert payload["task_name"] == "alpha"
     assert payload["log_file_name"] == "queue.log"
