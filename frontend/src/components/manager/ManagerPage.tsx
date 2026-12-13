@@ -447,7 +447,7 @@ export default function ManagerPage() {
       records: current.records,
       tracks: current.tracks,
     }
-    setDetailTask(next)
+    setDetailTask(latest => latest === current ? next : latest)
     if (taskDetailRefreshKey(current) !== taskDetailRefreshKey(refreshed)) {
       loadDetailTask(next)
     }
@@ -1223,10 +1223,12 @@ export default function ManagerPage() {
           task={detailTask}
           onClose={closeDetailPanel}
           onTaskUpdated={updatedTask => {
+            detailRequestSeqRef.current += 1
+            detailRequestControllerRef.current?.abort()
+            setDetailTask(current => current?.name === updatedTask.name ? updatedTask : current)
             useTaskStore.setState(state => ({
               tasks: state.tasks.map(task => task.name === updatedTask.name ? { ...task, ...updatedTask } : task),
             }))
-            setDetailTask(current => current?.name === updatedTask.name ? updatedTask : current)
           }}
           onRefresh={fetchTasks}
         />

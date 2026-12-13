@@ -9,7 +9,8 @@ import { useThemeStore } from '@/store'
 import { metricRows } from '@/utils/runComparison'
 import RecordPlot from './RecordPlot'
 import { lineColor } from './trackPlot'
-import { MAX_LINES, runLabel, type Card, type RunData, type RunRef } from './trackView'
+import { metricNames } from './trackSeries'
+import { MAX_LINES, comparisonMetric, numericFields, runLabel, type Card, type RunData, type RunRef } from './trackView'
 
 export function TrackOptions({ card, runs, metrics, close, apply }: {
   card: Card; runs: RunData[]; metrics: string[]; close: () => void; apply: (next: Card) => void
@@ -21,8 +22,10 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
   const primary = columns.get(card.metric)
   const axes = [...columns].filter(([key, s]) => key !== card.metric && s.ordered && s.count === primary?.count)
   const grouping = runs.length > 1 && draft.mean
+  const comparisons = runs.slice(1)
+  const needsChoice = comparisons.some(run => !run.traces.has(card.metric) || comparisonMetric(card, run) !== card.metric)
   return (
-    <ConfirmDialog open title={t('Chart settings') + ' · ' + (card.title || card.metric)} confirmLabel={t('Apply')}
+    <ConfirmDialog open title={t('Chart settings') + ' · ' + (card.title || primary?.title || card.metric)} confirmLabel={t('Apply')}
       onConfirm={() => apply(draft)} onCancel={close}>
       <div className="track-form">
         <div className="track-switch" role="group" aria-label={t('Chart type')}>
@@ -33,6 +36,29 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
             <ChartColumn size={16} />{t('Histogram')}
           </button>
         </div>
+        {comparisons.length > 0 && (
+          <details className="track-scale" open={needsChoice}>
+            <summary>{t('Compare metrics')} · {card.metric}</summary>
+            {comparisons.map(run => {
+              const label = runLabel(run)
+              const keys = metricNames(run.traces)
+              const value = comparisonMetric(draft, run)
+              return <label className="track-setting track-mapping" key={label}>
+                <span className="truncate" title={label}>{label}</span>
+                <select aria-label={t('Metric for {{run}}', { run: label })} value={value}
+                  onChange={e => {
+                    const next = { ...draft.comparisons }
+                    if (e.target.value === card.metric) delete next[label]
+                    else next[label] = e.target.value
+                    set({ ...draft, comparisons: next, mean: false })
+                  }}>
+                  {!keys.includes(value) && <option value={value}>{value} · {t('Missing')}</option>}
+                  {keys.map(key => <option key={key} value={key}>{key}</option>)}
+                </select>
+              </label>
+            })}
+          </details>
+        )}
         {draft.histogram ? <p>{t('Each bar shows the share of samples in a value range. Runs use the same bins.')}</p> : <>
           {runs.length > 1 && <label className="track-check">
             <input type="checkbox" checked={!!draft.mean} onChange={e => set({ ...draft, mean: e.target.checked })} />
@@ -57,21 +83,24 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
               aria-label={t('Smoothing')} onChange={e => set({ ...draft, smoothing: Number(e.target.value) })} />
             <output>{(draft.smoothing ?? 0).toFixed(2)}</output>
           </label>}
-          <label className="track-setting">
-            <span>{t('X axis')}</span>
-            <select aria-label={t('X axis')} value={JSON.stringify(draft.axis) ?? 'auto'}
-              onChange={e => set({ ...draft, axis: e.target.value === 'auto' ? undefined : JSON.parse(e.target.value) })}>
-              <option value="auto">{t('Auto')} · {primary?.axis || t('Sample')}</option>
-              <option value="null">{t('Sample')}</option>
-              {axes.map(([name]) => <option key={name} value={JSON.stringify(name)}>{name}</option>)}
-            </select>
-          </label>
-          <div className="track-checks">
-            {(['logX', 'logY'] as const).map(key => <label key={key} className="track-check">
-              <input type="checkbox" checked={!!draft[key]} onChange={e => set({ ...draft, [key]: e.target.checked })} />
-              {key === 'logX' ? t('Log X') : t('Log Y')}
-            </label>)}
-          </div>
+          <details className="track-scale" open={card.axis !== undefined || !!card.logX || !!card.logY}>
+            <summary>{t('Axis settings')}</summary>
+            <label className="track-setting">
+              <span>{t('X axis')}</span>
+              <select aria-label={t('X axis')} value={JSON.stringify(draft.axis) ?? 'auto'}
+                onChange={e => set({ ...draft, axis: e.target.value === 'auto' ? undefined : JSON.parse(e.target.value) })}>
+                <option value="auto">{t('Auto')} · {primary?.axis || t('Sample')}</option>
+                <option value="null">{t('Sample')}</option>
+                {axes.map(([name]) => <option key={name} value={JSON.stringify(name)}>{name}</option>)}
+              </select>
+            </label>
+            <div className="track-checks">
+              {(['logX', 'logY'] as const).map(key => <label key={key} className="track-check">
+                <input type="checkbox" checked={!!draft[key]} onChange={e => set({ ...draft, [key]: e.target.checked })} />
+                {key === 'logX' ? t('Log X') : t('Log Y')}
+              </label>)}
+            </div>
+          </details>
         </>}
         <button className="track-link" onClick={() => set({ metric: card.metric, title: card.title })}>{t('Reset chart settings')}</button>
       </div>
@@ -79,10 +108,9 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
   )
 }
 
-type View = 'choose' | 'table' | 'scatter' | 'parallel'
-
-const Summary = memo(function Summary({ refs, view }: { refs: RunRef[]; view: View }) {
+const Summary = memo(function Summary({ refs }: { refs: RunRef[] }) {
   const { t } = useTranslation()
+  const [view, setView] = useState('table')
   const [different, setDifferent] = useState(false)
   const [data, setData] = useState<RunComparison[]>()
   const [error, setError] = useState('')
@@ -103,31 +131,41 @@ const Summary = memo(function Summary({ refs, view }: { refs: RunRef[]; view: Vi
   const fields = keys.map(key => ({
     key, cells: records.map(r => r.has(key) && r.get(key) !== 'Not recorded' ? r.get(key)! : '—'),
   }))
-  if (view !== 'table') return <RecordPlot rows={fields} runs={refs} parallel={view === 'parallel'} />
-  const shown = different ? fields.filter(f => new Set(f.cells).size > 1) : fields
+  const changes = fields.filter(f => new Set(f.cells).size > 1)
+  const shown = different ? changes : fields
+  const numeric = numericFields(fields)
+  const canPlot = numeric.length >= 2 && numeric.some(f => f.min !== f.max)
   return <>
-    {fields.length > 0 && <label className="track-check">
-      <input type="checkbox" checked={different} onChange={e => setDifferent(e.target.checked)} />
-      {t('Show differences only')}
-    </label>}
-    <div className="track-results">
-      {shown.length ? <table>
-        <thead><tr><th scope="col">{t('Field')}</th>{refs.map(r => <th key={runLabel(r)} scope="col">{runLabel(r)}</th>)}</tr></thead>
-        <tbody>{shown.map(({ key, cells }) => <tr key={key}><th scope="row">{key}</th>{cells.map((cell, i) =>
-          <td className={cell !== cells[0] ? 'changed' : ''} key={i}>{cell}</td>)}</tr>)}</tbody>
-      </table> : <p>{different ? t('All recorded fields match.') : t('No recorded fields.')}</p>}
-      {data.every(item => !item.input_diff.available) ? <p>{t('Input snapshot unavailable')}</p> :
-        data.map(({ input_diff: diff, right }) => {
-          if (!diff.available || diff.equal) return <p key={right.reference}>
-            {right.reference} · {diff.available ? t('Run inputs are identical.') : t('Input snapshot unavailable')}
-          </p>
-          return <details key={right.reference}>
-            <summary>{right.reference} · {t('{{count}} input fields changed.', { count: diff.changed_fields.length })}</summary>
-            {diff.diff && <pre>{diff.diff}</pre>}
-            {diff.truncated && <span>{t('Diff truncated')}</span>}
-          </details>
-        })}
-    </div>
+    {fields.length > 0 && <div className="track-results-bar">
+      {!changes.length ? <p role="status">{t('All recorded fields match.')}</p> :
+        view === 'table' && changes.length < fields.length && <label className="track-check">
+          <input type="checkbox" checked={different} onChange={e => setDifferent(e.target.checked)} />
+          {t('Show differences only')}
+        </label>}
+      {canPlot && <select aria-label={t('Comparison view')} value={view} onChange={e => setView(e.target.value)}>
+        <option value="table">{t('Table')}</option>
+        <option value="scatter">{t('Scatter plot')}</option>
+        <option value="parallel">{t('Parallel coordinates')}</option>
+      </select>}
+    </div>}
+    {view !== 'table' ? <RecordPlot fields={numeric} runs={refs} parallel={view === 'parallel'} /> :
+      <div className="track-results">
+        {shown.length ? <table>
+          <thead><tr><th scope="col">{t('Field')}</th>{refs.map(r => <th key={runLabel(r)} scope="col">{runLabel(r)}</th>)}</tr></thead>
+          <tbody>{shown.map(({ key, cells }) => <tr key={key}><th scope="row">{key}</th>{cells.map((cell, i) =>
+            <td className={cell !== cells[0] ? 'changed' : ''} key={i}>{cell}</td>)}</tr>)}</tbody>
+        </table> : <p>{t('No recorded fields.')}</p>}
+        {data.some(item => item.input_diff.available) && data.map(({ input_diff: diff, right }) => {
+            if (!diff.available || diff.equal) return <p key={right.reference}>
+              {right.reference} · {diff.available ? t('Run inputs are identical.') : t('Input snapshot unavailable')}
+            </p>
+            return <details key={right.reference}>
+              <summary>{right.reference} · {t('{{count}} input fields changed.', { count: diff.changed_fields.length })}</summary>
+              {diff.diff && <pre>{diff.diff}</pre>}
+              {diff.truncated && <span>{t('Diff truncated')}</span>}
+            </details>
+          })}
+      </div>}
   </>
 })
 
@@ -142,9 +180,7 @@ export function CompareTracks({ runs, limit, close, apply }: {
   const [more, setMore] = useState(false)
   const [error, setError] = useState('')
   const dark = useThemeStore(s => s.theme === 'dark')
-  const [view, setView] = useState<View>('choose')
-  const summary = view !== 'choose'
-  const tabs = { choose: t('Choose runs'), table: t('Parameters & results'), scatter: t('Scatter plot'), parallel: t('Parallel coordinates') }
+  const [summary, setSummary] = useState(false)
   const [numbers, setNumbers] = useState<Record<string, string>>({})
   useEffect(() => {
     if (summary) return
@@ -167,10 +203,12 @@ export function CompareTracks({ runs, limit, close, apply }: {
     onCancel={close} onConfirm={() => apply(selected)}>
     <div className="track-form track-compare">
       <div className="track-switch" role="group" aria-label={t('Compare runs')}>
-        {(Object.keys(tabs) as View[]).map(key => <button key={key} aria-pressed={view === key}
-          disabled={key !== 'choose' && selected.length < 2} onClick={() => setView(key)}>{tabs[key]}</button>)}
+        <button aria-pressed={!summary} onClick={() => setSummary(false)}>{t('Choose runs')}</button>
+        <button aria-pressed={summary} disabled={selected.length < 2} onClick={() => setSummary(true)}>
+          {t('Parameters & results')}
+        </button>
       </div>
-      {summary ? <Summary refs={selected} view={view} /> : <>
+      {summary ? <Summary refs={selected} /> : <>
         <div className="track-selected">
           {selected.map((item, i) => <div key={runLabel(item)} title={runLabel(item)}>
             <i style={{ background: lineColor(i, dark) }} />

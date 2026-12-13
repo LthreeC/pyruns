@@ -1,4 +1,4 @@
-import { axisValue, compact, MAX_POINTS, rawValue, type Series, type TrackPoint } from './trackSeries'
+import { axisValue, compact, MAX_POINTS, nearest, rawValue, type Series, type TrackPoint } from './trackSeries'
 
 export interface Field {
   key: string
@@ -20,6 +20,7 @@ export interface Card {
   metric: string
   title: string
   extra?: string[]
+  comparisons?: Record<string, string>
   smoothing?: number
   axis?: string | null // undefined = inferred, null = sample number
   logX?: boolean
@@ -42,12 +43,22 @@ export interface Curve {
   series: Series
   raw?: Series
   mean?: boolean
+  samples?: Input
   slot: number
 }
 
 export type PlotIssue = 'axis' | 'missing' | 'log' | 'limit' | 'overlap' | 'repeated' | 'range'
 export const MAX_LINES = 6
 export const runLabel = (ref: RunRef) => ref.task + ' #' + ref.run
+
+export function comparisonMetric(card: Card, run: RunRef) {
+  return card.comparisons?.[runLabel(run)] || card.metric
+}
+
+export function comparisonLabel(card: Card, run: RunRef) {
+  const metric = comparisonMetric(card, run)
+  return metric === card.metric ? runLabel(run) : runLabel(run) + ' · ' + metric
+}
 
 export function readCards(key: string): Card[] | null {
   try {
@@ -78,13 +89,36 @@ function lowerBound(xs: Series | undefined, count: number, value: number) {
   return lo
 }
 
+// A drawing bucket can span hundreds of steps. Look up the original sample
+// without scanning history or rebuilding the plot on every pointer move.
+export function pointAt(line: Curve, x: number, direction = 0): TrackPoint {
+  const { series, samples } = line
+  const { points } = series
+  const pos = nearest(series, x)
+  const fallback = points[Math.max(0, Math.min(points.length - 1, pos + direction))]
+  // New pages can evict the raw cache between paints.
+  if (!samples?.data.raw || (samples.axis && (!samples.axis.raw ||
+      !samples.axis.ordered || samples.axis.count !== samples.data.count))) return fallback
+  const { data, axis } = samples
+  const at = (i: number) => axis ? rawValue(axis, i) : i + 1
+  let i = Math.min(data.count - 1, lowerBound(axis, data.count, x))
+  if (i && x - at(i - 1) < at(i) - x) i--
+  i += direction
+  if (i < 0 || i >= data.count) return fallback
+  const step = at(i), y = rawValue(data, i)
+  if (!Number.isFinite(y) || step < axisValue(series, points[0]) ||
+      step > axisValue(series, points[points.length - 1])) return fallback
+  return { x: step, y, n: i + 1 }
+}
+
 function emptySeries(axis: string): Series {
   return { axis: axis || 'Sample', points: [], count: 0, ordered: false }
 }
 
-function push(series: Series, x: number, y: number, sd?: number, gap = false) {
+function push(series: Series, x: number, y: number, sd?: number, gap = false, rawY?: number) {
   const point: TrackPoint = { n: ++series.count, x, y }
   if (sd !== undefined) point.sd = sd
+  if (rawY !== undefined) point.rawY = rawY
   if (gap) point.gap = true
   series.points.push(point)
   if (series.points.length > MAX_POINTS) compact(series)
@@ -98,7 +132,7 @@ function kind(axis: string) {
 // A reset page replaces the source Series, invalidating its derived points.
 interface ViewCache {
   bins?: WeakMap<Series, { start: number; width: number; counts: number[]; next: number; total: number }>
-  mean?: { inputs: Input[]; positions: number[]; series: Series }
+  mean?: { inputs: Input[]; positions: number[]; series: Series; gap: boolean }
   projections?: Map<number, {
     data: Series; axis?: Series; series: Series; raw?: Series
     next: number; mass: number; value: number; gap: boolean
@@ -112,7 +146,7 @@ function aggregate(inputs: Input[], cache: ViewCache, zoom?: Zoom) {
   if (!cache.mean || !previous || inputs.length !== previous.length ||
       inputs.some((s, i) => s.data !== previous[i].data || s.axis !== previous[i].axis)) {
     cache.mean = {
-      inputs, series: emptySeries(inputs[0].name),
+      inputs, series: emptySeries(inputs[0].name), gap: false,
       positions: inputs.map(input => lowerBound(input.axis, input.data.count, zoom?.left ?? -Infinity)),
     }
   }
@@ -129,12 +163,13 @@ function aggregate(inputs: Input[], cache: ViewCache, zoom?: Zoom) {
       if (positions[k] === data.count) break outer
       if (xAt(k) !== x) { positions[0]++; continue outer }
       const y = rawValue(data, positions[k])
-      if (!Number.isFinite(y)) { positions[0]++; continue outer }
+      if (!Number.isFinite(y)) { cache.mean.gap = true; positions[0]++; continue outer }
       const delta = y - mean
       mean += delta / (k + 1)
       squares += delta * (y - mean)
     }
-    push(series, x, mean, Math.sqrt(Math.max(0, squares / inputs.length)))
+    push(series, x, mean, Math.sqrt(Math.max(0, squares / inputs.length)), cache.mean.gap)
+    cache.mean.gap = false
     for (let k = 0; k < inputs.length; k++) positions[k]++
   }
   return series
@@ -174,7 +209,7 @@ function project(input: Input, weight: number, cache: ViewCache, zoom?: Zoom): C
     }
     if (zoom && x < zoom.left) continue
     if (raw && raw !== data) push(raw, x, y, undefined, gap)
-    push(series, x, weight ? value : y, undefined, gap)
+    push(series, x, weight ? value : y, undefined, gap, weight ? y : undefined)
     gap = false
   }
   Object.assign(state, { value, mass, gap, next })
@@ -183,20 +218,21 @@ function project(input: Input, weight: number, cache: ViewCache, zoom?: Zoom): C
 
 // Equal-width bins across runs. Reuse the counts for new observations while
 // the bin edges are unchanged. The overview cannot supply frequencies.
-function distribution(metric: string, runs: RunData[], cache: ViewCache) {
+function distribution(card: Card, runs: RunData[], cache: ViewCache) {
+  const { metric } = card
   const issues = new Set<PlotIssue>()
   const lines: Curve[] = []
   const bins = cache.bins ??= new WeakMap()
   let low = Infinity, high = -Infinity
   runs.forEach((run, slot) => {
-    const series = run.traces.get(metric)
+    const series = run.traces.get(comparisonMetric(card, run))
     if (!series?.points.length || run.error) { issues.add('missing'); return }
     if (!series.raw) { issues.add('limit'); return }
     for (const p of series.points) {
       low = Math.min(low, p.y)
       high = Math.max(high, p.y)
     }
-    lines.push({ series, label: runs.length > 1 ? runLabel(run) : metric, slot })
+    lines.push({ series, label: runs.length > 1 ? comparisonLabel(card, run) : metric, slot })
   })
   if (lines.length) {
     const stride = (high - low) / 20
@@ -238,7 +274,7 @@ function distribution(metric: string, runs: RunData[], cache: ViewCache) {
 export function buildView(card: Card, runs: RunData[], zoom?: Zoom, cache: ViewCache = {}) {
   const issues = new Set<PlotIssue>()
   const lines: Curve[] = []
-  if (card.histogram) return distribution(card.metric, runs, cache)
+  if (card.histogram) return distribution(card, runs, cache)
   const sources: Input[] = []
   const aggregating = Boolean(card.mean && runs.length > 1)
   const extras = aggregating ? [] : card.extra ?? []
@@ -256,7 +292,8 @@ export function buildView(card: Card, runs: RunData[], zoom?: Zoom, cache: ViewC
     }
     sources.push({ data, axis, name, slot, label })
   }
-  runs.forEach((run, i) => add(run, card.metric, i, runs.length > 1 ? runLabel(run) : card.metric))
+  runs.forEach((run, i) => add(run, comparisonMetric(card, run), i,
+    runs.length > 1 ? comparisonLabel(card, run) : card.metric))
   extras.forEach((key, i) => add(runs[0], key, runs.length + i, key))
   const axis = sources[0]?.name ?? ''
   if (sources.some(s => kind(s.name) !== kind(axis))) issues.add('axis')
@@ -270,7 +307,9 @@ export function buildView(card: Card, runs: RunData[], zoom?: Zoom, cache: ViewC
     for (const input of sources) {
       if (kind(input.name) !== kind(axis)) continue
       const line = project(input, card.smoothing ?? 0, cache, zoom)
-      if (line) lines.push(line)
+      if (!line) continue
+      if (!card.smoothing && !card.logY && input.data.count > MAX_POINTS) line.samples = input
+      lines.push(line)
     }
   }
   const valid = (p: TrackPoint, s: Series) =>

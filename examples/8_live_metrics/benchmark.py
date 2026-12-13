@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pyruns as pyr
 from pyruns._config import ENV_KEY_METRIC_SPOOL, ENV_KEY_METRIC_TASK_DIR, ENV_KEY_RUN_ATTEMPT_ID, ENV_KEY_RUN_INDEX
 from pyruns.utils.info_io import load_task_info, save_task_info
+from pyruns.utils.track_store import MAX_TRACK_BATCH_POINTS
 from pyruns.utils.track_writer import flush_pending
 
 
@@ -44,8 +45,8 @@ def benchmark(steps, repeats):
             finally:
                 writer.close()
         elif mode == "track_many":
-            for start in range(0, steps, 256):
-                pyr.track_many(points[start:start + 256])
+            for start in range(0, steps, MAX_TRACK_BATCH_POINTS):
+                pyr.track_many(points[start:start + MAX_TRACK_BATCH_POINTS])
         else:
             for point in points:
                 pyr.track(**point)
@@ -66,7 +67,7 @@ def benchmark(steps, repeats):
 
     with patch.dict(os.environ, {ENV_KEY_RUN_INDEX: "1"}), tempfile.TemporaryDirectory() as root:
         os.environ.pop(ENV_KEY_METRIC_SPOOL, None)
-        modes = ["sync", "track", "track_many", "tb10", "tb256"]
+        modes = ["sync", "track", "track_many", "tb10", f"tb{MAX_TRACK_BATCH_POINTS}"]
         results = {mode: [] for mode in modes}
         for repeat in range(repeats):
             for mode in (modes if repeat % 2 == 0 else reversed(modes)):

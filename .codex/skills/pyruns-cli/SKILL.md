@@ -5,6 +5,19 @@ description: Use the equivalent Git-style `pyr` and `pyruns` CLIs for tracked sh
 
 # Pyruns CLI
 
+## Typical Experiment
+
+For one command, use `pyr exec -n smoke -c "python -V"`. To preserve a whole Bash script with explicit flags and line breaks, submit its text from the project directory. This also works for Python projects without YAML.
+
+```bash
+pyr exec -nt train -d --json --stdin < train.sh
+```
+
+1. Check `submission_status` for `accepted`. Read the exact name from `claimed[0]` and the saved script path from `tasks[0].payload`. If submission is uncertain, inspect `pyr -w shell ls --json` before retrying.
+2. Run `pyr -w shell wait TASK`. Detachment confirms submission only. Inspect `pyr -w shell log TASK` for failures.
+3. For the first run, use `pyr -w shell show TASK@1 --json`. Check `selected_run.status`, `exit_code` and `log`. Read `payload` to verify the saved script. A bare `show TASK --json` has no `selected_run`.
+4. `--stdin` captures the supplied text. Runtime expansions and referenced files such as `train.py` are external. Keep secrets out of the saved text and persisted environment. Use `pyr help exec` for PowerShell, heredocs, `--dry-run` and per-run `--gpu-queue` rules.
+
 ## Command Model
 
 Use either official executable: short `pyr` or explicit `pyruns`. They expose the same commands, options, output contracts, and exit codes. Prefer `pyr` for brevity in repeated automation; use `pyruns` when the project name should be obvious. Every invocation performs one operation and exits.
@@ -12,7 +25,8 @@ Use either official executable: short `pyr` or explicit `pyruns`. They expose th
 ```bash
 pyr --help
 pyruns --help
-pyr help -a
+pyr help record
+pyr help track
 pyr exec --help
 pyr COMMAND [OPTIONS]
 pyruns COMMAND [OPTIONS]
@@ -22,8 +36,8 @@ pyr -w WORKSPACE COMMAND [OPTIONS]
 Examples in this card use `pyr`, but replacing it with `pyruns` changes nothing. Use only the formal commands below; there is no interactive REPL:
 
 ```text
-init exec add run ls status show log wait stop
-rm restore mv pin export config metrics ui dev help
+init exec add run ls status show diff log wait stop
+rm restore mv pin export config metrics doctor ui dev help
 ```
 
 Project context options must precede the command:
@@ -97,7 +111,7 @@ pyr exec -n report -c "python eval.py > metrics.txt"
 pyr exec -n train -c 'python train.py --label "run one"'
 ```
 
-For multiline scripts, use `--stdin` with a file redirect, pipe, or heredoc:
+Relative paths like `metrics.txt` are shared by tasks in the same working directory. Omit the redirect for automatic per-run logs. For multiline scripts, use `--stdin` with a file redirect, pipe, or heredoc:
 
 ```bash
 pyr exec -n pipeline -d --stdin <<'BASH'
@@ -120,7 +134,7 @@ Shell tasks preserve terminal colors through one cross-platform pseudoterminal c
 
 The START banner and source state are written to the run log before Pyruns copies command output, so framework metadata never appears between command output lines. Source collection runs concurrently with the child process while stdout/stderr is continuously drained into a disk-backed spool; ordering adds no sleep or child-process backpressure.
 
-Use `pyr run TASK` for existing tasks saved with a structured argument vector.
+Use `pyr -w shell run TASK` for a saved task. When creating a task, pass one quoted command to `-c` or feed a shell script to `--stdin`. Do not use `pyr exec -- PROGRAM ARGS`.
 
 Set a few task-local environment variables with one `-e` or `--env` followed by multiple `KEY=VALUE` entries. Put these entries before `-c` or `--stdin`. You can also repeat `-e`.
 
@@ -167,7 +181,7 @@ pyr init train.py
 pyr init train.py --config configs/default.yaml
 ```
 
-Add immutable task snapshots from YAML:
+Create task configurations from YAML:
 
 ```bash
 pyr -w train add configs/quick.yaml
@@ -191,11 +205,24 @@ pyr -w train run --config configs/quick.yaml -n quick --dry-run --json
 
 `run --config ... --dry-run` reads and validates the YAML, reports expanded task candidates, and creates nothing. Dry-run is intentionally rejected for rerunning existing tasks and cannot be combined with `--detach`. Normal `run` waits for all requested tasks by default. It exits `1` if any task fails. `--detach` changes only waiting behavior. `-j/--jobs` is capped at the number of selected tasks. If a runner accepts only part of a batch, Pyruns reports exact `claimed` and `unclaimed` names and exits `1`.
 
-## Record Experiment Results From Python
+## Record Results And Track Progress
 
-Run `pyr help record` for a complete Python example and the commands to start it and read its results. In Python scripts launched by a Pyruns task, use `import pyruns as pyr` and `pyr.record("Validation finished.", accuracy=0.93)`. Positional text appends to editable task Notes with the run number. Named fields and dictionaries merge into the current run's summary. Outside a managed task the call returns without saving.
+Use `pyr help record` and `pyr help track` for runnable examples. Both APIs work inside Python started by a shell task or configuration task. Outside a managed task neither saves data.
 
-Use `pyr -w shell show TASK@1` to read the Notes and summary. With `--json`, read `notes` and `selected_run.record`. Use `pyr.track()` or `pyr.track_many()` for a metric series.
+```python
+from pathlib import Path
+import pyruns as pyr
+
+for step in range(1, 5):
+    loss = 1 / step
+    pyr.track(step=step, loss=loss, title="Training loss")
+pyr.record("Final loss", loss, final_loss=loss, steps=step)
+(Path(pyr.artifact_dir()) / "score.txt").write_text(str(loss), encoding="utf-8")
+```
+
+- `record` appends messages to Notes → Script records, separate from My notes. Named fields such as `seed`, `lr` and `best_accuracy` update the run summary. Repeated keys keep their latest value. Use `print` for routine logs.
+- `track` appends each key independently. Log `val_step` alongside sparse `val_loss`. Writes batch automatically and drain on normal Python exit. A hard kill may lose pending points.
+- Use `show TASK@N --json` for run N. Read task-wide `notes` and per-run `selected_run.record`, `selected_run.track` and `selected_run.track_titles`. For the example, expect final loss 0.25 and four step values. Open Monitor → Charts for plots.
 
 ## Inspect And Control Tasks
 
@@ -261,7 +288,7 @@ pyr -w train export baseline --format json
 pyr -w train export -s completed -o report.csv
 ```
 
-CSV and JSON both emit one record per task run. Select the record format with `--format` (or `-f`); output filename extensions do not infer it. Runs without monitor metrics are still included with their lifecycle fields.
+CSV and JSON both emit one row per run with lifecycle columns and `pyr.record()` fields. Built-in columns take priority. Select the format with `--format` (or `-f`). Use `show TASK@N --json` for curves and notes. Use `diff` only when both runs have input snapshots. New shell runs share the task's current script, even with `--stdin`.
 
 ## Configuration And Metrics
 
@@ -296,23 +323,9 @@ The UI listens on loopback and prints a fresh tokenized URL on every start. The 
 
 ## Disk Layout
 
-```text
-<project>/_pyruns_/
-|-- _pyruns_settings.yaml
-|-- _shell_/
-|   |-- script_info.json
-|   `-- tasks/<task>/
-|       |-- task_info.json
-|       |-- config.ps1 | config.cmd | config.sh
-|       `-- run_logs/runN.log
-`-- <script>/
-    |-- script_info.json
-    |-- config_default.yaml
-    `-- tasks/<task>/
-        |-- task_info.json
-        |-- config.yaml
-        `-- run_logs/runN.log
-```
+Use `show TASK@N --json` to get the actual `directory`, `payload` and `selected_run.log` paths. Shell tasks normally live under `_pyruns_/_shell_/tasks/` and Python configuration tasks under `_pyruns_/<script>/tasks/`. Local storage can use a device-specific tasks folder.
+
+Each task keeps its payload, `task_info.json` and `run_logs/runN.log`. Configuration runs also save `runN.input.json`. New shell runs have null `selected_run.input`. Large curves move to `tracks.sqlite3`, so use the CLI to read results. Leave recovery files and `task_info.json.revisions/` intact. Use `pyr.artifact_dir()` to save models and images in `<task_dir>/artifacts/runN` for either task kind. Shell tasks before 0.4.0 used the working directory. Old files remain there.
 
 ## Exit Status
 

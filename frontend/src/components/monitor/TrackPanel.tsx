@@ -167,7 +167,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
   const limit = MAX_LINES - Math.max(0, ...layout.map(c => c.extra?.length ?? 0))
   const save = (next: Card[]) => {
     setCards(next)
-    try { localStorage.setItem(storageKey, JSON.stringify(next)) } catch { /* Session only. */ }
+    try { localStorage.setItem(storageKey, JSON.stringify(next.map(({ comparisons, ...card }) => card))) } catch { /* Session only. */ }
   }
   const available = metrics.find(metric => !layout.some(card => card.metric === metric))
   const label = run ? t('Run #{{run}}', { run }) : t('Charts')

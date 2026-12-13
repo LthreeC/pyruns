@@ -8,7 +8,8 @@ import time
 import pyruns as pyr
 
 
-def main(steps: int, delay: float, seed: int) -> None:
+def training_steps(steps: int, seed: int, validate_every: int = 5):
+    """Use the same model and data generator in both comparison scripts."""
     rng = random.Random(seed)
 
     def sample():
@@ -31,17 +32,29 @@ def main(steps: int, delay: float, seed: int) -> None:
             gradient[2] += error
         return loss / len(batch), correct / len(batch), [g / len(batch) for g in gradient]
 
-    pyr.record("Training started with seed", seed, "and", steps, "steps.", seed=seed, steps=steps)
-    best = 0.0
     for step in range(1, steps + 1):
         lr = 0.005 + 0.055 * (1 + math.cos(math.pi * step / steps))
         loss, _, gradient = observe([sample() for _ in range(48)])
         for j in range(3):
             weights[j] -= lr * gradient[j]
-        pyr.track(step=step, loss=loss, learning_rate=lr)
-        if step % 5 == 0 or step == steps:
-            val_loss, accuracy, _ = observe(validation)
-            pyr.track(val_step=step, val_loss=val_loss, val_accuracy=accuracy)
+        metrics = observe(validation)[:2] if step % validate_every == 0 or step == steps else None
+        yield step, loss, lr, metrics
+
+
+def main(steps: int, delay: float, seed: int) -> None:
+    pyr.record("Training started with seed", seed, "and", steps, "steps.", seed=seed, steps=steps)
+    best = 0.0
+    for step, loss, lr, validation in training_steps(steps, seed):
+        pyr.track(
+            step=step, loss=loss, learning_rate=lr,
+            title={"loss": "Training loss", "learning_rate": "Learning rate"} if step == 1 else None,
+        )
+        if validation is not None:
+            val_loss, accuracy = validation
+            pyr.track(
+                val_step=step, val_loss=val_loss, val_accuracy=accuracy,
+                title={"val_loss": "Validation loss", "val_accuracy": "Validation accuracy"} if step <= 5 else None,
+            )
             best = max(best, accuracy)
             print(f"step {step:4d}/{steps}   loss {loss:.4f}   val_loss {val_loss:.4f}   "
                   f"accuracy {accuracy:6.2%}   lr {lr:.5f}", flush=True)

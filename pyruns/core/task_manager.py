@@ -411,6 +411,7 @@ class TaskManager:
         "run_environments",
         "notes",
         "notes_revision",
+        "record_notes_start",
         "run_index",
         "queued_at",
         "runner_host",
@@ -428,7 +429,7 @@ class TaskManager:
     _COMPACT_SUMMARY_OMIT_FIELDS = frozenset({
         "env", "cmd", "start_times", "finish_times", "pids", "pid_create_times",
         "run_statuses", "durations", "exit_codes", "source_states", "run_environments",
-        "notes", "notes_revision", "preview_text", "search_text",
+        "notes", "notes_revision", "record_notes_start", "preview_text", "search_text",
     })
 
     @classmethod
@@ -628,6 +629,7 @@ class TaskManager:
                 "tracks": [],
                 "notes": task.get("notes", ""),
                 "notes_revision": task.get("notes_revision", ""),
+                "record_notes_start": task.get("record_notes_start"),
                 "run_index": task.get("run_index", 0),
                 "queued_at": task.get("queued_at"),
                 "runner_host": task.get("runner_host"),
@@ -1848,6 +1850,7 @@ class TaskManager:
             "tracks": info.get("tracks", []),
             "notes": info.get("notes", ""),
             "notes_revision": info.get("notes_revision", ""),
+            "record_notes_start": info.get(RECORD_NOTES_START),
             "runner_id": info.get("runner_id"),
             "runner_host": info.get("runner_host"),
             "runner_device": info.get("runner_device"),
@@ -2745,6 +2748,7 @@ class TaskManager:
                         or current.get("task_order") != info.get("task_order")
                     )
                     notes_changed = current.get("notes", "") != info.get("notes", "")
+                    current["record_notes_start"] = info.get(RECORD_NOTES_START)
                     for field, default in (("pinned", False), ("task_order", None), ("notes", ""), ("notes_revision", ""), ("env", {})):
                         current[field] = copy.deepcopy(info.get(field, default))
                     current["_info_signature"] = None
@@ -6463,6 +6467,7 @@ class TaskManager:
                 "tracks": info.get("tracks", []),
                 "notes": info.get("notes", ""),
                 "notes_revision": info.get("notes_revision", ""),
+                "record_notes_start": info.get(RECORD_NOTES_START),
                 "run_index": int(info.get("run_index", info.get("_run_index", task.get("run_index", 0))) or 0),
                 "runner_id": info.get("runner_id"),
                 "runner_host": info.get("runner_host"),

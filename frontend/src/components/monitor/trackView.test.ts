@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { appendPage, axisValue } from './trackSeries'
-import { buildView, type RunData } from './trackView'
+import { buildView, pointAt, type RunData } from './trackView'
 
 function run(series: Record<string, (number | null)[]>, task = 'train'): RunData {
   const traces: RunData['traces'] = new Map()
@@ -23,11 +23,33 @@ describe('Chart transforms', () => {
     expect(buildView({ ...base, mean: true }, [a, run({ score: [1] })]).lines).toHaveLength(0)
   })
 
+  it('breaks the mean line at missing observations, including across pages', () => {
+    const a = run({ step: [1, 2, 3], loss: [1, 2, 3] })
+    const b = run({ step: [1, 2], loss: [3, null] }, 'peer')
+    const cache = {}, card = { ...base, mean: true }
+    expect(buildView(card, [a, b], undefined, cache).lines[0].series.points).toHaveLength(1)
+    appendPage(b.traces, { series: { step: [3], loss: [5] }, cursor: 'b', reset: false, more: false })
+    expect(buildView(card, [a, b], undefined, cache).lines[0].series.points).toMatchObject([
+      { x: 1, y: 2 }, { x: 3, y: 4, gap: true },
+    ])
+  })
+
+  it('compares explicit peer metrics on shared steps, preserving the original keys', () => {
+    const a = run({ step: [2, 4], loss: [4, 2] }), b = run({ step: [1, 4], cost: [6, 4] }, 'peer')
+    const card = { ...base, comparisons: { 'peer #1': 'cost' } }
+    expect(buildView(base, [a, b]).issues.has('missing')).toBe(true)
+    expect(buildView(card, [a, b]).lines.map(l => l.label)).toEqual(['train #1', 'peer #1 · cost'])
+    expect(buildView({ ...card, mean: true }, [a, b]).lines[0].series.points).toMatchObject([{ x: 4, y: 3, sd: 1 }])
+    expect(buildView({ ...card, histogram: true }, [a, b]).lines[1].series.count).toBe(2)
+    expect([...b.traces.keys()]).toEqual(['step', 'cost'])
+  })
+
   it('uses debiased EMA before zoom and leaves original values unchanged', () => {
     const source = run({ step: [1, 3, 8], loss: [3, 9, 0] })
     const { lines } = buildView({ ...base, smoothing: .5 }, [source], { left: 3, right: 8 })
     expect(lines[0].series.points.map(p => p.y)).toEqual([7, 3])
     expect(lines[0].raw!.points.map(p => p.y)).toEqual([9, 0])
+    expect(lines[0].series.points.map(p => p.rawY)).toEqual([9, 0])
     expect(source.traces.get('loss')!.points.map(p => p.y)).toEqual([3, 9, 0])
   })
 
@@ -45,6 +67,27 @@ describe('Chart transforms', () => {
     a.traces.get('loss')!.raw = undefined
     expect(buildView({ ...base, mean: true }, [a, b]).lines).toHaveLength(0)
     expect(buildView({ ...base, smoothing: .5 }, [a]).issues.has('limit')).toBe(true)
+  })
+
+  it('reads exact cached X/Y between overview points, including adjacent steps and custom axes', () => {
+    const step = Array.from({ length: 100000 }, (_, i) => i)
+    const source = run({ step, elapsed: step.map(v => v * 2), loss: step.map(i => i % 10) })
+    const line = buildView(base, [source]).lines[0]
+    expect(line.series.points.some(p => p.x === 12345)).toBe(false)
+    expect(pointAt(line, 12344.8)).toMatchObject({ x: 12345, y: 5 })
+    expect(pointAt(line, 12345, -1)).toMatchObject({ x: 12344, y: 4 })
+    expect(pointAt(line, 12345, 1)).toMatchObject({ x: 12346, y: 6 })
+    const timed = buildView({ ...base, axis: 'elapsed' }, [source], { left: 150, right: 54000 }).lines[0]
+    expect(pointAt(timed, 24690)).toMatchObject({ x: 24690, y: 5 })
+    expect(pointAt(timed, 150, -1).x).toBe(150)
+    const sample = buildView({ ...base, axis: null }, [source]).lines[0]
+    expect(pointAt(sample, 12345)).toMatchObject({ n: 12345, y: 4 })
+    const smooth = buildView({ ...base, smoothing: .7 }, [source]).lines[0]
+    expect(smooth.series.points.every(p => p.rawY === p.x % 10)).toBe(true)
+    source.traces.get('loss')!.raw = undefined
+    expect(line.series.points).toContain(pointAt(line, 12345))
+    const fallback = buildView(base, [source]).lines[0]
+    expect(fallback.series.points).toContain(pointAt(fallback, 12345))
   })
 
   it('rejects incompatible axes and reports non-positive log points', () => {

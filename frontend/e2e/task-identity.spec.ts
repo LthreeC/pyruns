@@ -46,6 +46,56 @@ test('two editors can preview separate changes and save both', async ({ page, co
   }
 })
 
+for (const view of ['manager', 'monitor'] as const) {
+  test(`${view} keeps saved notes, revision and script records together after list refresh`, async ({ page, isMobile }) => {
+    test.skip(isMobile, 'Desktop detail panel')
+    let manual = 'Initial draft', revision = 'original'
+    let records = '[Run #1]\nTraining started'
+    const writes: { expected_notes: string; expected_notes_revision: string; save_id: string }[] = []
+    const task = (compact = false) => ({
+      name: 'trial', task_kind: 'shell', status: 'completed', run_index: 1,
+      dir: '/tmp/trial', task_identity: 'same-trial', config_text: 'echo test', env: {},
+      notes: compact ? '' : (manual ? manual + '\n\n' : '') + records,
+      notes_revision: compact ? '' : revision,
+      record_notes_start: compact ? null : [...manual].length,
+    })
+    await page.route('**/api/tasks?*', route => route.fulfill({ json: {
+      items: [task(new URL(route.request().url()).searchParams.get('compact') === 'true')],
+      total: 1, offset: 0, limit: 50, has_more: false,
+    } }))
+    await page.route('**/api/tasks/trial?*', route => route.fulfill({ json: task() }))
+    await page.route('**/api/tasks/trial/logs?*', route => route.fulfill({ json: {
+      content: 'complete', selected_log: 'run1.log', available_logs: ['run1.log'], offset: 8, log_identity: 'trial',
+    } }))
+    await page.route('**/api/tasks/trial/notes?*', route => {
+      const payload = route.request().postDataJSON()
+      writes.push(payload)
+      manual = payload.notes
+      revision = payload.save_id
+      if (writes.length === 1) records += '\n\n[Run #1]\nAccuracy 0.92'
+      return route.fulfill({ json: { ok: true, task: task() } })
+    })
+    await page.goto('/' + view + '?token=pyruns-e2e-access-token')
+    await page.getByRole('button', { name: view === 'monitor' ? 'View Details' : 'Open details for trial' }).click()
+    await page.getByRole('tab', { name: 'Notes', exact: true }).click()
+    const draft = page.getByRole('textbox', { name: 'Task notes' })
+    const script = page.getByRole('region', { name: 'Script records' })
+    await expect(draft).toHaveValue(manual)
+    for (const next of ['📝 Updated draft', '']) {
+      const previous = manual, expectedRevision = revision, count = writes.length
+      await draft.fill(next)
+      const refreshed = page.waitForResponse(response => writes.length > count && response.url().includes('/api/tasks?'))
+      await page.getByRole('button', { name: 'Save Notes', exact: true }).click()
+      await refreshed
+      await expect(page.getByRole('button', { name: 'Save Notes', exact: true })).toBeDisabled()
+      await expect(script).toContainText('Training started')
+      await expect(script).toContainText('Accuracy 0.92')
+      await expect(draft).toHaveValue(next)
+      expect(writes[count]).toMatchObject({ expected_notes: previous, expected_notes_revision: expectedRevision })
+    }
+  })
+}
+
 for (const field of ['notes', 'env'] as const) {
   test(`a ${field} draft cannot overwrite a replacement task with the same name`, async ({ page }) => {
     let identity = 'original-task'

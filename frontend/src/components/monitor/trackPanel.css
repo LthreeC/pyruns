@@ -213,26 +213,37 @@
   .track-legend svg { width: 14px; }
 }
 .track-legend b, .track-tooltip b { font-variant-numeric: tabular-nums; color: var(--text-primary); font-weight: 600; }
-.track-tooltip span { color: var(--text-secondary); }
 .track-tooltip {
   position: absolute;
-  pointer-events: none;
-  width: min(100%, 260px);
-  top: 6px;
   z-index: 2;
+  pointer-events: none;
+  max-width: 100%;
+  display: grid;
+  align-items: center;
+  grid-auto-rows: 20px;
+  column-gap: 10px;
+  padding: 6px 10px;
   background: var(--surface-raised);
-  padding: 7px 10px;
+  color: var(--text-secondary);
   border: 1px solid var(--border-default);
-  box-shadow: 0 3px 9px #0001;
+  box-shadow: 0 3px 10px #0001;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-align: right;
 }
-@container (max-height: 150px) {
-  .track-tooltip { top: auto; bottom: 0; line-height: 16px; padding-block: 4px; }
+.track-tooltip strong {
+  display: flex;
+  gap: 4px;
+  text-align: left;
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.track-tooltip > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; white-space: nowrap; }
-.track-tooltip span { overflow: hidden; text-overflow: ellipsis; }
-.track-tooltip span:first-child { flex: 1; }
-.track-tooltip span:nth-child(2) { max-width: 47%; }
+.track-tooltip > div { display: contents; }
+.track-tooltip > div > span:first-child { min-width: 0; display: flex; align-items: center; gap: 6px; }
+.track-tooltip i { flex: none; width: 9px; height: 3px; }
 .track-brush {
   position: absolute;
   pointer-events: none;
@@ -247,7 +258,9 @@
   background: var(--surface-base);
   color: var(--text-secondary);
   padding: 1px 5px;
-  pointer-events: none;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .track-panel dialog { border-radius: 0; color: var(--text-primary); font-size: 13px; }
 .track-panel dialog:has(.track-compare) { max-width: 800px; margin-block: max(12px, 50dvh - 300px) auto; }
@@ -274,7 +287,10 @@
   padding-inline: 8px;
 }
 .track-form input { accent-color: var(--accent-ink); }
+.track-scale summary { padding-block: 6px; font-weight: 600; cursor: pointer; }
+.track-scale .track-setting { margin-block: 6px; }
 .track-setting span { min-width: 80px; }
+.track-mapping span { width: 46%; }
 .track-setting output { font-variant-numeric: tabular-nums; }
 .track-setting :is(select,input), .track-search input { flex: 1; }
 .track-checks {
@@ -327,6 +343,9 @@
 .track-candidate select { font-size: 12px; }
 .track-paging, .track-candidates p { font-size: 12px; color: var(--text-secondary); }
 .track-paging { justify-content: flex-end; }
+.track-results-bar { display: flex; align-items: center; }
+.track-results-bar:empty { display: none; }
+.track-results-bar select { margin-left: auto; cursor: pointer; }
 .track-results table { width: 100%; font-variant-numeric: tabular-nums; text-align: left; }
 .track-results td, .track-results th { padding: 7px; min-width: 100px; max-width: 230px; overflow-wrap: anywhere; border-bottom: 1px solid var(--border-default); }
 .track-results thead { position: sticky; top: 0; z-index: 1; background: var(--surface-base); }

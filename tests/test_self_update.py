@@ -816,6 +816,8 @@ def test_dependency_or_different_requirement_failure_keeps_configured_sources(tm
 def test_process_replacements_keep_token_out_of_command_line(monkeypatch):
     executions = []
     monkeypatch.setattr(self_update, "_WINDOWS_PROCESS_REPLACEMENT", False)
+    # Exercise the execve path even if an earlier SDK test started its writer thread.
+    monkeypatch.setattr(self_update.threading, "active_count", lambda: 1)
     monkeypatch.setenv("PYRUNS_UI_SESSION_STATE", "session-state.json")
     monkeypatch.setenv("PYRUNS_UI_SESSION_SCOPE", "original-session-scope")
 

@@ -53,14 +53,15 @@ pyr exec -nt smoke -c "python -V"  # smoke_YYYY-MM-DD_HH-MM-SS
 
 `-n smoke` 仍表示精确名称 `smoke`，因此 `-n` 与 `-nt` 互斥。
 
-长任务使用 `--detach`，随后用独立命令控制：
+要保存完整的 Bash 脚本和显式参数，用 `--stdin`。`-d` 在提交被接受后返回，等 `wait` 结束再判断运行结果。
 
 ```bash
-pyr exec -n train -d -c "python train.py --epochs 100"
-pyr status
-pyr wait train
-pyr log train
+pyr exec -n train -d --stdin < train.sh
+pyr -w shell wait train
+pyr -w shell show train@1 --json
 ```
+
+在任务启动的 Python 里用 `import pyruns as pyr`。用 `pyr.record("Best", acc, seed=42, best_acc=acc)` 同时记文字和结果，用 `pyr.track(step=step, loss=loss)` 记训练过程。模型可保存到 `Path(pyr.artifact_dir()) / "model.pt"`（先 `from pathlib import Path`），每项任务的每轮都有独立目录。运行 `pyr help record`、`pyr help track`，或直接试用[从提交到读回的完整示例](docs/cli-guide.md#agent-quickstart)。
 
 前台 `exec` / `run` 被 Ctrl+C 中断时，会请求取消由这次命令提交的任务；`wait`、`log -f` 的 Ctrl+C 或 `wait --timeout` 只停止观察，任务仍继续运行。需要真正停止已有任务时使用 `pyr stop TASK`。
 
@@ -187,8 +188,10 @@ pyr exec -n train -c "python train.py --lr 0.001"
 
 ```bash
 pyr exec -n report -c "python eval.py > metrics.txt"
-pyr exec -n pipeline -c "python preprocess.py && python train.py | tee train.log"
+pyr exec -n pipeline -c "python preprocess.py && python train.py"
 ```
+
+同一工作目录里，`> metrics.txt` 会覆盖同名文件。只想保存日志可直接用 `pyr log pipeline` 查看每轮自动保存的输出。
 
 `-c` 只接收一个完整的命令字符串。目标程序的参数放在引号内，Pyruns 选项可以放在
 `-c "命令"` 前面或后面，例如 `pyr exec -c "python train.py --epochs 10" -n train -d`。
@@ -279,7 +282,8 @@ Shell 任务保存在：
 <project>/_pyruns_/_shell_/tasks/<task>/
 ├── task_info.json
 ├── config.sh | config.ps1 | config.cmd
-└── run_logs/runN.log
+├── run_logs/runN.log
+└── artifacts/runN/    调用 artifact_dir() 时创建
 ```
 
 ### Script Workspace
@@ -308,7 +312,7 @@ Script 任务保存在：
 ├── task_info.json
 ├── config.yaml
 ├── run_logs/runN.log
-└── artifacts/runN/
+└── artifacts/runN/    调用 artifact_dir() 时创建
 ```
 
 ## 工作区选择
@@ -368,12 +372,14 @@ pyr -w train run baseline
 | API | 用途 |
 | --- | --- |
 | `pyruns.load()` | 加载当前任务配置并返回点号访问对象 |
-| `pyruns.read(path=None)` | 显式读取 YAML / JSON 配置 |
+| `pyruns.read(file_path=None)` | 显式读取 YAML / JSON 配置 |
 | `pyruns.record(*values, **kwargs)` | 像 `print` 一样传入字符串和变量，按空格拼成一条 Notes；命名字段更新本轮摘要 |
 | `pyruns.track(**kwargs)` | 追加时间序列指标 |
-| `pyruns.get_task_dir()` | 返回当前任务目录 |
-| `pyruns.get_run_index()` | 返回当前 run 编号 |
-| `pyruns.artifact_dir()` | 创建并返回 `artifacts/runN` |
+| `pyruns.get_task_dir()` | 返回当前 Shell 或 Python 配置任务的目录 |
+| `pyruns.get_run_index()` | 返回本次运行编号，从 1 开始 |
+| `pyruns.artifact_dir()` | 创建并返回当前任务的 `artifacts/runN/`，按任务和轮次隔离文件 |
+
+从 0.4.0 起，Shell 任务的 `artifact_dir()` 也位于任务目录。旧版保存在工作目录的文件不会移动。脚本自行指定的输出路径保持原样。
 
 ```python
 import os
@@ -383,27 +389,30 @@ cfg = pyruns.load()
 
 for epoch in range(cfg.training.epochs):
     loss = train_one_epoch()
-    pyruns.track(epoch=epoch, loss=loss)
+    pyruns.track(epoch=epoch, loss=loss, title="训练损失")
 
 model.save(os.path.join(pyruns.artifact_dir(), "model.pt"))
 pyruns.record("训练完成，最终损失", loss, final_loss=loss, seed=cfg.training.seed)
 ```
 
-`record` 和 `track` 都可以在 Pyruns 启动的 Shell 任务的 Python 子进程中使用。上例会在可编辑的 Notes 中追加一条带 `[Run #N]` 的消息，并更新本轮摘要里的 `final_loss` 和 `seed`。连续调用会留下多条消息。编辑笔记期间，脚本追加的内容会在保存时保留。两个人同时修改笔记时，页面保留双方版本。分别修改不同位置时，可预览合并结果，确认后再保存。改到同一行时，可对照已保存版本修改草稿。
+`record` 和 `track` 都可以在 Pyruns 启动的 Shell 任务的 Python 子进程中使用。上例将消息写入 **Notes → 脚本记录**，按运行轮次分组，同时更新本轮摘要里的 `final_loss` 和 `seed`。保存或清空 **我的笔记** 都会保留这些记录。两个人同时修改笔记时，页面保留双方版本。分别修改不同位置时，可预览合并结果，确认后再保存。改到同一行时，可对照已保存版本修改草稿。
 
-在 **日志监控 → 图表** 中按需加载 `track()` 曲线。可以叠加训练和验证指标、调节平滑系数、切换对数轴或直方图。拖动分隔线调整布局，点击图例显隐曲线，框选放大后可导出 PNG。
+在 **日志监控 → 图表** 中按需加载 `track()` 曲线。悬停查看步数和指标值，开启平滑后可对照同一步的原值和平滑值。图表设置支持叠加训练和验证指标、切换对数轴或直方图。拖动分隔线调整布局，点击图例显隐曲线，框选放大后可导出 PNG。
 
-用 **比较运行** 对照多个任务或历史轮次，查看不同 seed 在共同训练步的均值与标准差。每次运行用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，还能筛选差异、绘制散点图或平行坐标图并导出 SVG。参见 [图表指南](docs/ui-guide.md#实时图表) 和 [CPU 示例](examples/README.md#8_live_metrics)，或运行 `pyr help track`。
+**比较运行** 默认按 `loss` 等指标键叠加曲线，`title` 只设置图名。不同脚本使用不同键时，在 **图表设置 → 对比指标** 中手选对应曲线。还可查看不同 seed 在共同训练步的均值与标准差。每次运行用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，在 **参数与结果** 中查看表格、筛选差异。共有数值字段足够且有变化时，还可切换到散点图或平行坐标图并导出 SVG。参见 [图表指南](docs/ui-guide.md#实时图表) 和 [CPU 示例](examples/README.md#8_live_metrics)，或运行 `pyr help track`。
+
+在 [examples/8_live_metrics](examples/8_live_metrics/README.md) 目录运行 `python run_examples.py`，再用 `pyr ui shell` 查看 5 个 CPU 示例任务，试用多轮笔记、异名指标对比和两万点长曲线。
 
 训练循环直接调用 `track()` 即可。Pyruns 在后台自动合并写入，Python 正常退出时会提交剩余数据。强制结束进程可能丢失尚未写入的点。
 
 ```bash
 pyr help record
+pyr help track
 pyr -w train show baseline@1
 pyr -w train show baseline@1 --json
 ```
 
-普通输出包含 Notes 和本轮摘要。JSON 的 `selected_run.track` 包含指标序列，各指标独立追加。只在验证时记录的数据可同时写入 `val_step` 和 `val_loss`，方便对应实际步数。
+`show TASK@N --json` 选择第 N 轮。`notes` 是整个任务的笔记，`selected_run.record` 是本轮摘要，`selected_run.track` 是本轮曲线。各指标独立追加，验证时同时写入 `val_step` 和 `val_loss`，方便对应实际步数。
 
 ## 查询、日志和生命周期
 
@@ -530,7 +539,7 @@ Pyruns 不是代码沙箱。任务命令和 Python 脚本会继承当前用户�
     └── tasks/
 ```
 
-CLI 和 Web UI 都只是在这套磁盘状态上工作，因此任务不会因为关闭某个界面而消失，也能被版本控制、备份工具和自动化脚本直接检查。
+CLI 和 Web UI 共用磁盘数据。每个任务在 `tasks/<任务名>/` 中保存脚本或配置、`task_info.json` 和 `run_logs/runN.log`。大曲线自动转存到 `tracks.sqlite3`。见[完整目录与恢复文件说明](docs/configuration.md#layout)。
 
 ## 文档
 

@@ -2209,7 +2209,8 @@ test('task detail conflicts and session recovery preserve local drafts', async (
     run_index: 1,
     pinned: false,
   }
-  const taskPayload = () => ({ ...task, notes: latestNotes, env: latestEnv })
+  let recordStart: number | undefined
+  const taskPayload = () => ({ ...task, notes: latestNotes, record_notes_start: recordStart, env: latestEnv })
   await page.route('**/api/tasks?*', route => route.fulfill({
     json: {
       items: [taskPayload()],
@@ -2246,6 +2247,7 @@ test('task detail conflicts and session recovery preserve local drafts', async (
     if (writes.length >= 3) {
       if (writes.length === 3) await mergedSave
       latestNotes = payload.notes + runNote
+      recordStart = payload.notes.length
       if (writes.length === 5) return route.abort('failed')
       return route.fulfill({ json: { ok: true, task: taskPayload() } })
     }
@@ -2316,7 +2318,8 @@ test('task detail conflicts and session recovery preserve local drafts', async (
   await notes.fill('continued typing')
   finishMergedSave()
   await page.getByRole('button', { name: 'Save Notes' }).click()
-  await expect(notes).toHaveValue('continued typing' + runNote)
+  await expect(notes).toHaveValue('continued typing')
+  await expect(page.getByRole('region', { name: 'Script records' })).toContainText('Validation finished.')
   expect(writes[3]).toMatchObject({ notes: 'continued typing', expected_notes: 'first edit' })
   expect(new Set(writes.map(write => write.save_id)).size).toBe(4)
 
@@ -2324,7 +2327,8 @@ test('task detail conflicts and session recovery preserve local drafts', async (
   await page.getByRole('button', { name: 'Save Notes' }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Could not save notes' })).toBeVisible()
   await page.getByRole('button', { name: 'Save Notes' }).click()
-  await expect(notes).toHaveValue('retry this edit' + runNote)
+  await expect(notes).toHaveValue('retry this edit')
+  expect(writes[4].expected_notes).toBe('continued typing')
   expect(writes[5]).toEqual(writes[4])
 
   await page.getByRole('tab', { name: 'Env' }).click()

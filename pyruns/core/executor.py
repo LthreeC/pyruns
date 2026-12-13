@@ -58,7 +58,7 @@ from pyruns.utils.info_io import (
     update_task_metadata,
 )
 from pyruns.utils.log_io import RunLogMirror, nfs_log_spool_directories, normalize_log_newlines
-from pyruns.utils.run_result import write_run_result
+from pyruns.utils.run_result import compact_run_result, write_run_result
 from pyruns.utils.runner_device import record_runner_device
 from pyruns.utils.process_utils import (
     get_process_create_time,
@@ -1844,6 +1844,8 @@ def run_task_worker(
                 ):
                     status = updated["status"]
                     progress = updated.get("progress", 0.0)
+                    if terminal_recorded:
+                        compact_run_result(task_dir, result)
                 terminal_recorded = True
                 return
             except OSError as exc:

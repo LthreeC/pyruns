@@ -814,12 +814,14 @@ def update_task_metadata(
 def append_task_track(
     task_dir: str, data: Dict[str, Any], *, run_index: int | None = None, expected_attempt_id: str = "",
     receipt: tuple[str, int] | None = None,
+    titles: dict[str, str] | None = None,
 ) -> None:
     """Persist one SDK track update without rewriting a large history."""
     from pyruns.utils.track_store import encode_values
 
     append_task_track_payloads(
         task_dir, (encode_values(data),), run_index=run_index, expected_attempt_id=expected_attempt_id, receipt=receipt,
+        titles=titles,
     )
 
 
@@ -831,9 +833,10 @@ def append_task_track_payloads(
     expected_attempt_id: str = "",
     operation_ids: tuple[str, ...] | None = None,
     receipt: tuple[str, int] | None = None,
+    titles: dict[str, str] | None = None,
 ) -> None:
     """Append to the current history, allowing the initial migration to race safely."""
-    from pyruns.utils.track_store import TRACK_STORE_KEY, MissingTrackGeneration, append_points
+    from pyruns.utils.track_store import MAX_TRACK_TITLES, TRACK_STORE_KEY, MissingTrackGeneration, append_points
 
     if not payloads:
         return
@@ -848,7 +851,11 @@ def append_task_track_payloads(
             return  # Already included inline, possibly in a snapshot now held in SQLite.
         target = run_index if run_index is not None else max(1, run_slot_count(info))
         descriptor = info.get(TRACK_STORE_KEY)
-        if descriptor is None or target > min(run_slot_count(info), int(descriptor.get("max_run_index", 0))):
+        # Titles travel with the batch. A repeated title must not turn each
+        # SQLite append into a shared task_info.json rewrite.
+        known = info.get("track_titles", {}).get(str(target), {}) if titles else {}
+        new_titles = titles and len(known) < MAX_TRACK_TITLES and not titles.keys() <= known.keys()
+        if new_titles or descriptor is None or target > min(run_slot_count(info), int(descriptor.get("max_run_index", 0))):
             def change(current: Dict[str, Any]) -> None:
                 nonlocal target, descriptor
                 guard_task_metric_write(current, run_index=run_index, expected_attempt_id=expected_attempt_id)
@@ -857,6 +864,11 @@ def append_task_track_payloads(
                     return
                 target = run_index if run_index is not None else max(1, run_slot_count(current))
                 slot = ensure_run_slot(current, target)
+                if titles:
+                    labels = current.setdefault("track_titles", {}).setdefault(str(target), {})
+                    for key, title in titles.items():
+                        if len(labels) < MAX_TRACK_TITLES:
+                            labels.setdefault(key, title)
                 descriptor = current.get(TRACK_STORE_KEY)
                 if descriptor is not None:
                     descriptor["max_run_index"] = max(slot + 1, int(descriptor.get("max_run_index", 0)))

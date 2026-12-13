@@ -1972,6 +1972,8 @@ def test_worker_result_survives_terminal_metadata_lock_failure(tmp_path, monkeyp
     try:
         assert reader.get_task("shared")["status"] == expected_status
         assert executor.load_task_metadata(task_dir)["status"] == expected_status
+        assert not list(Path(task_dir).glob(".run-result-*.json"))
+        assert (Path(task_dir) / "task_info.json.revisions" / "last-result.json").is_file()
     finally:
         reader.shutdown()
 
@@ -1994,6 +1996,8 @@ def test_finish_log_failure_does_not_lose_successful_exit(tmp_path, monkeypatch)
     result = run_task_worker(task_dir, "log-failure", "now", {})
     assert result["status"] == "completed"
     assert executor.load_task_metadata(task_dir)["exit_codes"] == [0]
+    assert not list(Path(task_dir).glob(".run-result-*.json"))
+    assert (Path(task_dir) / "task_info.json.revisions" / "last-result.json").is_file()
 
 
 def test_worker_accepts_cancellation_replayed_by_another_reader(tmp_path, monkeypatch):
@@ -3963,7 +3967,7 @@ def test_run_environment_survives_rerun_and_runner_cleanup(tmp_path, monkeypatch
 
     monkeypatch.setattr(executor, "collect_run_environment", collect)
     for run_index in (1, 2):
-        def claim(info):
+        def claim(info, run_index=run_index):
             ensure_run_slot(info, run_index)
             info["runner_id"] = "test-runner"
             info["runner_host"] = "current-host"

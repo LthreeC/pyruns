@@ -7,9 +7,16 @@
 
 ## Python API
 
-```python
-import pyruns
-```
+脚本用 `import pyruns as pyr` 即可。Shell 任务启动的 Python 和 Python 配置任务都能记录数据。直接在 Pyruns 任务外运行 Python 时，`record` 和 `track` 会直接返回，不会保存。
+
+| 场景 | Python 写法 | `pyr -w shell show TASK@1 --json` 中的字段 |
+| --- | --- | --- |
+| 训练参数、最佳成绩、最终结果 | `pyr.record(seed=42, best_acc=0.93)` | `selected_run.record`，本轮同名字段更新 |
+| 重要结论 | `pyr.record("Best accuracy", acc)` | `notes`，按轮次追加 |
+| 训练过程 | `pyr.track(step=step, loss=loss)` | `selected_run.track`，按键追加数组 |
+| 低频验证 | `pyr.track(val_step=step, val_loss=loss)` | `selected_run.track.val_step` 和 `val_loss` |
+
+可在一次调用中同时写消息和结果，如 `pyr.record("Best accuracy", acc, best_acc=acc)`。连续调试输出用 `print` 写入日志。见[可直接运行的 Bash 示例](./cli-guide.md#agent-quickstart)。
 
 ### `pyruns.read(file_path=None)`
 
@@ -61,7 +68,7 @@ data = OmegaConf.to_container(cfg, resolve=True)
 
 ### `pyruns.record(data=None, *values, **kwargs)`
 
-在 Pyruns 启动的 Python 脚本中，可以像 `print` 一样将字符串和变量用逗号隔开。每个值经 `str()` 转成文本，值之间留一个空格，每次调用将整条消息追加到可编辑的 Notes，标注 `[Run #N]`。关键字参数更新本轮摘要。单独传一个字典也会更新摘要。若想把字典写进消息，可以用 `pyr.record("参数", params)`。
+在 Pyruns 启动的 Python 脚本中，可以像 `print` 一样将字符串和变量用逗号隔开。每个值经 `str()` 转成文本，值之间留一个空格，每次调用将整条消息追加到 Notes → 脚本记录，标注 `[Run #N]`。关键字参数更新本轮摘要。单独传一个字典也会更新摘要。若想把字典写进消息，可以用 `pyr.record("参数", params)`。
 
 示例：
 
@@ -77,13 +84,15 @@ pyr.record(split="validation", acc=92.0)
 
 - 以上两次调用留下一个笔记段落，本轮摘要为 `{"split": "validation", "acc": 92.0}`。再次传文本会追加新段落；同名摘要字段取本轮最后一次写入的值。
 - 文本和手写笔记共同保存在任务目录 `task_info.json` 的 `notes` 字段中。Notes 总容量为 100 万字符，空间不足时保留原文、跳过整段并提示，同行的有效摘要字段仍会写入。适合实验结论和阶段备注，持续输出请用运行日志。
-- 第 N 轮的摘要在 `records[N-1]`。Manager 或 Monitor 的任务详情 → Info → 运行历史可查看该轮的 Record；Notes 页可编辑笔记。在终端用 `pyr show TASK@1` 查看，或用 `pyr export TASK -f csv` 将各轮摘要导成表。
+- 第 N 轮的摘要在 `records[N-1]`。Manager 或 Monitor 的任务详情 → Info → 运行历史可查看该轮的 Record；Notes 页上方可编辑「我的笔记」，下方按轮次查看脚本记录。在终端用 `pyr show TASK@1` 查看，或用 `pyr export TASK -f csv` 将各轮摘要导成表。
 - 在非 Pyruns 环境下会静默返回
 - 持久化失败会在任务日志中输出一次去重 warning，但不会终止用户实验
 
-### `pyruns.track(key=None, value=None, **kwargs)`
+### `pyruns.track(key=None, value=None, *, title=None, **kwargs)`
 
 向当前运行追加一次观测。直接在训练循环里调用即可，Pyruns 会自动合并写入。
+
+指标名由代码生成时，可以用 `pyr.track({"train/loss": loss, "train/acc": acc}, step=step)`。首个参数是字典时，键须为字符串，重复的键以关键字参数为准。单个指标也可用 `pyr.track("loss", loss)`。把同一步的指标放进同一次调用，可以减少 Python 调用和序列化开销。
 
 每个键独立追加，缺失的键不会自动补空值。例如训练时每步记录 `step` 和 `loss`，每 100 步验证时另用 `pyruns.track(val_step=step, val_loss=val_loss)`，绘图时就能将每个验证值对应到实际训练步。
 
@@ -93,13 +102,15 @@ pyr.record(split="validation", acc=92.0)
 import pyruns as pyr
 
 for step in range(1000):
-    pyr.track(step=step, loss=1 / (step + 1))
+    pyr.track(step=step, loss=1 / (step + 1), title="训练损失")
     if step % 100 == 0:
         pyr.track(val_step=step, val_loss=2 / (step + 1))
 pyr.record("训练完成", steps=1000)
 ```
 
-在带运行标识的任务中，`track()` 会当场复制传入的值，后台线程按调用顺序写入。每批最多 256 次观测、合计最多 16 MiB。若未满一批，从首个点起约 0.5 秒后也会发起写入，即使训练暂时没有新输出。实际可见时间还取决于存储和图表刷新。运行 `pyr help track` 查看示例。在日志监控页打开 [图表](./ui-guide.md#实时图表)，在 `loss` 的图表设置里勾选 `val_loss` 就能按训练步叠加两条线。平滑、框选放大、直方图和多次运行的均值与标准差都在浏览器中计算。直方图统计已加载的原始标量序列。跨运行的散点图和平行坐标图使用每次运行的 `pyr.record(lr=lr, score=score)` 等共同数值字段，详见 [比较实验和多次运行](./ui-guide.md#比较实验和多次运行)。
+同一次调用记录多个指标时，可用 `pyr.track(step=step, loss=loss, acc=acc, title={"loss": "训练损失", "acc": "训练准确率"})`。单个字符串标题用于第一个非 `step`、`epoch` 的指标。标题只需传一次，同一轮每个指标采用首个非空标题，最多 80 个字符。网页手动改名优先。标题保存在 `task_info.json` 的 `track_titles` 中，`pyr show TASK@1 --json` 可读 `selected_run.track_titles`。曲线数据仍按原始指标键写入 `selected_run.track`。
+
+在带运行标识的任务中，`track()` 会当场复制传入的值，后台线程按调用顺序写入。每批最多 1,024 次观测、合计最多 16 MiB。若未满一批，从首个点起约 0.5 秒后也会发起写入，即使训练暂时没有新输出。实际可见时间还取决于存储和图表刷新。运行 `pyr help track` 查看示例。在日志监控页打开 [图表](./ui-guide.md#实时图表)，在 `loss` 的图表设置里勾选 `val_loss` 就能按训练步叠加两条线。平滑、框选放大、直方图和多次运行的均值与标准差都在浏览器中计算。直方图统计已加载的原始标量序列。跨运行的散点图和平行坐标图使用每次运行的 `pyr.record(lr=lr, score=score)` 等共同数值字段，详见 [比较实验和多次运行](./ui-guide.md#比较实验和多次运行)。
 
 `record()` 保存笔记和摘要前、Python 正常退出或因未捕获的异常退出时，Pyruns 都会尝试提交剩余点。进程被强杀、断电或存储故障可能导致未提交的数据丢失。队列最多容纳一批待写数据，另有一批正在写入。存储持续阻塞时，队列满后最多等待约 3 秒，随后警告并跳过放不下的新点，写入恢复后继续接收。旧启动器未提供运行标识时仍逐次写入。
 
@@ -168,31 +179,27 @@ pyruns.track_many([
 
 ### `pyruns.get_task_dir()`
 
-返回当前任务目录；如果不在 Pyruns 环境里返回 `None`。
+返回当前任务目录，里面包含 `task_info.json` 和 `run_logs/`。Shell 任务与 Python 配置任务都可用，任务外调用返回 `None`。
 
 ### `pyruns.get_run_index()`
 
-返回当前运行槽位；如果不在 Pyruns 环境里返回 `None`。
+返回从 1 开始的本轮编号。同一任务重跑时编号递增。任务外调用返回 `None`。
 
 ### `pyruns.artifact_dir()`
 
-返回当前 run 的文件输出目录，并自动创建目录。
+创建输出目录并返回路径字符串（`str`）。`N` 表示当前运行编号。
 
-目录固定为：
+- Shell 和 Python 配置任务都使用 `<task_dir>/artifacts/runN`。带运行标识时会核对归属，目录已被其他任务复用则抛出 `RuntimeError`。
+- 升级到 0.4.0 后，Shell 任务首次改用自己的产物目录。旧版生成的 `<工作目录>/artifacts/runN` 保留原位。若后续脚本曾硬编码旧路径，请改用该接口的返回值。脚本自行指定的输出路径不受影响。
+- 在 Pyruns 任务外调用时，默认使用 `<当前工作目录>/artifacts/run1`。
 
-```text
-<task_dir>/artifacts/runN
-```
-
-如果不在 Pyruns 任务环境里，则使用当前工作目录下的 `artifacts/run1`。
-
-新版任务调用此接口时会核对运行归属；目录已被其他任务复用则抛出 `RuntimeError`。
-返回路径后，调用方仍应在任务移动前结束文件写入，已取得的路径不会自动跟随任务改名。
+已取得的路径不会自动跟随任务改名。
 
 示例：
 
 ```python
 import os
+import pyruns
 
 artifact_dir = pyruns.artifact_dir()
 metrics_path = os.path.join(artifact_dir, "metrics.json")
@@ -291,7 +298,7 @@ shell 工作区：
 
 #### `GET /api/tasks/{task_name}/runs/{run_index}/input`
 
-按需读取一次运行在启动前保存的输入。返回 `schema_version: 1`、任务名、运行编号和 `input`；旧运行没有快照时 `input` 为 `null`，不存在的任务或运行返回 404。普通任务列表不附带历史正文。
+按需读取一次运行在启动前保存的输入。返回 `schema_version: 1`、任务名、运行编号和 `input`。新 Shell 运行以及其他缺少快照的运行返回 `input: null`。不存在的任务或运行返回 404。普通任务列表不附带历史正文。
 
 #### `GET /api/tasks/{task_name}/runs/{run_index}/diff?other_run=RUN`
 
@@ -337,7 +344,7 @@ pin / unpin 任务。
 }
 ```
 
-脚本在草稿打开期间通过 `pyr.record("epoch", epoch)` 追加的段落，会接在保存后的草稿末尾。用户可以编辑或删除打开草稿时已经看到的段落。
+任务详情的 `notes` 包含手写文本和脚本段落。`record_notes_start` 是手写文本的 Unicode 码点数，值为 0 表示只有脚本记录，缺失或为 null 时保留全部原文作为手写文本。网页只提交手写部分的 `expected_notes` 和 `notes`。服务端保留已有脚本记录及编辑期间追加的消息。直接使用 API 的客户端也应只提交手写部分，提交全文可能会改动已经读到的脚本记录。
 
 网页保存时一并提交任务详情里的 `notes_revision` 作为 `expected_notes_revision`（首次为 `""`），并为本次编辑生成 `save_id`。API 客户端重试同一次保存时应复用这两个值，新编辑使用新的 `save_id`。脚本追加不改变手动编辑版本。如果其他用户修改了笔记，即使文字被改回原样，携带旧版本的请求也会收到 `409 Conflict`。这两个字段对旧客户端可选。
 

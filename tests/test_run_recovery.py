@@ -262,6 +262,142 @@ def _finished_result(info, status="completed"):
     }
 
 
+def test_only_latest_exit_is_cached_and_stale_readers_can_replay_it(shared_run):
+    task_dir, _ = shared_run
+    root = Path(task_dir)
+    for index, status in enumerate(["completed", "failed", "cancelled"], start=1):
+        running = update_task_metadata(task_dir, lambda info, index=index: info.update(
+            status="running", runner_id=f"runner-{index}", run_index=index,
+            _attempt_id=str(index), run_attempt_ids=[str(i) for i in range(1, index + 1)],
+        ))
+        assert not run_result.recover_run_result(task_dir, running, read_only=True)[1]
+        result = _finished_result(running, status)
+        run_result.write_run_result(task_dir, result)
+        pending = list(root.glob(".run-result-*.json"))
+        assert len(pending) == 1
+        assert run_result.recover_run_result(task_dir, running, read_only=True)[1]
+        assert pending[0].is_file()  # Viewing the result cannot consume it.
+        saved, recovered = run_result.recover_run_result(task_dir, running)
+        assert recovered and saved["status"] == status
+        assert not list(root.glob(".run-result-*.json"))
+        assert len(list(root.rglob("*result*.json"))) == 1
+        observed, recovered = run_result.recover_run_result(task_dir, running, read_only=True)
+        assert recovered and observed["status"] == status
+        assert observed["exit_codes"][-1] == result["exit_code"]
+    assert load_task_metadata(task_dir)["run_statuses"] == ["completed", "failed", "cancelled"]
+
+
+def test_pending_revision_keeps_independent_exit_receipt(shared_run, monkeypatch):
+    from pyruns.utils.revision_file import RevisionFile
+
+    task_dir, _ = shared_run
+    running = load_task_metadata(task_dir)
+    run_result.write_run_result(task_dir, _finished_result(running))
+
+    def blocked(*args):
+        raise PermissionError("metadata replacement delayed")
+
+    monkeypatch.setattr(RevisionFile, "_install", blocked)
+    updated, recovered = run_result.recover_run_result(task_dir, running)
+    assert recovered and updated["status"] == "completed"
+    assert len(list(Path(task_dir).glob(".run-result-*.json"))) == 1
+
+
+def test_repeated_observation_reuses_only_the_unchanged_cached_exit(shared_run, monkeypatch):
+    task_dir, _ = shared_run
+    first = load_task_metadata(task_dir)
+    run_result.write_run_result(task_dir, _finished_result(first))
+    assert run_result.recover_run_result(task_dir, first)[1]
+    second = update_task_metadata(task_dir, lambda row: row.update(
+        status="running", runner_id="next", _attempt_id="next", run_attempt_ids=["next"],
+    ))
+    reads = []
+    original = run_result._read_result
+
+    def count_reads(directory, path):
+        if path.endswith("last-result.json"):
+            reads.append(path)
+        return original(directory, path)
+
+    monkeypatch.setattr(run_result, "_read_result", count_reads)
+    for _ in range(10):
+        assert not run_result.recover_run_result(task_dir, second, read_only=True)[1]
+    assert len(reads) == 1
+    run_result.write_run_result(task_dir, _finished_result(second, "failed"))
+    assert run_result.recover_run_result(task_dir, second)[1]
+    observed, recovered = run_result.recover_run_result(task_dir, second, read_only=True)
+    assert recovered and observed["status"] == "failed"
+    assert len(reads) == 2
+
+
+def test_failed_compaction_keeps_the_original_receipt(shared_run, monkeypatch):
+    task_dir, _ = shared_run
+    running = load_task_metadata(task_dir)
+    run_result.write_run_result(task_dir, _finished_result(running))
+    replace = os.replace
+
+    def fail_archive(source, target):
+        if Path(target).name == "last-result.json":
+            raise PermissionError("busy")
+        return replace(source, target)
+
+    monkeypatch.setattr(os, "replace", fail_archive)
+    assert run_result.recover_run_result(task_dir, running)[1]
+    assert load_task_metadata(task_dir)["status"] == "completed"
+    assert len(list(Path(task_dir).glob(".run-result-*.json"))) == 1
+    assert run_result.recover_run_result(task_dir, running, read_only=True)[1]
+
+
+def test_invalid_cache_cannot_stop_a_run_or_hide_a_pending_receipt(shared_run):
+    task_dir, _ = shared_run
+    running = load_task_metadata(task_dir)
+    cache = Path(run_result._last_result_path(task_dir))
+    cache.write_text('{"status": "broken"}', encoding="utf-8")
+    assert run_result.recover_run_result(task_dir, running) == (running, False)
+    run_result.write_run_result(task_dir, _finished_result(running))
+    assert run_result.recover_run_result(task_dir, running)[1]
+    assert run_result.recover_run_result(task_dir, running, read_only=True)[1]
+
+
+def test_reader_follows_receipt_moved_while_opening(shared_run, monkeypatch):
+    task_dir, _ = shared_run
+    running = load_task_metadata(task_dir)
+    result = _finished_result(running)
+    run_result.write_run_result(task_dir, result)
+    original = run_result._read_result
+
+    def move_before_open(directory, path):
+        if Path(path).name.startswith(".run-result-"):
+            os.replace(path, run_result._last_result_path(task_dir))
+        return original(directory, path)
+
+    monkeypatch.setattr(run_result, "_read_result", move_before_open)
+    assert run_result.recover_run_result(task_dir, running, read_only=True)[1]
+
+
+def test_late_cancellation_is_visible_to_a_stale_reader(shared_run):
+    task_dir, _ = shared_run
+    running = load_task_metadata(task_dir)
+    run_result.write_run_result(task_dir, _finished_result(running))
+    update_task_metadata(task_dir, lambda row: row.update(cancel_requested_at="2026-11-14_00-00-01"))
+    assert run_result.recover_run_result(task_dir, running)[0]["status"] == "cancelled"
+    observed, recovered = run_result.recover_run_result(task_dir, running, read_only=True)
+    assert recovered and observed["status"] == "cancelled"
+
+
+def test_late_receipt_does_not_replace_newer_committed_exit(shared_run):
+    task_dir, _ = shared_run
+    old = _finished_result(load_task_metadata(task_dir))
+    run_result.write_run_result(task_dir, old)
+    newer = update_task_metadata(task_dir, lambda info: info.update(
+        _attempt_id="second", run_attempt_ids=["second"], runner_id="second",
+    ))
+    run_result.write_run_result(task_dir, _finished_result(newer))
+    assert run_result.recover_run_result(task_dir, newer)[1]
+    run_result.compact_run_result(task_dir, old)
+    assert run_result.recover_run_result(task_dir, newer, read_only=True)[1]
+
+
 def test_watcher_prefers_a_worker_result_that_appears_after_discovery(shared_run):
     task_dir, reader = shared_run
     manager = reader("worker-host", watcher=True)

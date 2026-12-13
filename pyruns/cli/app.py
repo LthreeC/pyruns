@@ -18,6 +18,7 @@ from pyruns.cli.errors import CliError, CliUsageError
 
 
 _RECORD_HELP_TOPICS = ("record", "pyr.record", "pyruns.record")
+_TRACK_HELP_TOPICS = ("track", "pyr.track", "pyruns.track")
 
 
 class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -218,6 +219,9 @@ def _exec_help_epilog(program: str) -> str:
         "  Linux/Bash; adapt shell syntax and paths on other platforms.\n\n"
         "  Record complete commands and parameters:\n"
         f"    {program} exec -nt pipeline -d --stdin < pipeline.sh\n"
+        "    With -d --json, check submission_status for 'accepted' before reading\n"
+        "    claimed[0] (exact task name) and tasks[0].payload (saved script path).\n"
+        "    If submission is uncertain, check 'ls --json' before retrying.\n"
         "    --stdin preserves parameters, assignments, quoting, continuations, and newlines.\n"
         "    The script is saved before starting (also with -d); reruns use the saved text.\n"
         "    It does not capture runtime-expanded argument values or external file contents.\n"
@@ -233,6 +237,7 @@ def _exec_help_epilog(program: str) -> str:
         "    To save the script contents, use --stdin.\n\n"
         "  Quoted shell command (-c; also supports pipes, redirects, and chaining):\n"
         f"    {program} exec -n report -c \"python eval.py > metrics.txt\"\n"
+        "    Redirects use the working directory. Another run can overwrite metrics.txt.\n"
         f"    {program} exec -n pipeline -c \"python prep.py && python train.py\"\n"
         f"    {program} exec -c \"python train.py --epochs 10\" -n train -d\n"
         "    -c accepts one quoted command string; Pyruns options can come before or after it.\n"
@@ -282,6 +287,7 @@ def _exec_help_epilog(program: str) -> str:
         f"  {program} -w shell show TASK --json    status, saved script (payload), and log path\n"
         f"  {program} -w shell log TASK -f         follow the active log\n"
         f"  {program} -w shell wait TASK           wait for the final result\n"
+        f"  {program} -w shell show TASK@1 --json  read selected_run.record and selected_run.track\n"
         f"  {program} -w shell run TASK            rerun the saved task\n"
         "  Automation: verify the payload file; report the exact name, status, payload and log paths.\n"
         "  Default exec follows logs and waits for the result.\n"
@@ -450,38 +456,36 @@ def build_parser(
         prog=program,
         formatter_class=_HelpFormatter,
         description=(
-            "Pyruns saves terminal commands and Python experiments as named tasks that you can\n"
-            "inspect and rerun. Logs, duration, exit codes, and source state live under _pyruns_.\n"
-            f"{program} and {alternate} are identical; every invocation performs one operation and exits.\n"
-            "The Web UI starts only with 'ui' (normal) or 'dev' (development); a bare command\n"
-            "prints this help.\n\n"
-            "Model: project -> workspace -> task -> numbered run\n"
-            "  project    nearest project found from the current directory (or -C PATH)\n"
-            "             and its parents; owns one _pyruns_ directory\n"
-            "  workspace  'shell' for terminal commands, or one workspace per Python script\n"
-            "  task       a saved command or YAML configuration with an exact name\n"
-            "  run        one execution; rerunning a task keeps numbered history\n\n"
+            "Pyruns saves terminal commands and Python experiments as named tasks under _pyruns_.\n"
+            f"  {program} and {alternate} are identical. Use 'ui' (normal) or 'dev' (development) for the Web UI.\n\n"
             "Quick start -- track one terminal command:\n"
-            f"  {program} exec -n check -c \"python -V\"   create and run task 'check'\n"
-            f"  {program} ls                            list tasks\n"
-            f"  {program} show check                    inspect command and run history\n"
-            f"  {program} log check                     print its output\n"
-            f"  {program} run check                     rerun the saved task\n"
-            f"  {program} ui shell                      open the shell workspace in the Web UI"
-            "\n\nPython code inside a Pyruns task (including a Python script started by a shell task):\n"
+            f'  {program} exec -n check -c "python -V"   # save one command and wait\n'
+            f"  {program} run check                      # rerun as check@2\n\n"
+            "Save a complete shell script (Bash, no YAML needed):\n"
+            f"  {program} exec -n train -d --stdin < train.sh\n"
+            f"  {program} -w shell wait train            # -d only confirms submission\n"
+            f"  {program} -w shell show train@1 --json   # inspect run 1\n"
+            f"  {program} ui shell                       # optional Monitor > Charts\n"
+            "  --stdin saves the script text and explicit arguments. Referenced files can change.\n"
+            f"  See '{program} help exec' for heredocs, PowerShell, --dry-run and --gpu-queue.\n\n"
+            "In Python launched by a shell or configuration task:\n"
             "  import pyruns as pyr\n"
-            '  score = 0.93\n'
+            "  pyr.track(step=1, loss=0.4)     # append a point in the training loop\n"
+            "  score = 0.93\n"
             '  pyr.record("Validation accuracy:", score, accuracy=score)\n'
-            "  # Text appends to editable Notes with [Run #N]. Fields update this run's summary.\n"
-            "  pyr.track(step=1, loss=0.4)     # append one observation\n\n"
-            f"  {program} help record    see a complete write-and-read example\n"
-            f"  {program} help track     log metrics and plot them in Monitor\n"
-            f"  {program} show TASK@1    read Notes and the selected run's summary\n"
-            f"  {program} show TASK@1 --json    read metric series in selected_run.track"
+            '  output = pyr.artifact_dir()      # path string for this task and run\n\n'
+            f"  {program} help record   # append text to notes, save results in selected_run.record\n"
+            f"  {program} help track    # append points to curves in selected_run.track\n"
+            "  Use show TASK@N --json for selected_run. Outside a task neither API saves data."
         ),
         epilog=(
             command_overview
-            + "Notes:\n"
+            + "Model: project -> workspace -> task -> numbered run\n"
+            "  project    nearest project found from the current directory (or -C PATH) and its parents\n"
+            "  workspace  shell for commands, or a script name for Python YAML tasks\n"
+            "  task       one exact name (-n NAME) or a timestamped name (-nt PREFIX)\n"
+            "  run        each rerun adds a number and keeps previous logs\n\n"
+            "Notes:\n"
             "  Put context options (-C, -w, --debug) before COMMAND.\n"
             f"  For automation, append --json where advertised; output includes schema_version 1.\n"
             "  Task names are exact. With several workspaces, select one with -w.\n"
@@ -806,7 +810,7 @@ def build_parser(
         help_text="show one task's metadata, command, and paths",
         description=(
             "Show one exact task's status, pin, payload, command, working directory, environment, runtime\n"
-            "history, and log paths. Use --run RUN or append @RUN for a historical run's saved input."
+            "history, and log paths. Use --run RUN or append @RUN to inspect one run."
         ),
         epilog=_example_block(
             program,
@@ -820,8 +824,10 @@ def build_parser(
                 "TASK@RUN cannot be combined with --run.",
                 "With --json and a run selector, selected_run contains that run's status, index, exit_code, and log.",
                 "Top-level JSON fields still describe the current task.",
-                f"Read SDK text in notes and summary fields in selected_run.record. See '{program} help record'.",
-                "selected_run.input preserves launch-time script/config and task environment overrides; older runs may have null input.",
+                f"Read task-wide notes and selected_run.record for this run's results. See '{program} help record'.",
+                f"Read curves in selected_run.track and chart names in selected_run.track_titles. See '{program} help track'.",
+                "payload points to the current task file. New shell runs have null selected_run.input.",
+                "Python configuration runs save launch settings in selected_run.input when available.",
                 "Use 'log TASK[@RUN]' to print the corresponding log content.",
             ),
         ),
@@ -831,16 +837,18 @@ def build_parser(
 
     diff = command(
         "diff",
-        help_text="compare the saved inputs of two runs",
-        description="Compare launch-time script/config, task environment overrides, interpreter, and working directory.",
+        help_text="compare two saved input snapshots",
+        description="Compare saved configuration, task environment overrides, interpreter and working directory.",
         epilog=_example_block(
-            program, "diff train@1 train@2", "diff baseline@1 candidate@1 --json",
+            program, "-w train diff baseline@1 baseline@2", "-w train diff baseline@1 candidate@1 --json",
             notes=(
                 "Both references require @RUN and belong to the selected workspace.",
+                "Python configuration runs save input snapshots. New shell runs share one task script.",
+                "For shell results use 'export TASK -f json' or 'show TASK@RUN --json'.",
                 "Returns 0 for a successful comparison (including differences), 1 if an input is unavailable.",
                 "Snapshots contain task inputs, not external files or all inherited environment variables.",
                 "Large diffs are shortened (256 KiB / 4000 lines); --json reports truncated.",
-                "Use 'show TASK@RUN --json' to read the complete saved input.",
+                "Check selected_run.input in 'show TASK@RUN --json'. A null value means no snapshot.",
             ),
         ),
     )
@@ -1019,8 +1027,8 @@ def build_parser(
         "export",
         help_text="export task run records as CSV or JSON",
         description=(
-            "Export lifecycle and monitoring records for selected tasks, or every task when no names\n"
-            "are given. Each historical task run becomes one output row."
+            "Export one row per run with status, timing, exit code and pyr.record() fields.\n"
+            "Omit task names to export all tasks in the workspace."
         ),
         epilog=_example_block(
             program,
@@ -1030,7 +1038,11 @@ def build_parser(
             "export -s completed -o -",
             notes=(
                 "The default format is CSV and the default output '-' means stdout.",
-                "--status is repeatable. Runs without monitor metrics still include lifecycle fields.",
+                "-f json writes an array of objects. Each object has name, run (1-based), status",
+                "and recorded fields at the same level, e.g. row['run'] and row['accuracy'].",
+                "Built-in columns take priority over identically named record fields.",
+                f"For notes and full curves see '{program} help show'.",
+                "--status is repeatable. Runs without metrics still include lifecycle fields.",
                 "--status filters individual run records by their recorded status, not the task's current status.",
                 "Tasks with no recorded runs produce no rows.",
                 "Choose CSV or JSON records with --format; output filenames do not select a format.",
@@ -1277,7 +1289,7 @@ def build_parser(
         "topic",
         nargs="?",
         metavar="TOPIC",
-        choices=(*command_parsers, *_RECORD_HELP_TOPICS, "track"),
+        choices=(*command_parsers, *_RECORD_HELP_TOPICS, *_TRACK_HELP_TOPICS),
         help="command name, record or track (Python SDK)",
     )
     help_parser.add_argument(
@@ -1362,21 +1374,32 @@ def _main(
                 command_parsers["help"].error("help does not use -w/--workspace")
             if args.all_commands and args.topic:
                 command_parsers["help"].error("--all cannot be combined with COMMAND")
-            if args.topic == "track":
+            if args.topic in _TRACK_HELP_TOPICS:
                 formatter = _HelpFormatter(program)
                 formatter.add_text(
-                    "Python code in a Pyruns task (train.py):\n"
+                    "Use track() for a sequence of measurements. Save this example as train.py.\n\n"
                     "  import pyruns as pyr\n"
-                    "  for step in range(1000):\n"
-                    "      pyr.track(step=step, loss=1 / (step + 1))\n"
-                    "      if step % 100 == 0:\n"
-                    "          pyr.track(val_step=step, val_loss=2 / (step + 1))\n"
-                    '  pyr.record("Training finished", steps=1000)\n\n'
-                    "track() batches points automatically in the background. Normal Python exit "
-                    "drains pending points. A hard kill can lose unsaved points.\n\n"
+                    "  for step in range(1, 5):\n"
+                    "      loss = 1 / step\n"
+                    '      pyr.track(step=step, loss=loss, title="Training loss")\n'
+                    "      if step % 2 == 0:\n"
+                    "          pyr.track(val_step=step, val_loss=2 / step)\n"
+                    '  pyr.record("Final loss", loss, final_loss=loss)\n\n'
                     f'  {program} exec -n training -c "python train.py"\n'
-                    f"  {program} ui shell    open Monitor > Charts to plot and save PNGs\n"
-                    f"  {program} -w shell show training@1 --json    read selected_run.track"
+                    f"  {program} -w shell show training@1 --json\n"
+                    f"  {program} ui shell    open Monitor > Charts to plot and save PNGs\n\n"
+                    "Each key appends independently. Pair sparse metrics with their own steps.\n"
+                    "  selected_run.track.step       [1, 2, 3, 4]\n"
+                    "  selected_run.track.val_step   [2, 4]\n"
+                    "  selected_run.track.val_loss   [1.0, 0.5]\n"
+                    "  selected_run.record.final_loss  0.25\n\n"
+                    'For dynamic names use pyr.track({"train/loss": loss}, step=step).\n'
+                    'For multiple metrics use title={"loss": "Loss", "acc": "Accuracy"}. '
+                    "The first title per key sets its chart name in selected_run.track_titles. "
+                    "Compare runs matches keys by default. Change the comparison metric in Chart settings.\n\n"
+                    "track() batches points automatically in the background. Normal Python exit "
+                    "drains pending points. A hard kill can lose unsaved points. "
+                    "Outside a Pyruns task, track() returns without saving."
                 )
                 print(formatter.format_help(), end="")
             elif args.topic in _RECORD_HELP_TOPICS:
@@ -1391,8 +1414,13 @@ def _main(
                     f'  {program} exec -n example -c "python example.py"\n'
                     f"  {program} -w shell show example@1\n"
                     f"  {program} -w shell show example@1 --json\n\n"
-                    "In JSON, notes contains the editable task Notes across runs. "
-                    "selected_run.record contains the summary for the requested run."
+                    "In JSON, notes includes My notes and Script records across runs. "
+                    "selected_run.record contains this run's summary. Repeating a field replaces its value "
+                    "within the run. Use record() for key parameters and results. "
+                    f"Use '{program} help track' for curves.\n\n"
+                    "For files, pyr.artifact_dir() creates <task>/artifacts/runN and returns its path as a string.\n"
+                    "  from pathlib import Path\n"
+                    '  model = Path(pyr.artifact_dir()) / "model.pt"'
                 )
                 print(formatter.format_help(), end="")
             elif args.topic:

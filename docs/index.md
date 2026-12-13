@@ -30,8 +30,8 @@ features:
     linkText: 在 CPU 上试一次对比
   - title: 把多次实验放进一张表
     details: "用 pyr.record 记结论，pyr.track 记每一步的指标，再用 pyr export 导出各次运行的摘要。"
-    link: /api-reference#pyruns-record-data-none-values-kwargs
-    linkText: 查看记录示例
+    link: /cli-guide#agent-quickstart
+    linkText: 试跑记录和曲线示例
 ---
 
 ## 已经有训练脚本
@@ -57,7 +57,7 @@ pyr run demo
 pyr log demo@1
 ```
 
-任务记录保存在项目的 `_pyruns_` 目录。想同时查看多项任务时，用 `pyr ui shell` 打开可选的 Web 界面。
+任务记录保存在项目的 [`_pyruns_` 目录](/configuration#layout)。已有 Bash 脚本时，用 `pyr exec -nt train --stdin < train.sh` 保存完整正文。运行 `pyr help record` 和 `pyr help track` 查看记录结果和曲线的 Python 示例，用 `pyr ui shell` 打开网页。
 
 [命令行指南](/cli-guide) · [批量调参](/batch-syntax) · [配置指南](/configuration) · [Web 界面](/ui-guide)
 

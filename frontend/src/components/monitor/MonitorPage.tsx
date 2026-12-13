@@ -156,6 +156,8 @@ const COMPACT_MONITOR_DETAIL_FIELDS = new Set([
   'records',
   'tracks',
   'notes',
+  'notes_revision',
+  'record_notes_start',
   'preview_text',
   'search_text',
 ])
@@ -1118,7 +1120,8 @@ export default function MonitorPage() {
     if (!refreshed || refreshed === current) return
     const replaced = current.task_identity !== refreshed.task_identity
     const next = replaced ? refreshed : mergeMonitorTaskSummary(current, refreshed)
-    setDetailTask(next)
+    // A save can queue newer full details before this summary effect runs.
+    setDetailTask(latest => latest === current ? next : latest)
     if (taskDetailRefreshKey(current) !== taskDetailRefreshKey(refreshed)) {
       loadDetailTask(next)
     }
@@ -2321,12 +2324,14 @@ export default function MonitorPage() {
             setDetailTask(null)
           }}
           onTaskUpdated={updatedTask => {
+            detailRequestSeqRef.current += 1
+            detailTaskControllerRef.current?.abort()
+            setDetailTask(current => current?.name === updatedTask.name ? updatedTask : current)
             updateMonitorTask(updatedTask)
             if (updatedTask.name === selectedTaskNameRef.current) {
               selectedTaskSnapshotWorkspaceKeyRef.current = workspaceKey
               setSelectedTaskSnapshot(updatedTask)
             }
-            setDetailTask(current => current?.name === updatedTask.name ? updatedTask : current)
           }}
           onRefresh={() => {
             void fetchMonitorTasks()

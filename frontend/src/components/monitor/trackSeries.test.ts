@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { appendPage, axisValue, metricNames, nearest, SERIES_LIMIT, type Series } from './trackSeries'
+import { appendPage, axisValue, metricNames, nearest, rawValue, SERIES_LIMIT, type Series } from './trackSeries'
 import type { TrackPage } from '@/api'
 
 const page = (series: TrackPage['series'], reset = false) => ({ series, reset, cursor: '', more: false })
@@ -21,6 +21,22 @@ describe('Monitor metric plots', () => {
     expect(axisValue(loss, loss.points[0])).toBe(1)
     appendPage(traces, page({ new_run: [1] }, true))
     expect(metricNames(traces)).toEqual(['new_run'])
+  })
+
+  it('keeps the original X values across leading empty pages and nested metric names', () => {
+    const traces = new Map<string, Series>()
+    appendPage(traces, page({ step: [10, 20], val_step: [3, 6], val_best_loss: [null, null] }))
+    expect(metricNames(traces)).not.toContain('val_best_loss')
+    appendPage(traces, page({ step: [30], val_step: [9], val_best_loss: [0.25] }))
+    const loss = traces.get('val_best_loss')!
+    expect(loss.axis).toBe('val_step')
+    expect(loss.points).toEqual([{ n: 3, x: 9, y: .25 }])
+    expect(rawValue(loss, 0)).toBeNaN()
+    expect(rawValue(loss, 2)).toBe(.25)
+    appendPage(traces, page({ 'val/accuracy/top1': [null] }))
+    appendPage(traces, page({ 'val/step': [5], 'val/accuracy/top1': [.9] }, true))
+    expect(traces.get('val/accuracy/top1')?.axis).toBe('val/step')
+    expect(traces.get('val/accuracy/top1')?.count).toBe(1)
   })
 
   it('falls back to sample numbers when later pages advance only one metric', () => {

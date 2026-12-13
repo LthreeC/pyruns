@@ -10,10 +10,10 @@
 ```bash
 pip install pyruns
 pyr --version
-pyr --help
-pyruns --version
-pyruns --help
-pyr exec --help
+pyr help
+pyr help exec
+pyr help record
+pyr help track
 ```
 
 Pyruns 同时安装 `pyr` 与 `pyruns` 两个完全等价的正式命令。本文使用更短的 `pyr`；任何示例都可以原样换成 `pyruns`。裸命令、`pyr help` 与 `--help` 列出全部命令及用途，参数、示例和注意事项统一使用 `pyr COMMAND --help` 查看。这些帮助命令都不会创建工作区或启动 Web 服务。
@@ -52,8 +52,7 @@ pyr exec -nt smoke -c "python -V"  # smoke_YYYY-MM-DD_HH-MM-SS
 `-n NAME` 是精确名称，`-nt PREFIX` 是自动名称，两者不能同时使用。同一秒发生名称冲突时，
 Pyruns 仍会使用现有的安全去重后缀，避免覆盖任务。
 
-目标程序的参数放在 `-c "完整命令"` 的引号内，Pyruns 选项放在字符串外；多行脚本用
-`--stdin` 保存正文。
+目标程序的参数放在 `-c "完整命令"` 的引号内。已有 Bash 脚本时，用 `pyr exec -nt train --stdin < train.sh` 保存完整正文。它会保存脚本中的显式参数、引号和换行，脚本引用的其他文件仍从原路径读取。
 
 只预览计划、不创建 workspace/task 也不运行命令：
 
@@ -77,9 +76,30 @@ pyr log smoke
 ```text
 _pyruns_/_shell_/tasks/smoke/
 ├── task_info.json
+├── task_info.json.revisions/
 ├── config.sh | config.ps1 | config.cmd
 └── run_logs/run1.log
 ```
+
+### 在 Python 中记结果、画曲线
+
+Shell 任务中启动的 Python 也可以直接使用以下接口，无需 YAML。将代码保存为 `demo.py`。
+
+```python
+import pyruns as pyr
+
+for step in range(1, 5):
+    loss = 1 / step
+    pyr.track(step=step, loss=loss)
+pyr.record("Final loss", loss, final_loss=loss)
+```
+
+```bash
+pyr exec -n demo -c "python demo.py"
+pyr -w shell show demo@1 --json
+```
+
+在输出中，`notes` 追加 `Final loss 0.25`，`selected_run.record.final_loss` 为 `0.25`，`selected_run.track.loss` 有四个点。运行 `pyr ui shell`，在「日志监控 → 图表」查看曲线。也可直接复制[完整脚本示例](./cli-guide.md#agent-quickstart)，或查看[目录和文件用途](./configuration.md#layout)。
 
 ## 3. 长任务与后台运行
 
@@ -151,8 +171,10 @@ pyr exec -n preprocess -c 'bash ./scripts/preprocess.sh "dataset A" --fast'
 
 ```bash
 pyr exec -n report -c "python eval.py > metrics.txt"
-pyr exec -n pipeline -c "python preprocess.py && python train.py | tee train.log"
+pyr exec -n pipeline -c "python preprocess.py && python train.py"
 ```
+
+共用工作目录的任务会覆盖同名的 `metrics.txt`。日志已按轮次自动保存，模型和结果文件可放进 [`pyr.artifact_dir()` 返回的目录](./cli-guide.md#agent-quickstart)。
 
 所有平台都使用相同规则：`-c` 接收完整命令字符串，`--stdin` 接收完整脚本正文。例如在 Bash 中输出彩色日志：
 

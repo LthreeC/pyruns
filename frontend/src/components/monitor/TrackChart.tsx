@@ -2,9 +2,9 @@ import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'r
 import { Download, Maximize2, Minimize2, Pencil, RotateCcw, SlidersHorizontal, X } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { useThemeStore } from '@/store'
-import { axisValue, nearest } from './trackSeries'
+import { axisValue } from './trackSeries'
 import { dashes, drawPlot, formatValue, lineColor, savePlot } from './trackPlot'
-import { buildView, runLabel, type Card, type RunData, type Zoom } from './trackView'
+import { buildView, comparisonLabel, comparisonMetric, pointAt, type Card, type RunData, type Zoom } from './trackView'
 import { TrackOptions } from './TrackOptions'
 
 export default function TrackChart({ card, index, metrics, runs, revision, caption, resizing, focused, toggleFocus, change, remove }: {
@@ -23,13 +23,15 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   const { t } = useTranslation()
   const dark = useThemeStore(s => s.theme === 'dark')
   const canvas = useRef<HTMLCanvasElement>(null)
-  const plot = useRef<ReturnType<typeof drawPlot>>()
+  const [plot, setPlot] = useState<ReturnType<typeof drawPlot>>()
   const [options, setOptions] = useState(false)
   const [zoom, setZoom] = useState<Zoom>()
   const [hover, setHover] = useState<number | null>(null)
   const [editing, setEditing] = useState(false)
   const [box, setBox] = useState<{ x: number; y: number; toX: number; toY: number }>()
-  const title = card.title || card.metric
+  const defaultTitle = runs[0].traces.get(card.metric)?.title
+  const named = card.title || defaultTitle
+  const title = named || card.metric
   const cache = useMemo(() => ({}), [card, runs, zoom])
   const [hidden, setHidden] = useState<{ owner: RunData[]; slots: number[] }>()
   const display = useMemo(() => card.histogram ? { metric: card.metric, title: card.title, histogram: true } : card, [card])
@@ -60,22 +62,22 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
     let distance = Infinity
     for (const line of lines) {
       const s = line.series
-      const delta = Math.abs(axisValue(s, s.points[nearest(s, hover)]) - hover)
+      const delta = Math.abs(axisValue(s, pointAt(line, hover)) - hover)
       if (delta < distance) { distance = delta; primary = line }
     }
   }
   const series = primary?.series
   const points = series?.points ?? []
-  const position = series && hover !== null ? nearest(series, hover) :
-    histogram ? points.reduce((best, p, i) => p.y > points[best].y ? i : best, 0) : points.length - 1
-  const focus = points[position]
+  const focus = series && hover !== null ? pointAt(primary, hover) :
+    histogram && points.length ? points.reduce((best, p) => p.y > best.y ? p : best) : points[points.length - 1]
   const x = focus ? axisValue(series, focus) : 0
   const labels = all.map(line => {
-    const p = line.series.points[!histogram && hover === null ? line.series.points.length - 1 : nearest(line.series, x)]
+    const p = line === primary ? focus : !histogram && hover === null ?
+      line.series.points[line.series.points.length - 1] : pointAt(line, x)
     const outside = hover !== null && (x < axisValue(line.series, line.series.points[0]) ||
       x > axisValue(line.series, line.series.points[line.series.points.length - 1]))
     let value = outside ? '—' : formatValue(p.y) + (p.sd === undefined ? '' : ' ± ' + formatValue(p.sd))
-    if (p.bin) value = formatValue(p.y, 4) + '% · ' + p.bin.count
+    if (!outside && p.bin) value = formatValue(p.y, 4) + '% · ' + p.bin.count
     return { ...line, p, outside, hidden: !lines.includes(line), value, at: axisValue(line.series, p) }
   })
   const visible = labels.filter(l => !l.hidden)
@@ -83,7 +85,8 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   const bin = focus?.bin
   const range = bin ? formatValue(bin.from) + ' – ' + formatValue(bin.to) : ''
   const sameRunIndex = runs.length > 1 && runs.every(r => r.run === runs[0].run)
-  const separateSteps = !histogram && hover === null && visible.some(l => l.at !== x)
+  const separateSteps = !histogram && visible.some(l => !l.outside && l.at !== x)
+  const showLastSteps = separateSteps && hover === null
   const mode = histogram ? t('Histogram') : [card.logX && 'log X', card.logY && 'log Y', !aggregating && card.smoothing && 'EMA ' + card.smoothing,
     aggregating && 'μ ± σ · n=' + runs.length].filter(Boolean).join(' · ')
   const issue = issues.has('range') ? t('Range too large for a histogram') : issues.has('limit') ? t('Overview only. Raw cache limit reached.') :
@@ -96,22 +99,26 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   function apply(next: Card) { reset(); setHidden(undefined); setOptions(false); change(next) }
   function coordinate(e: PointerEvent<HTMLCanvasElement>) {
     const bounds = e.currentTarget.getBoundingClientRect()
-    const p = plot.current!
+    const p = plot!
     return { x: Math.min(p.right, Math.max(p.left, e.clientX - bounds.left)),
       y: Math.min(p.bottom, Math.max(p.top, e.clientY - bounds.top)) }
   }
   function magnify() {
-    const p = plot.current
+    const p = plot
     if (!p) return
     const left = p.valueAt(p.left * .75 + p.right * .25), right = p.valueAt(p.left * .25 + p.right * .75)
     if (right > left) reset({ left, right })
   }
-  const guideX = plot.current?.x(x) ?? 0
-  const right = plot.current?.right ?? 0
-  const tooltipX = Math.max(0, Math.min(right - 260, guideX > right / 2 ? guideX - 270 : guideX + 10))
+  const guideX = plot?.x(x) ?? 0
+  const smoothed = focus?.rawY !== undefined
+  const tipWidth = (legend || aggregating ? 226 : 158) + (smoothed ? 80 : 0) + (separateSteps ? 60 : 0)
+  const tipHeight = 14 + (1 + visible.length) * 20
+  const tipLeft = plot && guideX > (plot.left + plot.right) / 2 ? guideX - tipWidth - 14 : guideX + 14
+  const guideY = plot && focus ? plot.y(focus.y) : 0
+  const tipTop = plot && guideY > (plot.top + plot.bottom) / 2 ? guideY - tipHeight - 16 : guideY + 16
   const picker = (
     <select value={card.metric} aria-label={t('Chart metric')} title={card.metric}
-      onChange={event => apply({ ...card, metric: event.target.value, axis: undefined, extra: card.extra?.filter(k => k !== event.target.value) })}>
+      onChange={event => apply({ ...card, metric: event.target.value, axis: undefined, comparisons: undefined, extra: card.extra?.filter(k => k !== event.target.value) })}>
       {!metrics.includes(card.metric) && <option value={card.metric}>{card.metric}</option>}
       {metrics.map(key => <option key={key} value={key}>{key}</option>)}
     </select>
@@ -127,7 +134,7 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
       el.height = Math.round(height * scale)
       const ctx = el.getContext('2d')!
       ctx.scale(scale, scale)
-      plot.current = drawPlot(ctx, width, height, lines, display, palette, dark, zoom)
+      setPlot(drawPlot(ctx, width, height, lines, display, palette, dark, zoom))
     })
     observer.observe(el)
     return () => observer.disconnect()
@@ -147,13 +154,13 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
             }}
             onBlur={event => {
               const name = event.currentTarget.value.trim()
-              change({ ...card, title: name === card.metric ? '' : name })
+              if (name !== title) change({ ...card, title: name === (defaultTitle || card.metric) ? '' : name })
               setEditing(false)
             }} />
         ) : (<>
-          {!card.title && picker}
+          {!named && picker}
           <button className="track-name" title={t('Rename chart')} aria-label={t('Rename chart')} onClick={() => setEditing(true)}>
-            {card.title && <span className="truncate">{title}</span>}<Pencil size={12} />
+            {named && <span className="truncate">{title}</span>}<Pencil size={12} />
           </button>
         </>)}
         {zoom && <button className="track-icon active" onClick={() => reset()} title={t('Reset zoom')} aria-label={t('Reset zoom')}>
@@ -169,7 +176,7 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
         )}
         <button className="track-icon" title={t('Save PNG')} aria-label={t('Save PNG')} disabled={!series}
           onClick={() => series && savePlot(lines, display, palette, title,
-            [aggregating ? runs.map(runLabel).join(' / ') : caption, card.metric, histogram ? null : axis, mode].filter(Boolean).join('   ·   '),
+            [aggregating ? runs.map(run => comparisonLabel(card, run)).join(' / ') : caption, card.metric, histogram ? null : axis, mode].filter(Boolean).join('   ·   '),
             caption + '-' + title, zoom)}>
           <Download size={15} />
         </button>
@@ -178,14 +185,14 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
         </button>
       </div>
       <div className="track-row track-subhead">
-        {card.title ? picker : <span className="mr-auto truncate" title={mode}>
+        {named ? picker : <span className="mr-auto truncate" title={mode}>
           {mode || (series && t('{{count}} samples', { count: series.count }))}
         </span>}
-        {card.title && mode && <span className="truncate" title={mode}>{mode}</span>}
+        {named && mode && <span className="truncate" title={mode}>{mode}</span>}
         {series && focus && <>
           {(!histogram || !legend || hover !== null) && <span className="track-position" title={axis}>{histogram ?
             (hover === null ? t('Peak bin') + ' ' : '') + range :
-            <>{axis} {!separateSteps && formatValue(x, 8)}</>}</span>}
+            <>{axis} {!showLastSteps && formatValue(x, 8)}</>}</span>}
           {!legend && <strong style={{ color: lineColor(palette + lines[0].slot, dark) }} title={String(focus.y)}>
             {visible[0].value}
           </strong>}
@@ -197,38 +204,38 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
             onClick={() => toggleLine(slot)}>
             <svg width="17" height="10" aria-hidden="true"><path d="M0 5H17" fill="none" stroke={lineColor(palette + slot, dark)}
               strokeWidth={histogram ? 6 : 2.5} strokeDasharray={histogram ? undefined : dashes[slot].join(' ')} /></svg>
-            <span className="truncate">{sameRunIndex && slot < runs.length ? runs[slot].task : label}</span>{separateSteps && <span>@{formatValue(at, 7)}</span>}<b>{off ? '—' : histogram ? 'n=' + series.count : value}</b>
+            <span className="truncate">{sameRunIndex && slot < runs.length && comparisonMetric(card, runs[slot]) === card.metric ? runs[slot].task : label}</span>{showLastSteps && <span>@{formatValue(at, 7)}</span>}<b>{off ? '—' : histogram ? 'n=' + series.count : value}</b>
           </button>
         </span>)}
       </div>}
       {series && focus ? (
         <div className="track-plot">
-          {issue && <span className="track-warning" title={issue}>{issue}</span>}
+          {issue && <button className="track-warning" title={t('Chart settings')} onClick={() => setOptions(true)}>{issue}</button>}
           <canvas ref={canvas} tabIndex={0} role="img"
             data-histogram={histogram}
-            title={histogram ? t('Histogram') : t('Drag to zoom. Double-click to reset.')}
+            aria-description={histogram ? undefined : t('Drag to zoom. Double-click to reset.')}
             aria-label={histogram ? [title, mode, range, ...visible.map(l => l.label + ' ' + l.value)].join(' · ') : t('{{metric}} · {{count}} samples · {{axis}} {{x}} · {{value}}', {
               metric: card.metric, count: series.count, axis, x, value: focus.y,
             }) + (legend || aggregating ? ' · ' + visible.map(l => l.label + ' ' + l.value).join(', ') : '')}
             onPointerDown={e => {
-              if (histogram || e.button !== 0 || !plot.current) return
+              if (histogram || e.button !== 0 || !plot) return
               e.currentTarget.setPointerCapture(e.pointerId)
               const start = coordinate(e)
               setHover(null)
               setBox({ ...start, toX: start.x, toY: start.y })
             }}
             onPointerMove={e => {
-              if (!plot.current) return
+              if (!plot) return
               const pos = coordinate(e)
               if (box) setBox({ ...box, toX: pos.x, toY: pos.y })
-              else setHover(plot.current.valueAt(pos.x))
+              else setHover(plot.valueAt(pos.x))
             }}
             onPointerUp={e => {
-              const p = plot.current
+              const p = plot
               if (!box || !p) return
               const end = coordinate(e)
               setBox(undefined)
-              if (Math.abs(end.x - box.x) < 6) return
+              if (Math.abs(end.x - box.x) < 6) { setHover(p.valueAt(end.x)); return }
               const left = p.valueAt(Math.min(end.x, box.x)), right = p.valueAt(Math.max(end.x, box.x))
               if (left >= right) return
               const vertical = Math.abs(end.y - box.y) > 10
@@ -240,8 +247,8 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
             onKeyDown={e => {
               if (!histogram && (e.key === '+' || e.key === '=')) magnify()
               else if (e.key === '-' || e.key === '0' || (e.key === 'Escape' && (zoom || box))) reset()
-              else if (e.key === 'ArrowLeft') setHover(axisValue(series, points[Math.max(0, position - 1)]))
-              else if (e.key === 'ArrowRight') setHover(axisValue(series, points[Math.min(points.length - 1, position + 1)]))
+              else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+                setHover(axisValue(series, pointAt(primary, x, e.key === 'ArrowLeft' ? -1 : 1)))
               else if (e.key === 'Home') setHover(axisValue(series, points[0]))
               else if (e.key === 'End') setHover(axisValue(series, points[points.length - 1]))
               else if (e.key === 'Escape') setHover(null)
@@ -250,25 +257,40 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
               e.stopPropagation()
             }} />
           {box && <div className="track-brush" style={{ left: Math.min(box.x, box.toX), width: Math.abs(box.toX - box.x),
-            top: Math.abs(box.y - box.toY) > 10 ? Math.min(box.y, box.toY) : plot.current?.top,
-            height: Math.abs(box.y - box.toY) > 10 ? Math.abs(box.y - box.toY) : plot.current && plot.current.bottom - plot.current.top }} />}
-          {!resizing && hover !== null && plot.current && (
+            top: Math.abs(box.y - box.toY) > 10 ? Math.min(box.y, box.toY) : plot?.top,
+            height: Math.abs(box.y - box.toY) > 10 ? Math.abs(box.y - box.toY) : plot && plot.bottom - plot.top }} />}
+          {!resizing && hover !== null && plot && (
             <div className="track-guide" style={{ left: guideX }}>
               {visible.map(({ p, slot, at, outside }) => !outside &&
                 (zoom?.top === undefined || p.y <= zoom.top) && (zoom?.bottom === undefined || p.y >= zoom.bottom) &&
                 !histogram && <i key={slot} style={{ background: lineColor(palette + slot, dark),
-                top: plot.current!.y(p.y) - 9, left: plot.current!.x(at) - guideX - 5 }} />)}
+                top: plot.y(p.y) - 9, left: plot.x(at) - guideX - 5 }} />)}
             </div>
           )}
-          {!resizing && hover !== null && plot.current && legend && (
-            <div className="track-tooltip" style={{ left: tooltipX }}>
-              {histogram && <b>{range}</b>}
-              {visible.map(l => <div key={l.slot}><span>{l.label}</span>
-                <span>{!histogram && !l.outside && axis + ' ' + formatValue(l.at, 7)}</span><b>{l.value}</b></div>)}
+          {!resizing && hover !== null && plot && (
+            <div className="track-tooltip" style={{
+              width: tipWidth, left: `clamp(0px, ${tipLeft}px, 100% - ${tipWidth}px)`,
+              top: `min(max(0px, ${tipTop}px), 100% - ${tipHeight}px)`,
+              gridTemplateColumns: smoothed ? 'minmax(0, 1fr) auto auto' : 'minmax(0, 1fr) auto',
+            }}>
+              <strong style={{ gridColumn: smoothed ? 'auto' : '1 / -1' }}>
+                {histogram ? range : <><span className="truncate">{axis}</span> {x}</>}
+              </strong>
+              {smoothed && <><span>{t('Raw')}</span><span>{t('Smoothed')}</span></>}
+              {visible.map(({ label, slot, outside, p, at, value }) => <div key={slot}>
+                <span><i style={{ background: lineColor(palette + slot, dark) }} />
+                  <span className="truncate">{label}</span>
+                  {!outside && separateSteps && <span>@{at}</span>}
+                </span>
+                {smoothed && <span>{outside || p.rawY === undefined ? '—' : formatValue(p.rawY)}</span>}
+                <b>{value}</b>
+              </div>)}
             </div>
           )}
         </div>
-      ) : <p className="track-empty">{issue || (zoom ? t('No samples in this range') : t('Waiting for this metric…'))}</p>}
+      ) : <div className="track-empty">{issue ?
+        <button className="track-link" title={t('Chart settings')} onClick={() => setOptions(true)}>{issue}</button> :
+        zoom ? t('No samples in this range') : t('Waiting for this metric…')}</div>}
       {options && <TrackOptions card={card} metrics={metrics} runs={runs} close={() => setOptions(false)} apply={apply} />}
     </article>
   )

@@ -114,6 +114,7 @@ def _write_metrics(
     run: _MetricRun,
     *,
     track_payloads: tuple[str, ...],
+    titles: dict[str, str] | None = None,
 ) -> None: ...
 
 
@@ -131,6 +132,7 @@ def _write_metrics(
     run: _MetricRun,
     *,
     track_data: Dict[str, Any],
+    titles: dict[str, str] | None = None,
 ) -> None: ...
 
 
@@ -141,6 +143,7 @@ def _write_metrics(
     *,
     track_data: Dict[str, Any] | None = None,
     track_payloads: tuple[str, ...] | None = None,
+    titles: dict[str, str] | None = None,
 ) -> None:
     """Persist metrics with bounded I/O retries and best-effort diagnostics."""
     task_dir, run_index, attempt_id, _ = run
@@ -157,6 +160,7 @@ def _write_metrics(
 
                 append_task_track(
                     task_dir, track_data, run_index=run_index, expected_attempt_id=attempt_id, receipt=receipt,
+                    titles=titles,
                 )
                 return
 
@@ -165,6 +169,7 @@ def _write_metrics(
 
                 append_task_track_payloads(
                     task_dir, track_payloads, run_index=run_index, expected_attempt_id=attempt_id, receipt=receipt,
+                    titles=titles,
                 )
                 return
 
@@ -361,6 +366,7 @@ def _stage_run_metrics(
     note: str | None = None,
     track_data: Dict[str, Any] | None = None,
     track_payloads: tuple[str, ...] = (),
+    titles: dict[str, str] | None = None,
 ) -> bool:
     """Return whether this managed run handles metrics on node-local storage."""
     if not run.spool:
@@ -382,6 +388,7 @@ def _stage_run_metrics(
             track_payloads = (encode_values(track_data),)
         stage_metric_event(
             directory, spool_task_dir, run_index, attempt_id, record=record_data, tracks=track_payloads, note=note,
+            titles=titles,
         )
     except Exception as error:
         _warn_metric_write_failure(operation, error)
@@ -389,8 +396,7 @@ def _stage_run_metrics(
 
 
 def _metric_run() -> _MetricRun | None:
-    # Older config runners provide only the payload path.
-    task_dir = os.environ.get(ENV_KEY_METRIC_TASK_DIR) or get_task_dir()
+    task_dir = get_task_dir()
     if not task_dir:
         return None
     return _MetricRun(
@@ -424,10 +430,10 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
 
     Like print(), message arguments are converted with str() and separated by
     spaces. Each call with a nonempty message appends one [Run #N] paragraph
-    to editable Notes. The last call writes "Correct: 3 of 4". Keyword fields
+    to Script records in Notes. The last call writes "Correct: 3 of 4". Keyword fields
     and a single positional dictionary update this run's summary. The example
     leaves accuracy=0.75 and split="validation".
-    Saving a draft in the web UI preserves run notes appended while it was open.
+    Edit My notes separately. Saving or clearing them preserves script records.
 
     Outside a Pyruns task, record() returns without saving. For a curve,
     call pyr.track(step=step, loss=loss) in your loop.
@@ -478,14 +484,23 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
     _write_metrics("record", run, _apply_record)
 
 
-def _save_track_batch(run: _MetricRun, payloads: tuple[str, ...], operation: str = "track") -> None:
-    if not _stage_run_metrics(operation, run, track_payloads=payloads):
-        _write_metrics(operation, run, track_payloads=payloads)
+def _save_track_batch(
+    run: _MetricRun, payloads: tuple[str, ...], operation: str = "track", *, titles: dict[str, str] | None = None,
+) -> None:
+    if not _stage_run_metrics(operation, run, track_payloads=payloads, titles=titles):
+        _write_metrics(operation, run, track_payloads=payloads, titles=titles)
 
 
-def track(key: Optional[str] = None, value: Any = None, **kwargs) -> None:
+def track(
+    key: str | dict[str, Any] | None = None, value: Any = None, *,
+    title: str | dict[str, str] | None = None, **kwargs: Any,
+) -> None:
     """Append an observation to the current run, e.g. track(step=1, loss=0.4).
 
+    Use track({"train/loss": 0.4}, step=1) for dynamic metric names.
+    Use track(step=1, loss=0.4, title="Training loss") or pass a title
+    mapping for several metrics. The first title per key in this run is its
+    default chart name. Titles never change comparison keys.
     Each key has its own sequence. For a sparse validation metric, pass both
     val_step and val_loss whenever validating. Managed runs batch points
     automatically and drain them on normal Python exit.
@@ -495,22 +510,34 @@ def track(key: Optional[str] = None, value: Any = None, **kwargs) -> None:
     if not run:
         return
 
-    update_data = {}
-    if key is not None and value is not None:
-        update_data[key] = value
-    update_data.update(kwargs)
-    if not update_data:
-        return
-    if run.attempt_id and run.run_index:
-        try:
+    try:
+        update_data = kwargs
+        if isinstance(key, dict):
+            if value is not None or any(not isinstance(name, str) for name in key):
+                raise TypeError("track expects one dictionary with string metric names")
+            update_data = {**key, **kwargs}
+        elif key is not None and not isinstance(key, str):
+            raise TypeError("track expects a metric name or a dictionary")
+        elif value is not None:
+            update_data = {key if key is not None else "value": value, **kwargs}
+        titles = None
+        if isinstance(title, (str, dict)):
+            from .utils.track_store import chart_titles
+
+            titles = chart_titles(update_data, title)
+        elif title is not None:
+            update_data["title"] = title  # A numeric metric named title remains a series.
+        if not update_data:
+            return
+        if run.attempt_id and run.run_index:
             from .utils.track_writer import enqueue
 
-            enqueue(run, update_data)
-        except Exception as error:
-            _warn_metric_write_failure("track", error)
-    elif not _stage_run_metrics("track", run, track_data=update_data):
-        # Older launchers cannot identify the run safely after this call returns.
-        _write_metrics("track", run, track_data=update_data)
+            enqueue(run, update_data, titles=titles)
+        elif not _stage_run_metrics("track", run, track_data=update_data, titles=titles):
+            # Older launchers cannot identify the run safely after this call returns.
+            _write_metrics("track", run, track_data=update_data, titles=titles)
+    except Exception as error:
+        _warn_metric_write_failure("track", error)
 
 
 def track_many(points: Iterable[Dict[str, Any]]) -> None:
@@ -534,24 +561,26 @@ def track_many(points: Iterable[Dict[str, Any]]) -> None:
 
 
 def get_task_dir() -> Optional[str]:
-    """Return the current task directory, or ``None`` outside pyruns."""
+    """Return the shell or configuration task directory, or None outside Pyruns."""
+    task_dir = os.environ.get(ENV_KEY_METRIC_TASK_DIR)
+    if task_dir:
+        return task_dir
+    # Older configuration runners provide only the payload path.
     pyr_config = os.environ.get(ENV_KEY_CONFIG)
-    if not pyr_config:
-        return None
-    return os.path.dirname(pyr_config)
+    return os.path.dirname(pyr_config) if pyr_config else None
 
 
 def get_run_index() -> Optional[int]:
     """Return the current run index, or ``None`` outside pyruns."""
-    pyr_config = os.environ.get(ENV_KEY_CONFIG)
-    if not pyr_config:
+    task_dir = get_task_dir()
+    if not task_dir:
         return None
     env_run_index = _get_env_run_index()
     if env_run_index is not None:
         return env_run_index
     from .utils.info_io import load_task_metadata
 
-    info = load_task_metadata(os.path.dirname(pyr_config), raise_error=True)
+    info = load_task_metadata(task_dir, raise_error=True)
     return _lazy_export("run_slot_count")(info)
 
 

@@ -86,6 +86,7 @@ export interface Task {
   task_order?: number | null
   notes: string
   notes_revision?: string
+  record_notes_start?: number | null
   env: Record<string, string>
   created_at: string
   start_times: string[]

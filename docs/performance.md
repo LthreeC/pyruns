@@ -51,3 +51,16 @@ Windows 盘访问结果不能当作 NFS 性能。部分网络盘无法由系统�
 
 已有的 `scripts/benchmark_scaling.py` 继续覆盖真实 ASGI 请求、内存与长指标历史读写；
 这项工具补充分阶段的文件访问观测，方便判断下一步应优化目录扫描、校验、解析还是搜索。
+
+## 指标写入和曲线加载
+
+在独立测试环境安装当前仓库和可选的 TensorBoard 后，可用同一组数值测量本地写入成本。
+
+```bash
+python -m pip install -e . tensorboard==2.20.0
+python examples/8_live_metrics/benchmark.py --steps 10000 --repeats 3
+```
+
+每一步同时记录 loss、accuracy 和 lr。脚本在临时目录分别测量逐次写入、自动批处理的 `track()`、手动分批的 `track_many()` 和 TensorBoard 的两种队列长度。计时包含最后一批的提交，计时后会回读核对每个点。这里测的是连续写标量的耗时和 CPU 时间。训练吞吐还受采样频率、存储延迟和训练本身影响。
+
+日常训练优先使用 `pyr.track(step=step, loss=loss, acc=acc)`。同一步的指标一起提交。高频训练可以按需降低采样频率，用 `pyr.record(best_accuracy=best)` 单独保存重要结果。运行中打开 Monitor 的图表才会请求曲线。同一轮的多张图共用一个游标，先返回小页，再用更大的页面追赶历史。单次数据库读取仍分成最多 1,024 个点的短事务，解析和绘图在事务结束后进行。

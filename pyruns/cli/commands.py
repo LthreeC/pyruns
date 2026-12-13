@@ -506,6 +506,7 @@ def _selected_run_record(
         "gpu_wait": (info.get("gpu_wait_runs", {}) or {}).get(str(run_index)),
         "record": value_at("records") or {},
         "track": value_at("tracks") or {},
+        "track_titles": info.get("track_titles", {}).get(str(run_index), {}),
         "log": (
             _normalized_path(log_reference.path)
             if os.path.isfile(log_reference.path)
@@ -2112,6 +2113,8 @@ def cmd_diff(context: Any, args: Any, manager: TaskManager) -> int:
         print("Saved input unavailable for: " + ", ".join(
             side["reference"] for side in (result["left"], result["right"]) if not side["available"]
         ))
+        print("Diff requires two input snapshots. New shell runs share a task script. "
+              "Use 'show TASK@RUN --json' to inspect recorded results.")
     elif result["equal"]:
         print("Run inputs are identical.")
     else:

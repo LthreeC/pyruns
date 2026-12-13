@@ -4,12 +4,14 @@ export interface TrackPoint {
   n: number
   x: number
   y: number
+  rawY?: number
   sd?: number
   gap?: boolean
   bin?: { from: number; to: number; count: number }
 }
 
 export interface Series {
+  title?: string
   axis: string
   count: number
   points: TrackPoint[]
@@ -24,6 +26,9 @@ const CHUNK = 4096
 // Per open run. Preserve the overview even if a very large run exhausts
 // its exact-value cache. Never compute statistics from overview extrema.
 const MAX_CHUNKS = 512
+// A metric can start with a whole page of nulls. Keep only its offset
+// until the first numeric value, without filling the legend with text fields.
+const leadingNulls = new WeakMap<Map<string, Series>, Map<string, number>>()
 
 export function rawValue(series: Series, i: number) {
   return series.raw![Math.floor(i / CHUNK)][i % CHUNK]
@@ -55,22 +60,49 @@ export function compact(series: Series) {
   series.points = kept
 }
 
+function matchingAxis(columns: TrackPage['series'], key: string, length: number) {
+  // Try the closest scope first, e.g. val/accuracy/top1 → val/step → step.
+  for (let i = key.length - 1; i >= -1; i--) {
+    if (i >= 0 && !'_./'.includes(key[i])) continue
+    const prefix = key.slice(0, i + 1)
+    for (const name of [prefix + 'step', prefix + 'epoch']) {
+      if (name !== key && Object.prototype.hasOwnProperty.call(columns, name) && columns[name].length === length) return name
+    }
+  }
+  return ''
+}
+
 export function appendPage(traces: Map<string, Series>, page: TrackPage) {
-  if (page.reset) traces.clear()
+  if (page.reset) {
+    traces.clear()
+    leadingNulls.delete(traces)
+  }
   let chunks = 0
   for (const series of traces.values()) chunks += series.raw?.length ?? 0
   const columns = page.series
   for (const [key, values] of Object.entries(columns)) {
     let series = traces.get(key)
-    if (!series && (traces.size >= SERIES_LIMIT || !values.some(Number.isFinite))) continue
-    const prefix = key.slice(0, Math.max(key.lastIndexOf('_'), key.lastIndexOf('/'), key.lastIndexOf('.')) + 1)
-    const axis = [prefix + 'step', prefix + 'epoch', 'step', 'epoch'].find(name =>
-      name !== key && Object.prototype.hasOwnProperty.call(columns, name) && columns[name].length === values.length
-    ) ?? ''
+    if (!series && traces.size >= SERIES_LIMIT) continue
+    const axis = matchingAxis(columns, key, values.length)
     if (!series) {
-      series = { axis, count: 0, points: [], raw: [], ordered: true }
+      const skipped = leadingNulls.get(traces)
+      const count = skipped?.get(key) ?? 0
+      if (!values.some(Number.isFinite)) {
+        const offsets = skipped ?? new Map<string, number>()
+        if (!skipped) leadingNulls.set(traces, offsets)
+        if (count || offsets.size < SERIES_LIMIT) offsets.set(key, count + values.length)
+        continue
+      }
+      skipped?.delete(key)
+      const required = Math.ceil(count / CHUNK)
+      const raw = chunks + required <= MAX_CHUNKS
+        ? Array.from({ length: required }, () => new Float64Array(CHUNK).fill(NaN)) : undefined
+      chunks += raw?.length ?? 0
+      series = { axis, count, points: [], raw, ordered: !count }
       traces.set(key, series)
     }
+    const title = page.titles?.[key]
+    if (typeof title === 'string' && title.trim()) series.title = title.slice(0, 80)
     if (series.axis !== axis) series.axis = ''
     for (let i = 0; i < values.length; i++) {
       const n = ++series.count

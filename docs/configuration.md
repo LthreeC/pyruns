@@ -1,17 +1,10 @@
 # 配置说明
 
-Pyruns 的配置不是“堆一页键值对”。  
-它更像三层互相咬合的结构：
-
-1. workspace 级配置
-2. task 级数据
-3. shell runtime 策略
-
-理解了这三层，很多行为都会一下子变得顺理成章。
+项目设置由各工作区共享。每个工作区管理自己的任务，同一个任务重跑时按编号保存历史。查找日志、笔记和曲线可直接看[工作区目录结构](#layout)。
 
 ![任务详情与配置语义示意](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/task_info.png)
 
-Pyruns 0.3.14 支持 OmegaConf 2.3 和 2.4，均保留 Pyruns 的批量范围、科学计数法和未解析插值语义。
+Pyruns 支持 OmegaConf 2.3 和 2.4，均保留 Pyruns 的批量范围、科学计数法和未解析插值语义。
 OmegaConf 2.4 会拒绝同一映射中同时出现整数键 `1` 和字符串键 `"1"`；请为它们使用不重复的名称。
 2.4 的 YAML 别名展开限制也会保留，具体变化见 [上游升级说明](https://omegaconf.cli.dev/docs/migration/2.4)。
 
@@ -36,93 +29,58 @@ OmegaConf 2.4 会拒绝同一映射中同时出现整数键 `1` 和字符串键 
 - `workspace_kind` 影响页面能力和默认编辑模式
 - `task_kind` 影响任务文件结构和执行方式
 
-## 2. 工作区目录结构
+## 2. 工作区目录结构 {#layout}
 
-先看一句最重要的话：
-
-- `script` workspace 围绕一个 Python 脚本组织
-- `shell` workspace 围绕一个目录里的命令任务组织
-
-## 2.5 Script vs Shell：配置层面的区别
-
-| 项目 | `script` 模式 | `shell` 模式 |
-| --- | --- | --- |
-| 工作区对象 | 一个 Python 脚本 | 一个目录 |
-| 常见入口 | `pyr init train.py` | `pyr init` |
-| 任务文件 | `config.yaml` | `config.ps1` / `config.cmd` / `config.sh` |
-| 典型用途 | 脚本调参、模板配置、批量实验 | 命令任务、批处理、终端工作流 |
-| 运行重点 | 参数配置与脚本运行 | 原生命令执行 |
-| `__PYRUNS_CONFIG__` | 可能使用 | 不使用 |
-
-如果你在犹豫该选哪一个，经验上可以这样判断：
-
-- 只要你有明确的 Python 入口脚本，优先选 `script`
-- 只有当你真正想管理的是“目录里的命令任务”时，再选 `shell`
-
-### Script Workspace
+一个项目共用一个 `_pyruns_/`。普通命令、现成脚本和 `python train.py` 都能直接用 Shell 工作区。需要从 YAML 生成一批参数组合时，再初始化 Python 配置工作区。两种工作区可以并存。
 
 ```text
-_pyruns_/
-├─ _pyruns_settings.yaml
-└─ main/
-   ├─ script_info.json
-   ├─ config_default.yaml
-   └─ tasks/
+<project>/_pyruns_/
+├── _pyruns_settings.yaml          项目设置
+├── _shell_/                       pyr exec 自动创建
+│   ├── script_info.json           工作区信息
+│   └── tasks/
+│       └── demo/
+│           ├── config.sh          保存的命令或脚本正文
+│           ├── task_info.json     状态、历史、笔记和指标
+│           ├── task_info.json.revisions/
+│           ├── artifacts/         调用 artifact_dir() 时创建
+│           │   └── run1/
+│           └── run_logs/
+│               ├── run1.log
+│               └── run2.log       重跑后新增
+└── train/                         pyr init train.py
+    ├── script_info.json           入口脚本信息
+    ├── config_default.yaml        默认配置
+    └── tasks/
+        └── baseline/
+            ├── config.yaml        当前任务配置
+            ├── task_info.json
+            ├── task_info.json.revisions/
+            └── run_logs/
+                ├── run1.log
+                └── run1.input.json
 ```
 
-### Shell Workspace
+- 默认新任务放在 `tasks/`。设置 `task_storage: local` 后，新任务放在同级的 `tasks-<主机名>-<设备摘要>/`。已有任务重跑仍用原目录。软删除的任务移到所属任务根目录的 `.trash/`。
+- 用 `pyr -w shell show demo@1 --json` 查看实际位置。`directory` 是任务目录，`payload` 是当前脚本或配置的路径，`selected_run.log` 是指定轮次的日志路径。脚本和 agent 可以直接读取这些字段。
+- Shell 根据解释器保存 `config.sh`、`config.ps1` 或 `config.cmd` 其中一个。`--stdin` 保存收到的正文。`-c "bash train.sh"` 保存这条调用，重跑时再读取外部的 `train.sh`。
 
-```text
-_pyruns_/
-├─ _pyruns_settings.yaml
-└─ _shell_/
-   ├─ script_info.json
-   └─ tasks/
-```
+## 3. 任务目录里的数据
 
-## 3. 任务目录结构
-
-### Python 任务
-
-```text
-tasks/<task_name>/
-├─ task_info.json
-├─ tracks.sqlite3       # 曲线较大时自动创建
-├─ config.yaml
-├─ run_logs/
-   ├─ run1.log
-   ├─ run2.log
-   └─ error.log
-└─ artifacts/
-   └─ run1/
-```
-
-### shell 任务
-
-```text
-tasks/<task_name>/
-├─ task_info.json
-├─ tracks.sqlite3       # 曲线较大时自动创建
-├─ config.ps1 | config.cmd | config.sh
-├─ run_logs/
-   ├─ run1.log
-   ├─ run2.log
-   └─ error.log
-└─ artifacts/
-   └─ run1/
-```
-
-注意：
-
-- shell payload 文件名由当前 runtime 决定：PowerShell 通常是 `config.ps1`，cmd 是 `config.cmd`，bash / sh / zsh 是 `config.sh`
-- 变化的是 payload 文件名与执行 wrapper，不是任务模型
-- `artifacts/runN/` 只在脚本通过 `pyruns.artifact_dir()` 写入时创建
-
-| 随运行或编辑产生的文件 | 使用场景 |
+| 要查的内容 | 保存位置和读取方式 |
 | --- | --- |
-| `run_logs/run1.input.json` | Python 配置任务第 1 次启动时的配置、命令参数等输入。之后即使改过配置，仍可在 Run History 的 Saved input 或 Compare runs 查看当时用了什么。 |
-| `task_info.json.revisions/` | 两个进程同时改任务信息时，例如 UI 保存备注、运行器写入退出码，后提交的一方会基于最新内容重做修改，保留双方的改动。这个目录供程序协调写入，运行中应保留。 |
-| `.run-result-<摘要>.json` | 运行器拿到退出码后先保存这一轮的结果。若共享盘暂时读到的任务状态还是 running，其他节点可凭匹配的回执显示终态。摘要用来区分不同运行尝试。 |
+| 手写笔记、`record("结论", score)` | `task_info.json` 的 `notes` 包含跨轮次文本。网页的「我的笔记」和「脚本记录」分区显示。 |
+| `record(seed=42, score=0.93)` | 按轮次保存在 `task_info.json` 的 `records`。用 `show TASK@N --json` 读取 `selected_run.record`。 |
+| `track(step=step, loss=loss)` | 少量点放在 `task_info.json`，曲线较大时自动转存到 `tracks.sqlite3`。统一读取 `selected_run.track` 和 `selected_run.track_titles`。 |
+| 日志 | 每次执行写 `run_logs/runN.log`。排队、失败或取消时还可能出现 `queue.log`、`error.log`。 |
+| 运行输入 | Python 配置任务启动时写 `run_logs/runN.input.json`，可用 `selected_run.input` 读取当轮配置和启动参数。新 Shell 任务此字段为 `null`。 |
+| 模型、图片等产物 | `pyr.artifact_dir()` 在当前任务目录下创建 `artifacts/runN/`。从 0.4.0 起，Shell 和 Python 配置任务都按任务和轮次隔离产物。旧版写到工作目录的文件保留原位。 |
+
+### 内部恢复文件
+
+`task_info.json.revisions/` 通常只有一个当前版本标记、一个 Git 忽略文件和最近一次退出回执 `last-result.json`。UI 保存备注和运行器写退出码同时发生时，后提交的一方据此重读并合并修改。编辑项目设置也可能产生 `_pyruns_settings.yaml.revisions/`。请保留这些目录。
+
+任务结束时先临时保存 `.run-result-<摘要>.json`。确认 `task_info.json` 已写入本轮结果后，回执移至 `task_info.json.revisions/last-result.json`，替换上一份。写入异常时原文件留待恢复。查看任务和升级不会批量删除旧回执。
 
 ## 4. `script_info.json`
 

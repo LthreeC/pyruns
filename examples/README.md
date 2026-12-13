@@ -83,6 +83,25 @@ pyr ui
 
 ## 8_live_metrics
 
+For a complete comparison in one Shell workspace, start from the repository
+root with the current checkout installed. Run the following commands.
+
+```bash
+cd examples/8_live_metrics
+python run_examples.py
+pyr ui shell
+```
+
+The [runner](8_live_metrics/run_examples.py) verifies five CPU tasks and six runs
+through the CLI. Search for the printed suffix to find both training seeds,
+the [sparse cost curve](8_live_metrics/train_cost.py), [two runs of notes](8_live_metrics/notes.py)
+and a [20,000-point history](8_live_metrics/history.py) with a spike at step 12,345.
+Use `python run_examples.py --live` in another terminal with the UI open to edit
+notes during a run and watch the first chart grow. See the
+[中文操作指南](8_live_metrics/README.md) for the expected values and YAML files.
+
+### Run one classifier
+
 Train a small classifier on synthetic data using only the CPU. Choose one way to
 start it. Python and Shell keep separate task lists.
 
@@ -103,10 +122,13 @@ pyr ui shell
 ```
 
 The training loop calls `pyr.track()` directly. Pyruns batches writes automatically.
-Use `pyr.record()` for notes and the final summary.
+A title such as `pyr.track(step=step, loss=loss, title="Training loss")`
+sets the default chart name. The example passes a title dictionary at the
+first training step and again at the first validation step to name each group
+of metrics once. Use `pyr.record()` for messages and the final summary.
 
 In **Monitor**, select the task and open **Charts**. Try `loss`, `val_accuracy`,
-`val_loss` and `learning_rate`. Task details show messages in **Notes** and
+`val_loss` and `learning_rate`. Task details group messages by run under **Notes → Script records**. Edit **My notes** separately. Find
 summary fields under **Info → Run History**. For the terminal example, run
 `pyr -w shell show classifier@1 --json` from the example folder to inspect the data.
 
@@ -119,15 +141,18 @@ pyr exec -n seed-07 -c "python -u train.py --seed 7 --delay 0"
 pyr ui shell
 ```
 
-Open **Monitor → seed-42 → Charts**. In **Compare runs**, add the other two
-seeds by clicking their rows. Try the following views.
+Open **Monitor → seed-42 → Charts**. Hover over the loss curve to see the
+step and loss at that point. In **Compare runs**, click the other two seeds
+to add them. Click **Apply** to overlay matching keys, or inspect their results first.
+When runs use different names for the same metric, open **Chart settings → Compare metrics** and choose the corresponding key.
 
 - In **Parameters & results**, select **Show differences only** to hide the
-  shared step count. In **Scatter plot**, plot `best_accuracy` against `seed`.
-  In **Parallel coordinates**, add `final_loss` if needed and click a run name
+  shared step count. Switch **Table** to **Scatter plot** at the top right
+  to plot `best_accuracy` against `seed`. In **Parallel coordinates**, add
+  `final_loss` if needed and click a run name
   to inspect its values. Both plots use `record()` fields and export as SVG.
 - Click **Apply**. Open **Chart settings** on `loss` and adjust smoothing.
-  Click a legend entry to hide a run. Drag to zoom in and double-click to reset.
+  Hover to compare raw and smoothed values. Click a legend entry to hide a run. Drag to zoom in and double-click to reset.
   Switch to **Histogram** to compare the share of loss samples in each bin.
 - On the second chart select `val_accuracy` and enable **Mean ± SD at shared
   steps**. Both charts use the same three runs of `track()` data. Save either

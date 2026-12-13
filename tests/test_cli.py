@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import textwrap
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -379,8 +380,13 @@ def test_no_args_prints_layered_help_without_workspace(tmp_path, capsys, monkeyp
     assert "nearest project found from the current directory" in output
     assert "Quick start -- track one terminal command:" in output
     assert "pyr run check" in output
+    assert "pyr exec -n train -d --stdin < train.sh" in output
+    assert "pyr -w shell wait train" in output
+    assert "pyr -w shell show train@1 --json" in output
     assert 'pyr.record("Validation accuracy:", score, accuracy=score)' in output
-    assert "pyr help record" in output
+    assert "pyr.artifact_dir()" in output
+    assert "pyr help record" in output and "selected_run.record" in output
+    assert "pyr help track" in output and "selected_run.track" in output
     assert "pyr.track(step=" in output and "pyr.track_many(" not in output
     assert "pyr ui shell" in output
     assert "pyr help -a" not in output
@@ -410,12 +416,75 @@ def test_help_wraps_to_a_narrow_terminal(monkeypatch):
 
 def test_track_help_explains_batching_plot_and_readback(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert main(["help", "track"]) == 0
-    guide = capsys.readouterr().out
-    for text in ("automatically", "pyr.track(step=", "val_step", "Monitor > Charts", "selected_run.track"):
-        assert text in guide
-    assert "with pyr." not in guide and "flush()" not in guide
+    for topic in ("track", "pyr.track", "pyruns.track"):
+        assert main(["help", topic]) == 0
+        guide = capsys.readouterr().out
+        for text in ("automatically", "pyr.track(step=", "train/loss", "val_step", "Monitor > Charts", "selected_run.track"):
+            assert text in guide
+        assert "with pyr." not in guide and "flush()" not in guide
     assert not (tmp_path / "_pyruns_").exists()
+
+
+@pytest.mark.parametrize("topic", ["record", "track"])
+def test_python_help_example_round_trips_via_saved_stdin_script(tmp_path, topic):
+    guide = _run_cli(tmp_path, "help", topic)
+    assert guide.returncode == 0, guide.stderr
+    block = next(part for part in guide.stdout.split("\n\n") if "import pyruns as pyr" in part)
+    (tmp_path / "demo.py").write_text(textwrap.dedent(block), encoding="utf-8")
+    script = "python demo.py\n"
+    submitted = _run_cli(
+        tmp_path, "exec", "-nt", "demo", "-d", "--json", "--stdin", input_text=script,
+        env_overrides={"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]},
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    submission = json.loads(submitted.stdout)
+    assert submission["submission_status"] == "accepted"
+    name, = submission["claimed"]
+    submitted_path = Path(submission["tasks"][0]["payload"])
+    assert submitted_path.read_text(encoding="utf-8-sig") == script
+    waited = _run_cli(tmp_path, "-w", "shell", "wait", name)
+    assert waited.returncode == 0, waited.stderr
+    shown = _run_cli(tmp_path, "-w", "shell", "show", f"{name}@1", "--json")
+    assert shown.returncode == 0, shown.stderr
+    task = json.loads(shown.stdout)
+    assert Path(task["payload"]) == submitted_path
+    run = task["selected_run"]
+    assert run["status"] == "completed" and run["exit_code"] == 0 and run["input"] is None
+    if topic == "record":
+        assert "Correct: 3 of 4" in task["notes"]
+        assert run["record"] == {"split": "validation", "accuracy": 0.75}
+        exported = _run_cli(tmp_path, "-w", "shell", "export", name, "-f", "json")
+        assert exported.returncode == 0, exported.stderr
+        row, = json.loads(exported.stdout)
+        assert (row["name"], row["run"], row["accuracy"]) == (name, 1, 0.75)
+    else:
+        assert run["track"]["step"] == [1, 2, 3, 4]
+        assert run["track"]["val_step"] == [2, 4]
+        assert run["track"]["val_loss"] == [1.0, 0.5]
+        assert run["track_titles"]["loss"] == "Training loss"
+        assert run["record"]["final_loss"] == 0.25
+
+
+def test_shell_artifacts_are_isolated_per_task_and_run(tmp_path):
+    script = tmp_path / "emit.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "import pyruns as pyr\n"
+        "name = Path(pyr.get_task_dir()).name\n"
+        "path = Path(pyr.artifact_dir()) / 'model.txt'\n"
+        "path.write_text(f'{name}@{pyr.get_run_index()}')\n",
+        encoding="utf-8",
+    )
+    env = {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    for name in ("seed42", "seed7"):
+        result = _run_cli(tmp_path, "exec", "-n", name, "-c", "python emit.py", env_overrides=env)
+        assert result.returncode == 0, result.stdout + result.stderr
+    result = _run_cli(tmp_path, "-w", "shell", "run", "seed42", env_overrides=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, run in (("seed42", 1), ("seed7", 1), ("seed42", 2)):
+        task = tmp_path / "_pyruns_" / "_shell_" / TASKS_DIR / name
+        assert (task / "artifacts" / f"run{run}" / "model.txt").read_text() == f"{name}@{run}"
+    assert not (tmp_path / "artifacts").exists()
 
 
 def test_record_help_is_discoverable_by_python_name_without_a_workspace(tmp_path, capsys, monkeypatch):
@@ -429,6 +498,7 @@ def test_record_help_is_discoverable_by_python_name_without_a_workspace(tmp_path
         assert 'pyr exec -n example -c "python example.py"' in guide
         assert "pyr -w shell show example@1 --json" in guide
         assert "selected_run.record" in guide
+        assert 'Path(pyr.artifact_dir()) / "model.pt"' in guide
     assert not (tmp_path / "_pyruns_").exists()
 
 
@@ -481,6 +551,7 @@ def test_official_entrypoints_render_their_own_complete_help(
     assert f"{program} exec -nt pipeline -d --stdin < pipeline.sh" in command_help.stdout
     help_content = " ".join(command_help.stdout.split())
     assert "Prefer --stdin to record a complete script" in help_content
+    assert "tasks[0].payload" in help_content
     assert "explicit parameters, especially for long commands and AI agents" in help_content
     assert "does not capture runtime-expanded argument values or external file contents" in help_content
     assert "Set/export required variables in the script" in help_content
@@ -3287,6 +3358,10 @@ def test_show_and_log_accept_task_run_references(tmp_path):
     unavailable = _run_cli(tmp_path, "-w", "shell", "diff", "versioned@1", "versioned@2", "--json")
     assert unavailable.returncode == 1
     assert json.loads(unavailable.stdout)["available"] is False
+    for command in (["help", "diff"], ["-w", "shell", "diff", "versioned@1", "versioned@2"]):
+        message = _run_cli(tmp_path, *command)
+        assert message.returncode == (0 if command[0] == "help" else 1)
+        assert "New shell runs share" in " ".join(message.stdout.split())
 
     for run, payload, environment in ((1, first_input, {}), (2, second_input, second_env)):
         save_run_input(str(task_dir), run, {"task_kind": "shell", "payload_text": payload, "environment": environment})

@@ -5791,6 +5791,8 @@ def test_web_main_replaces_idle_server_with_updater_after_shutdown(monkeypatch, 
 def test_web_main_restarts_idle_server_after_external_package_change(monkeypatch):
     from pyruns.web import app as web_app
 
+    # Keep both sides of the simulated upgrade independent of the installed package.
+    monkeypatch.setattr(web_app, "__version__", "0.3.33")
     events = []
 
     class DummyRuntime:
@@ -5810,6 +5812,8 @@ def test_web_main_restarts_idle_server_after_external_package_change(monkeypatch
             while not app_target.state.update_coordinator.restart_required and time.monotonic() < deadline:
                 time.sleep(0.01)
             info = client.get("/api/system/info")
+            assert info.json()["version"] == "0.3.33"
+            assert info.json()["installed_version"] == "0.4.0"
             assert info.json()["restart_required"] is True
             assert client.post("/api/system/restart").status_code == 202
 
@@ -7879,6 +7883,7 @@ def test_notes_save_keeps_records_appended_while_editing(tmp_path, monkeypatch, 
             response = save(draft, base)
             assert response.status_code == 200, response.text
             assert response.json()["task"]["notes"] == merged
+            assert response.json()["task"]["record_notes_start"] == len(draft)
             assert save(draft, base).json()["task"]["notes"] == merged
             # Continued typing during the first save still uses its submitted draft as the base.
             assert save("continued", draft).json()["task"]["notes"] == "continued\n\n" + tail
@@ -7889,6 +7894,7 @@ def test_notes_save_keeps_records_appended_while_editing(tmp_path, monkeypatch, 
             assert save("stale draft", saved).status_code == 409
             final = client.get("/api/tasks/alpha").json()
             assert final["notes"] == manual + "\n\n[Run #1]\nlater"
+            assert final["record_notes_start"] == len(manual)
             assert final["records"][0]["score"] == 2
     finally:
         runtime.shutdown()

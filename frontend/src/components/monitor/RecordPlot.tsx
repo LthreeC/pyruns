@@ -3,7 +3,7 @@ import { Download } from 'lucide-react'
 import { useThemeStore } from '@/store'
 import { useTranslation } from '@/i18n'
 import { dashes, formatValue, lineColor } from './trackPlot'
-import { numericFields, runLabel, type Field, type RunRef } from './trackView'
+import { runLabel, type numericFields, type RunRef } from './trackView'
 
 // With at most six runs, actual observations are more useful than
 // interpolated labels such as "seed 15.75". Keep the two endpoints.
@@ -37,11 +37,12 @@ function saveSvg(svg: SVGSVGElement, name: string) {
 
 const shorten = (s: string, max: number) => s.length <= max ? s : s.slice(0, max - 1) + '…'
 
-export default function RecordPlot({ rows, runs, parallel }: { rows: Field[]; runs: RunRef[]; parallel: boolean }) {
+export default function RecordPlot({ fields, runs, parallel }: {
+  fields: ReturnType<typeof numericFields>; runs: RunRef[]; parallel: boolean
+}) {
   const { t } = useTranslation()
   const dark = useThemeStore(s => s.theme === 'dark')
   const svg = useRef<SVGSVGElement>(null)
-  const fields = numericFields(rows)
   const [xKey, setX] = useState(fields.find(f => f.key === 'seed' && f.min !== f.max)?.key ?? fields[0]?.key)
   const [yKey, setY] = useState(fields.find(f => f.key !== xKey)?.key)
   const [chosen, setChosen] = useState(() => {
@@ -49,7 +50,6 @@ export default function RecordPlot({ rows, runs, parallel }: { rows: Field[]; ru
     return (varying.length >= 2 ? varying : fields).slice(0, 6).map(f => f.key)
   })
   const [focus, setFocus] = useState<number>()
-  if (fields.length < 2) return <p role="status">{t('Record at least two numeric fields in every run, e.g. pyr.record(lr=lr, score=score).')}</p>
 
   const x = fields.find(f => f.key === xKey)!, y = fields.find(f => f.key === yKey)!
   const axes = parallel ? fields.filter(f => chosen.includes(f.key)) : [x, y]

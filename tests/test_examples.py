@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from omegaconf import OmegaConf
 
 from pyruns._config import (
     CMD_CONFIG_FILENAME,
@@ -22,6 +23,7 @@ from pyruns.core.task_generator import TaskGenerator
 from pyruns.launcher import bootstrap_shell_workspace, bootstrap_workspace, list_config_candidates, list_script_candidates
 from pyruns.utils.batch_utils import count_batch_configs, generate_batch_configs
 from pyruns.utils.config_utils import load_yaml
+from pyruns.utils.info_io import load_task_info
 from pyruns.utils.settings import save_setting_for_root
 from pyruns.utils.shell_runtime import _probe_shell_executable
 from pyruns.web.runtime import PyrunsRuntime
@@ -393,6 +395,44 @@ def test_multi_script_example_is_discoverable_by_launcher(tmp_path):
     eval_configs = list_config_candidates(str(example / "evaluate.py"))
     eval_labels = {item["label"] for item in eval_configs}
     assert "configs/eval.yaml" in eval_labels
+
+
+@pytest.mark.parametrize("script, config", [
+    ("train", "demo"), ("train_cost", "cost"), ("notes", "notes"), ("history", "history"),
+])
+def test_live_metrics_python_examples(tmp_path, script, config):
+    example = _copy_example(tmp_path, "8_live_metrics")
+    path = example / f"{script}.py"
+    config_path = example / f"{config}.yaml"
+    assert config_path.name in {item["label"] for item in list_config_candidates(str(path))}
+    workspace = bootstrap_workspace(str(path), str(config_path))
+    # Remove demo pauses and exercise a final step between two regular samples.
+    values = load_yaml(str(config_path))
+    if "delay" in values:
+        values.delay = 0.0
+    if script in {"train", "train_cost"}:
+        values.steps = 11
+    task = _run_template_task(workspace, name_prefix="example", mode="yaml", yaml_text=OmegaConf.to_yaml(values))
+    assert task["status"] == "completed"
+    info = load_task_info(task["dir"], raise_error=True)
+    record = info["records"][0]
+    if script == "notes":
+        assert info["notes"].count("[Run #1]\n") == 5
+        assert "开始验证 📝" in info["notes"]
+        assert record["last_accuracy"] == 0.88 and record["best_accuracy"] == 0.92
+        return
+    data = info["tracks"][0]
+    if script == "history":
+        assert data["step"] == list(range(1, 20001))
+        assert data["loss"][12344] == 4.0
+        assert data["elapsed_seconds"][12344] == 1234.5
+        return
+    key, stride = ("loss", 1) if script == "train" else ("cost", 2)
+    assert info["track_titles"]["1"][key] == "Training loss"
+    assert data["step"] == [*range(stride, 11, stride), 11]
+    assert data["val_step"] == [*range(5 * stride, 11, 5 * stride), 11]
+    assert record["best_accuracy"] == max(data["val_accuracy"])
+    assert record["final_loss"] == round(data[key][-1], 6)
 
 
 def test_multi_script_project_train_and_eval_run_through_runtime(tmp_path):

@@ -1,5 +1,6 @@
 import { t, useTranslation } from '@/i18n'
 import {
+  memo,
   useState,
   useCallback,
   useEffect,
@@ -27,6 +28,7 @@ import { useTaskDetailDraftStore, useToastStore } from '@/store'
 import type { RunEnvironment, Task } from '@/types'
 import { taskStatusLabel } from '@/theme/tokens'
 import { errorMessage } from '@/utils/errors'
+import { groupRecords, splitNotes } from '@/utils/taskNotes'
 import { mergeSeparateNoteChanges } from '@/utils/mergeNotes'
 import { formatElapsedDuration, formatStoredCommand, parseTaskTimestampMillis } from '@/utils/taskRuntime'
 import { summarizeGpuWait } from '@/utils/gpuWait'
@@ -135,11 +137,33 @@ function getEnvValidationMessage(envPairs: EnvPair[]): string {
   return ''
 }
 
+const ScriptRecords = memo(function ScriptRecords({ records }: { records: string }) {
+  const { t } = useTranslation()
+  const groups = groupRecords(records)
+  return (
+    <section aria-label={t('Script records')} className="border-t border-border-subtle pt-3">
+      <div className="mb-2 flex items-center justify-between">
+        <h3 className="text-sm font-medium text-txt-primary">{t('Script records')}</h3>
+        <CopyButton value={records} label="Copy script records" size="xs" />
+      </div>
+      {groups.map(({ run, text }, i) => (
+        <details key={run} open={i === 0} className="border-b border-border-subtle last:border-0">
+          <summary className="cursor-pointer py-2 text-sm font-medium text-txt-secondary hover:text-txt-primary">
+            {run ? t('Run #{{run}}', { run }) : 'pyr.record'}
+          </summary>
+          <pre className="mb-3 max-h-64 select-text overflow-auto whitespace-pre-wrap break-words border-l-2 border-accent/40 pl-3 font-sans text-sm leading-relaxed text-txt-primary">{text}</pre>
+        </details>
+      ))}
+    </section>
+  )
+})
+
 export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefresh }: Props) {
   useTranslation()
   const displayName = task.display_name ?? task.name
   const [tab, setTab] = useState<Tab>('info')
-  const [notes, setNotes] = useState(task.notes || '')
+  const { manual, records } = useMemo(() => splitNotes(task), [task.notes, task.record_notes_start])
+  const [notes, setNotes] = useState(manual)
   const [envPairs, setEnvPairs] = useState(() => buildEnvPairs(task))
   const [saving, setSaving] = useState(false)
   const [renaming, setRenaming] = useState(false)
@@ -174,7 +198,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
   const notesSaveIdRef = useRef<string | undefined>(undefined)
   const envDraftRevisionRef = useRef(0)
   const envBaseRef = useRef(copyEnv(task.env || {}))
-  const notesBaseRef = useRef(task.notes || '')
+  const notesBaseRef = useRef(manual)
   const notesRevisionRef = useRef(task.notes_revision ?? '')
   const envTaskIdentityRef = useRef(task.task_identity)
   const notesTaskIdentityRef = useRef(task.task_identity)
@@ -227,7 +251,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     notesSaveIdRef.current = undefined
     envDraftRevisionRef.current += 1
     setTab('info')
-    setNotes(task.notes || '')
+    setNotes(manual)
     setEnvPairs(buildEnvPairs(task))
     setNewName(displayName)
     setSaving(false)
@@ -242,7 +266,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setEnvSaveError('')
     setPendingEnvFocusId(null)
     setDiscardConfirmOpen(false)
-    notesBaseRef.current = task.notes || ''
+    notesBaseRef.current = manual
     notesRevisionRef.current = task.notes_revision ?? ''
     envBaseRef.current = copyEnv(task.env || {})
     notesTaskIdentityRef.current = task.task_identity
@@ -257,14 +281,14 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     if (notesDirty || previousTaskNameRef.current !== task.name) {
       return
     }
-    const incomingNotes = task.notes || ''
+    const incomingNotes = manual
     notesBaseRef.current = incomingNotes
     notesRevisionRef.current = task.notes_revision ?? ''
     notesTaskIdentityRef.current = task.task_identity
     setNotes(incomingNotes)
     setNotesConflict(null)
     setNotesSaveError('')
-  }, [task.name, task.notes, task.notes_revision, task.task_identity, notesDirty])
+  }, [task.name, manual, task.notes_revision, task.task_identity, notesDirty])
 
   useEffect(() => {
     if (envDirty || previousTaskNameRef.current !== task.name) {
@@ -392,8 +416,8 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
         onRefresh()
         return
       }
-      const savedNotes = savedTask.notes ?? ''
-      // A newer local draft is based on the submitted text, before the server appended run notes.
+      const savedNotes = splitNotes(savedTask).manual
+      // Keep the submitted manual text as the base for keystrokes made during the save.
       const continuedTyping = notesDraftRevisionRef.current !== draftRevision
       if (useSavedVersion && continuedTyping) return
       const savedRevision = savedTask.notes_revision ?? ''
@@ -420,7 +444,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
             onRefresh()
             return
           }
-          const latest = latestTask.notes || ''
+          const latest = splitNotes(latestTask).manual
           // Keep keystrokes that arrived during the PATCH or the follow-up GET.
           const unchangedDraft = notesDraftRevisionRef.current === draftRevision
           setMergedPreview(unchangedDraft ? mergeSeparateNoteChanges(expectedNotes, displayedNotes, latest) : null)
@@ -886,10 +910,16 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                   )}
                 </fieldset>
               )}
-              <label htmlFor="task-notes" className="sr-only">{t("Notes")}</label>
+              <label htmlFor="task-notes" className="text-sm font-medium text-txt-primary">{t('My notes')}</label>
               <textarea
                 id="task-notes"
                 value={displayedNotes}
+                onKeyDown={event => {
+                  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    if (!saving && notesDirty && notesConflict !== 'choose') void handleSaveNotes()
+                  }
+                }}
                 onChange={event => {
                   notesDraftRevisionRef.current += 1
                   notesSaveIdRef.current = undefined
@@ -898,19 +928,20 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                     setMergedPreview(null)
                     setNotesConflict('draft')
                   }
-                  setNotesDirty(true)
+                  setNotesDirty(saving || !!notesConflict || event.target.value !== notesBaseRef.current)
                   setNotesSaved(false)
                 }}
                 placeholder={t("Add notes...")}
                 aria-label={t("Task notes")}
-                className="min-h-[220px] flex-1 resize-y rounded-lg border border-border-subtle bg-surface-base p-4 text-sm leading-relaxed text-txt-primary placeholder:text-txt-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                className={clsx('min-h-[152px] resize-y rounded-none border border-border-subtle bg-surface-base p-3 text-sm leading-relaxed text-txt-primary placeholder:text-txt-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
+                  records ? 'h-48 shrink-0' : 'flex-1')}
               />
               {notesSaveError && (
                 <div role="alert" className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
                   {notesSaveError}
                 </div>
               )}
-              <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle bg-surface-raised py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span role="status" className="text-xs text-txt-secondary">{notesSaveError || notesConflict ? '' : notesDirty ? t("Unsaved changes") : notesSaved ? t("Saved") : ''}</span>
                 <ActionButton
                   onClick={() => void handleSaveNotes()}
@@ -921,6 +952,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                   {saving ? (notesConflict === 'saved' ? t('Loading...') : t('Saving...')) : notesActionLabel}
                 </ActionButton>
               </div>
+              {records && <ScriptRecords records={records} />}
             </div>
           )}
           {tab === 'env' && (

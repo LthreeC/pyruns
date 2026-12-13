@@ -15,6 +15,46 @@ pyr -w WORKSPACE COMMAND [OPTIONS]
 命令示例以 Linux/Bash 为主；其他平台请按实际 Shell 调整引用、变量、续行、路径和标准输入
 写法，见[跨平台差异](#exec-platform-notes)。
 
+## 从提交脚本到读取结果 {#agent-quickstart}
+
+已有 Shell 脚本时，优先用 `--stdin` 保存完整正文。只跑一条命令可用 `pyr exec -n smoke -c "python -V"`。通过 Shell 启动 Python 也能记录指标，无需 YAML。
+
+下面这段 Bash 示例可以直接运行。它用带引号的 heredoc 把脚本和 Python 正文一起交给 Pyruns，不依赖项目里的训练文件。
+
+```bash
+pyr exec -n demo -d --stdin <<'SH'
+set -eu
+python - <<'PY'
+from pathlib import Path
+import pyruns as pyr
+
+for step in range(1, 5):
+    loss = 1 / step
+    pyr.track(step=step, loss=loss, title="Training loss")
+pyr.record("Final loss", loss, final_loss=loss, steps=step)
+(Path(pyr.artifact_dir()) / "score.txt").write_text(str(loss), encoding="utf-8")
+PY
+SH
+pyr -w shell wait demo
+pyr -w shell show demo@1 --json
+```
+
+| 要做什么 | 用法 | 上例的结果 |
+| --- | --- | --- |
+| 记录重要过程 | 在循环里用 `track` 成对追加横坐标和指标 | `selected_run.track.step` 为 `[1, 2, 3, 4]`，`loss` 有四个点 |
+| 记录关键参数和结果 | 在开始或结束时用 `record` 写命名字段，本轮同名字段取最后一次 | `selected_run.record.final_loss` 为 `0.25` |
+| 留下结论 | `record` 的文本和变量按空格拼接，逐条追加 | 顶层 `notes` 包含 `[Run #1]` 和 `Final loss 0.25` |
+| 保存模型或文件 | 用 `Path(pyr.artifact_dir())` 取得本轮目录 | `<任务目录>/artifacts/run1/score.txt` 的内容为 `0.25` |
+| 核验运行 | 用 `TASK@N` 选择第 N 轮，检查 `selected_run.status`、`exit_code` 和 `log` | 第 1 轮为 `completed`，退出码为 `0` |
+
+自动化时注意这几件事。
+
+- **提交**。现成脚本用 `pyr exec -nt train -d --json --stdin < train.sh`。`-nt` 自动加时间戳。确认回执中 `submission_status` 为 `accepted` 后，读 `claimed[0]` 取得任务名，读 `tasks[0].payload` 取得保存的脚本路径。若回执解析失败，先查 `pyr -w shell ls --json`，避免重复提交。
+- **查结果**。`-d` 只确认提交，先用精确任务名执行 `wait`。`show demo@1 --json` 的顶层 `directory`、`payload` 指向当前任务目录和脚本，`selected_run` 是第一轮的结果。省略 `@1` 时没有 `selected_run`。用 `pyr -w shell log demo@1` 看日志，用 `pyr ui shell` 打开「日志监控 → 图表」。
+- **重跑**。`pyr -w shell run demo` 执行任务里当前保存的脚本，结果写入第 2 轮。`--stdin` 保存收到的正文，之后修改原始 `train.sh` 不影响它。若正文调用 `python train.py`，重跑会读取该路径下的最新内容。需要精确复现时，请保留任务脚本和外部依赖的版本，用 `pyr.record(seed=seed, lr=lr)` 留存实际参数。
+
+运行 `pyr help exec` 查看 Shell 和 PowerShell 用法，`pyr help record` 与 `pyr help track` 给出可以直接运行的 Python 示例。另见[文件布局](./configuration.md#layout)和 [Python API](./api-reference.md#python-api)。
+
 ## 1. 设计约定
 
 ### 一次调用，一次操作
@@ -23,7 +63,7 @@ pyr -w WORKSPACE COMMAND [OPTIONS]
 
 ### 默认行为必须安全且可预测
 
-- 裸 `pyr`、`pyruns` 或 `pyr help` 列出全部命令及快速示例。用 `pyr COMMAND --help` 查看命令选项，用 `pyr help record` 查看在 Python 脚本中写笔记、更新本轮摘要及读回结果的完整示例。
+- 裸 `pyr`、`pyruns` 或 `pyr help` 列出全部命令及快速示例。用 `pyr COMMAND --help` 查看命令选项。
 - `run` 默认等待全部任务结束。
 - 批量任务中任意一个失败，命令退出码就是 `1`。
 - `--detach` 只改变等待方式，不改变任务语义；它不能和 `--dry-run` 同时使用。
@@ -192,9 +232,11 @@ pyr -w shell log setup
 
 ```bash
 pyr exec --name report -c "python eval.py > metrics.txt"
-pyr exec --name pipeline -c "python preprocess.py && python train.py | tee train.log"
+pyr exec --name pipeline -c "python preprocess.py && python train.py"
 pyr exec -c "python train.py --epochs 10" -n train -d
 ```
+
+同一工作目录内，`> metrics.txt` 会覆盖同名文件。Pyruns 已按轮次保存终端日志。需要单独保存模型或结果文件时，在 Python 中用 `Path(pyr.artifact_dir())` 拼接文件名。
 
 `-c` 只接收一个命令字符串。目标程序的选项放在引号内，Pyruns 选项放在
 `-c "命令"` 前面或后面。引号外多余的参数会触发用法错误，任务不会启动。
@@ -499,7 +541,7 @@ pyr -w train show baseline@2
 pyr -w train show baseline --run 2
 ```
 
-`pyr show TASK@RUN` 显示所选运行的状态、耗时、退出码和非空 Record，以及任务的可编辑 Notes。`TASK --run RUN` 同样可以选择运行。需要结构化输出和完整曲线时使用 `show TASK@RUN --json`。在训练脚本里用 `pyruns.record("epoch", epoch, "score", score, accuracy=score)` 将字符串和变量拼成一条笔记，同时更新本轮摘要的 `accuracy`。运行 `pyr help record` 可查看完整脚本和读取结果的命令。
+`pyr show TASK@RUN` 显示所选运行的状态、耗时、退出码和非空 Record，以及任务的手写笔记和按轮次标注的脚本记录。`TASK --run RUN` 同样可以选择运行。需要结构化输出和完整曲线时使用 `show TASK@RUN --json`。在训练脚本里用 `pyruns.record("epoch", epoch, "score", score, accuracy=score)` 将字符串和变量拼成一条笔记，同时更新本轮摘要的 `accuracy`。运行 `pyr help record` 可查看完整脚本和读取结果的命令。
 
 在循环里直接写 `pyruns.track(step=step, loss=loss)`，Pyruns 会在后台自动分批写入。运行 `pyr help track` 查看示例。在 `pyr ui shell` 的日志监控页点击「图表」，即可同时查看多条曲线、改名和保存 PNG。
 
@@ -511,7 +553,7 @@ pyr -w train diff baseline@1 baseline@2
 pyr -w train diff baseline@1 candidate@1 --json
 ```
 
-`diff` 比较同一工作区内两次运行的输入，成功比较返回 `0`（包含有差异的情况），缺少快照返回 `1`。
+`diff` 要求两轮都有输入快照，成功比较返回 `0`（包含有差异的情况），缺少快照返回 `1`。新 Shell 任务各轮共用当前脚本，即使用了 `--stdin` 也没有逐轮正文快照。对比每轮的结果可用 `pyr -w shell export demo -f json`。
 展示最多 256 KiB 或 4000 行；截断时终端会提示，JSON 返回 `truncated=true`，完整输入仍可通过 `show TASK@RUN --json` 读取。
 快照不复制外部脚本、数据集或全部继承环境；`-c "bash train.sh"` 记录该命令，`--stdin < train.sh` 才保存脚本正文。
 
@@ -601,7 +643,7 @@ pyr -w train export --format json --output -
 ```
 
 这里的 `--output -` 明确表示 stdout。记录格式只由 `--format` 选择，输出文件名后缀不会隐式改变格式。
-CSV 与 JSON 使用相同语义：每个任务的每次运行各占一条记录，并附加该次运行可用的 monitor 指标；即使任务没有写入 monitor 指标，运行时间、退出码和 PID 等基础记录也仍会导出。
+CSV 和 JSON 每轮一条记录，包含运行时间、退出码、PID 和 `pyr.record()` 的命名字段。使用 `pyr -w shell export demo -f json` 导出本页开头的示例，得到一个 JSON 数组。每个元素的 `name`、`run`（从 1 开始）和 `final_loss` 在同一层，直接读 `row["final_loss"]`。与 `name`、`status`、`run` 等内置列同名时，导出保留内置列。完整曲线和笔记用 `show TASK@N --json` 查看。
 
 选中任务的元数据缺失、损坏或无法读取时，导出会失败并指出任务名称。指定 `--output` 文件时，已有文件会保留，修复任务数据后可重新导出。
 
@@ -659,6 +701,8 @@ UI 只监听本机回环地址，并为每次启动生成新的随机访问令�
 工作区的正常更新或重启保留；清除浏览器数据或本地 `~/.pyruns/sessions` 状态后需要重新
 打开最新 URL。使用 `--no-browser` 时必须复制终端打印的完整 URL。不要共享该 URL；
 Web UI 不是远程多用户服务。
+
+在服务器的项目目录运行 `pyr ui shell --no-browser --port 10070`。在自己电脑上运行 `ssh -N -L 127.0.0.1:10070:127.0.0.1:10070 user@server`，保持连接并打开服务打印的完整地址。请替换用户名、主机及端口。共享盘上也能直接查看同一工作区，复制或 Git 同步得到的任务只反映最近一次同步。停止前在执行主机用 `pyr -w shell show TASK --json` 核对任务名、主机和当前轮次，再运行 `pyr -w shell stop TASK`。
 
 `ui` 和 `dev` 才负责启动 Web 服务。裸 `pyr` 与 `pyruns` 永远只显示帮助。UI 的目标直接写在 `ui` 后面；`-w` 只用于 `ls`、`run`、`show` 等任务工作区命令。长时间运行的 UI 命令不接受 `--json`。
 
@@ -719,14 +763,17 @@ pyr -w shell log smoke
 │   └── tasks/<task>/
 │       ├── task_info.json
 │       ├── config.sh | config.ps1 | config.cmd
-│       └── run_logs/runN.log
+│       ├── run_logs/runN.log
+│       └── artifacts/runN/      调用 artifact_dir() 时创建
 └── <script>/
     ├── script_info.json
     ├── config_default.yaml
     └── tasks/<task>/
         ├── task_info.json
         ├── config.yaml
-        └── run_logs/runN.log
+        ├── run_logs/runN.log
+        ├── run_logs/runN.input.json
+        └── artifacts/runN/      调用 artifact_dir() 时创建
 ```
 
 CLI 和 Web UI 读取同一份磁盘状态，因此可以用 CLI 提交任务，再在 UI 中观察；也可以在 UI 创建任务后用 CLI 查询、等待、取消和导出。

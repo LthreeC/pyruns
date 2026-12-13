@@ -1,13 +1,18 @@
 # 架构说明
 
-Pyruns 当前的核心设计其实可以浓缩成一句话：
-
-> 一次性 CLI 和 React/FastAPI Web UI 是两个并列控制面，core 层负责把任务真正落到磁盘并执行，磁盘才是最终真实来源。
-
-这不是一个“先有页面、再去猜状态”的系统。  
-它是一个“先把任务结构稳稳落下，再让 UI 把它看清楚”的系统。
+`pyruns/` 是 Python 包，`_pyruns_/` 是在实验项目中生成的[工作区目录](./configuration.md#layout)。CLI 和网页通过同一套任务管理和执行逻辑读取这些数据。
 
 ## 1. 整体结构
+
+| 要查的功能 | 源码入口 |
+| --- | --- |
+| `import pyruns as pyr`、`record`、`track` | `pyruns/__init__.py` |
+| `pyr help`、命令参数和 JSON 输出 | `pyruns/cli/app.py`、`pyruns/cli/commands.py` |
+| 工作区初始化 | `pyruns/launcher.py` |
+| 任务创建、运行、GPU 队列、停止 | `pyruns/core/` 下的 `task_generator.py`、`task_manager.py`、`gpu_scheduler.py`、`executor.py` |
+| 元数据、日志和指标读写 | `pyruns/utils/` 下的 `info_io.py`、`log_io.py`、`track_writer.py`、`track_store.py` |
+| 网页和接口 | `frontend/src/`、`pyruns/web/` |
+| 可运行的 CPU 示例 | `examples/8_live_metrics/` |
 
 ```text
 One-shot CLI (pyr / pyruns) ─────┐
@@ -24,7 +29,7 @@ Web UI (frontend + pyruns/web) ──┘              ↓
 frontend/  --build-->  pyruns/web/static/
 ```
 
-## 2. 这套分层为什么顺
+## 2. 各模块的职责
 
 ### `pyruns/cli/`
 
@@ -165,7 +170,9 @@ CLI 等待、取消请求及 worker 状态写入均核对捕获的标识，避�
 
 启动回执用于确认提交归属。CLI 或 Web 暂时无法读取回执时会报告确认结果未知，已交给 runner 的任务继续执行。显式停止仍需核对任务、运行与进程身份。
 
-worker 确认执行结束后，先在任务目录原子保存 `.run-result-<标识摘要>.json`，记录本次运行标识、退出码、结束时间和终态，再更新 `task_info.json`。普通 `pyr ui` 和 CLI 查询按运行标识、runner 和序号匹配回执，在内存中显示结果。即使元数据原路径暂时不能替换，其他机器也能从匹配的回执看到已发布的终态。同一轮已有的取消请求优先。
+worker 确认执行结束后，先在任务目录原子保存 `.run-result-<标识摘要>.json`，记录本次运行标识、退出码、结束时间和终态，再更新 `task_info.json`。写入方确认主文件中本轮标识、终态、结束时间和退出码已落盘，才将这份回执原子移至 `task_info.json.revisions/last-result.json`，替换上一份。若只有待安装的草稿或主文件暂时无法确认，独立回执继续保留。
+
+共享盘上仍读到 running 的节点先找本轮的独立回执，再查最近一次回执。只有运行标识、runner 和序号都匹配才会采用，已有取消请求优先。只读查询在内存中显示结果，不移动回执。历史轮次由 `task_info.json` 保存，无需扫描旧回执。
 
 普通 `pyr ui` 在后台补写本机执行的终态。它优先使用退出回执。没有回执时，只有执行主机和设备标识匹配、旧租约过期且运行器与记录的工作负载进程均已确认退出，才会补写失败或取消。补写前再次核对当前运行尝试，缺失的退出码和结束时间保留为空。首次读不到任务元数据时显示「暂时无法读取状态」，后续刷新失败时保留最近一次成功读到的状态。
 
@@ -243,7 +250,7 @@ Windows 上，已存在路径使用原生规范形式比较；本次操作固定
 
 任务元数据和设置共用 `revision_file.py`。写入者先同步保存完整内容，再把表示当前版本的文件名原子重命名为新版本。只有一个写入者能移动同一个源文件名，其他写入者重新读取并合并自己的修改。写入进程中断后，读者仍可读取已发布的完整暂存内容，下一次写入可完成原路径的替换。
 
-`task_info.json` 和 `_pyruns_settings.yaml` 仍是通常读取的文件。只有实际修改才初始化相邻的 `*.revisions` 目录。这个目录保存当前版本和待完成的提交，以本目录的 Git 忽略规则排除。原子发布需要同一文件系统支持目录项重命名。旧的 `.lock`、`.guard` 和 `.pyruns-lock-waiters` 可以留在原处，旧版 runner 仍用自己的代码完成已启动的任务。
+`task_info.json` 和 `_pyruns_settings.yaml` 仍是通常读取的文件。只有实际修改才初始化相邻的 `*.revisions` 目录。目录内的 `current-*` 标记随提交替换，`draft-*` 用于尚未安装到主文件的修改。任务目录还会缓存最近一次退出回执。目录内的文件通过本目录的 Git 忽略规则排除。原子发布需要同一文件系统支持目录项重命名。旧的 `.lock`、`.guard` 和 `.pyruns-lock-waiters` 可以留在原处，旧版 runner 仍用自己的代码完成已启动的任务。
 
 0.3.27 的写入进程通过同一版本记录合并并发更改。滚动升级期间，旧版 runner 继续更新原来的 JSON。同一文件若同时由新旧版本编辑，仍可能发生覆盖。进程内的任务表和设置缓存使用短范围同步，指标数据库继续使用 SQLite 事务。
 

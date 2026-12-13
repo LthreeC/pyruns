@@ -55,14 +55,15 @@ pyr exec -nt smoke -c "python -V"  # smoke_YYYY-MM-DD_HH-MM-SS
 
 `-n smoke` still means the exact name `smoke`, so `-n` and `-nt` are mutually exclusive.
 
-Detach long-running work, then control it with separate commands:
+Use `--stdin` to save the complete Bash script and explicit arguments. With `-d`, submission returns as soon as the runner accepts the task. Use `wait` to check completion.
 
 ```bash
-pyr exec -n train -d -c "python train.py --epochs 100"
-pyr status
-pyr wait train
-pyr log train
+pyr exec -n train -d --stdin < train.sh
+pyr -w shell wait train
+pyr -w shell show train@1 --json
 ```
+
+In Python started by a task, use `import pyruns as pyr`. Save a note and results with `pyr.record("Best", acc, seed=42, best_acc=acc)`. Append training points with `pyr.track(step=step, loss=loss)`. After `from pathlib import Path`, save your model to `Path(pyr.artifact_dir()) / "model.pt"` to keep each task and run separate. Run `pyr help record` or `pyr help track` for runnable examples, or try the [end-to-end Bash example](docs/cli-guide.md#agent-quickstart).
 
 Ctrl+C during foreground `exec` or `run` requests cancellation of tasks submitted by that command. Ctrl+C during `wait` or `log -f`, and `wait --timeout`, stop observing only; tasks keep running. Use `pyr stop TASK` to stop existing work.
 
@@ -184,6 +185,8 @@ Use `-c` / `--command` for ordinary programs, pipes, redirects, expansion, globs
 pyr exec -n report -c "python eval.py > metrics.txt"
 ```
 
+Runs in the same working directory can overwrite `metrics.txt`. For logs, omit the redirect and use `pyr log report` to read the automatically saved output.
+
 `-c` accepts one quoted command string. Pyruns options may appear before or after it, for example
 `pyr exec -c "python train.py --epochs 10" -n train -d`; keep the program's options inside the quotes.
 Follow the calling shell's quoting rules to preserve variables and shell syntax. Use `--stdin`
@@ -195,8 +198,9 @@ To record a complete existing script, run this in Bash:
 pyr exec -nt pipeline -d --stdin < pipeline.sh
 ```
 
-This saves the entire script as one timestamped task and runs it in the background. Reruns use
-the saved text. Run `pyr exec --help` for complete usage and record verification steps.
+This saves the script under a timestamped task name and runs it in the background. Reruns use
+the saved text. Referenced files and variable expansions still depend on the runtime environment.
+Run `pyr exec --help` for PowerShell examples and verification steps.
 A quoted heredoc can submit multiline text directly:
 
 ```bash
@@ -240,7 +244,8 @@ The preview does not create `_pyruns_`, tasks, or settings files, and it does no
 <project>/_pyruns_/_shell_/tasks/<task>/
 ├── task_info.json
 ├── config.sh | config.ps1 | config.cmd
-└── run_logs/runN.log
+├── run_logs/runN.log
+└── artifacts/runN/    created by artifact_dir()
 ```
 
 ### Script Workspace
@@ -262,7 +267,7 @@ pyr -w train run --config configs/sweep.yaml -n sweep -j 4 --dry-run
 ├── task_info.json
 ├── config.yaml
 ├── run_logs/runN.log
-└── artifacts/runN/
+└── artifacts/runN/    created by artifact_dir()
 ```
 
 ## Workspace selection
@@ -318,12 +323,14 @@ pyr -w train run baseline
 | API | Purpose |
 | --- | --- |
 | `pyruns.load()` | load the current task configuration as a dot-accessible object |
-| `pyruns.read(path=None)` | explicitly read YAML or JSON |
+| `pyruns.read(file_path=None)` | explicitly read YAML or JSON |
 | `pyruns.record(*values, **kwargs)` | join strings and variables with spaces like `print` and append one run note. Named fields update the run summary |
 | `pyruns.track(**kwargs)` | append time-series metrics |
-| `pyruns.get_task_dir()` | return the current task directory |
-| `pyruns.get_run_index()` | return the current run number |
-| `pyruns.artifact_dir()` | create and return `artifacts/runN` |
+| `pyruns.get_task_dir()` | return the current shell or configuration task directory |
+| `pyruns.get_run_index()` | return the current run number starting at 1 |
+| `pyruns.artifact_dir()` | create and return `artifacts/runN/` inside the task directory |
+
+Starting in 0.4.0, shell tasks also store `artifact_dir()` outputs under their own task directory. Existing files stay in the working directory. Paths explicitly chosen by your script are unchanged.
 
 ```python
 import os
@@ -333,27 +340,30 @@ cfg = pyruns.load()
 
 for epoch in range(cfg.training.epochs):
     loss = train_one_epoch()
-    pyruns.track(epoch=epoch, loss=loss)
+    pyruns.track(epoch=epoch, loss=loss, title="Training loss")
 
 model.save(os.path.join(pyruns.artifact_dir(), "model.pt"))
 pyruns.record("Training finished. Final loss:", loss, final_loss=loss, seed=cfg.training.seed)
 ```
 
-`record` and `track` also work in Python scripts launched by a Pyruns shell task. The example appends a message headed `[Run #N]` to editable Notes and updates `final_loss` and `seed` in the run summary. Each call with a message adds a new entry. Saving a draft preserves messages appended while you were typing. If two people edit the notes, both versions remain available. For edits to separate passages, you can preview the combined text before saving. For edits to the same line, compare the saved version and revise your draft.
+`record` and `track` also work in Python scripts launched by a Pyruns shell task. The example appends a message to **Notes → Script records** and updates `final_loss` and `seed` in the run summary. Saving or clearing **My notes** preserves script messages grouped by run. If two people edit the notes, both versions remain available. For edits to separate passages, you can preview the combined text before saving. For edits to the same line, compare the saved version and revise your draft.
 
-Open **Monitor → Charts** to load `track()` data on demand. Overlay training and validation curves, adjust smoothing, use log scales, or switch to a histogram. Drag dividers to resize the layout, click a legend entry to hide a curve, and drag to zoom. Save the current view as a PNG.
+Open **Monitor → Charts** to load `track()` data on demand. Hover to see the step and metric value together. With smoothing enabled, the tooltip shows raw and smoothed values at the same step. Overlay training and validation curves, use log scales, or switch to a histogram. Drag dividers to resize the layout, click a legend entry to hide a curve, and drag to zoom. Save the current view as a PNG.
 
-Use **Compare runs** to compare tasks and past runs or plot the mean and standard deviation across seeds at shared steps. Record parameters and results with `pyruns.record(lr=lr, score=score)` in each run to filter differences, explore scatter plots and parallel coordinates, and export SVGs. Try the [CPU example](examples/README.md#8_live_metrics) or run `pyr help track`.
+**Compare runs** matches metric keys across tasks and past runs. The optional `title` sets the default chart name. For different keys, choose the corresponding curve in **Chart settings → Compare metrics**. You can plot the mean and standard deviation across seeds at shared steps. Record parameters and results with `pyruns.record(lr=lr, score=score)` in each run. Open **Parameters & results** to compare fields in a table. If the runs share at least two numeric fields and at least one varies, switch the table to a scatter plot or parallel coordinates and export an SVG. Try the [CPU example](examples/README.md#8_live_metrics) or run `pyr help track`.
+
+Run `python run_examples.py` in [examples/8_live_metrics](examples/README.md#8_live_metrics), then open `pyr ui shell`. The five CPU tasks demonstrate multi-run notes, comparisons across metric names and a 20,000-point curve.
 
 Call `track()` directly in the training loop. Pyruns batches writes in the background and drains pending points on normal Python exit. A hard kill can lose unsaved points.
 
 ```bash
 pyr help record
+pyr help track
 pyr -w train show baseline@1
 pyr -w train show baseline@1 --json
 ```
 
-Plain output includes the task Notes and run summary. In JSON, `selected_run.track` holds a separate series for each metric. When logging validation intermittently, write `val_step` alongside `val_loss` to retain the corresponding training steps.
+Use `show TASK@N --json` to select run N. Read task-wide `notes`, the run summary in `selected_run.record` and metric arrays in `selected_run.track`. Each key appends independently. Write `val_step` alongside `val_loss` for intermittent validation.
 
 ## Inspection and lifecycle
 
@@ -476,7 +486,7 @@ permissions; run only scripts, configurations, and commands that you trust.
     └── tasks/
 ```
 
-The CLI and Web UI operate on the same state, so tasks survive closing either interface and remain inspectable by version control, backup tools, and automation.
+The CLI and Web UI share the same files. Each `tasks/<name>/` contains a script or configuration, `task_info.json` and `run_logs/runN.log`. Large curves move to `tracks.sqlite3` automatically. See the [directory and recovery file guide](docs/configuration.md#layout).
 
 ## Documentation
 

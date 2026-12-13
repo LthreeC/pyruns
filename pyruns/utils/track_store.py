@@ -26,10 +26,12 @@ INLINE_TRACK_POINTS = 1024
 INLINE_TRACK_BYTES = 256 * 1024
 MAX_TRACK_EVENT_BYTES = 16 * 1024 * 1024
 MAX_TRACK_BATCH_POINTS = 1024
+MAX_TRACK_TITLES = 128
 _SCHEMA_VERSION = 1
 _GENERATION_RE = re.compile(r"[0-9a-f]{32}\Z")
 _READ_BATCH_POINTS = 1024
 _READ_BATCH_CHARS = 256 * 1024
+_CHART_PAGE_CHARS = 1024 * 1024
 _ReadResult = TypeVar("_ReadResult")
 
 
@@ -44,6 +46,23 @@ def _generation(descriptor: Any) -> str:
     if not isinstance(generation, str) or not _GENERATION_RE.fullmatch(generation):
         raise ValueError("Invalid track storage generation")
     return generation
+
+
+def chart_titles(data: dict[str, Any], title: str | dict[str, str]) -> dict[str, str]:
+    """Name only metrics in this call, keeping the payload independent of display labels."""
+    if isinstance(title, str):
+        first = next((k for k in data if isinstance(k, str) and not re.search(r"(?:^|[./_])(step|epoch)$", k)), None)
+        title = {first: title} if first else {}
+    result: dict[str, str] = {}
+    for key, label in title.items():
+        if not isinstance(key, str) or not 0 < len(key) <= 512 or key not in data or not isinstance(label, str):
+            continue
+        text = label.strip()[:80]
+        if text:
+            result[key] = text.encode("utf-8", "replace").decode()
+        if len(result) == MAX_TRACK_TITLES:
+            break
+    return result
 
 
 def encode_values(data: Any) -> str:
@@ -309,9 +328,13 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
         with _connect(task_dir, readonly=True) as connection:
             maximum = 0
             if valid:
-                maximum = connection.execute(
-                    "SELECT max(sequence) FROM points WHERE generation=?", (generation,),
-                ).fetchone()[0] or 0
+                row = connection.execute(
+                    "SELECT (SELECT max(sequence) FROM points WHERE generation=:gen) "
+                    "FROM generations WHERE generation=:gen", {"gen": generation},
+                ).fetchone()
+                if row is None:
+                    raise MissingTrackGeneration("Referenced track generation is missing")
+                maximum = row[0] or 0
             reset = not valid or after > maximum
             if reset:
                 snapshot, maximum = _read_transaction(connection, lambda: _read_snapshot(connection, generation))
@@ -322,10 +345,11 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
             indexed_run = None
             if after < maximum and any(row[1] == "points_run" for row in connection.execute("PRAGMA index_list(points)")):
                 indexed_run = run
-            # Keep read transactions brief even when catching up on a long run.
-            # Only copy rows under the transaction. Decode after releasing it.
-            for _ in range(4):
-                if after >= maximum:
+            # Return the first plot quickly. Amortize network round trips on
+            # later pages without lengthening any single read transaction.
+            remaining = _CHART_PAGE_CHARS
+            for _ in range(4 if reset else 16):
+                if after >= maximum or remaining <= 0:
                     break
                 rows = _read_transaction(
                     connection, lambda start=after: _read_point_batch(
@@ -338,9 +362,16 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
                         break
                     raise MissingTrackGeneration("Track events disappeared during read")
                 after = rows[-1][0]
-                for _, index, payload in rows:
-                    if index == run:
-                        for key, value in json.loads(payload).items():
+                # Decode a short batch together, after releasing the reader.
+                payloads = [payload for _, index, payload in rows if index == run]
+                if payloads:
+                    block = ",".join(payloads)
+                    remaining -= len(block)
+                    points = json.loads("[" + block + "]")
+                    if len(points) != len(payloads) or not all(isinstance(p, dict) for p in points):
+                        raise ValueError("Invalid track point")
+                    for point in points:
+                        for key, value in point.items():
                             columns.setdefault(key, []).append(value)
             more = after < maximum
             token = f"{prefix}{after}"
@@ -352,8 +383,10 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
             return value
         return None
 
+    titles = info.get("track_titles", {}).get(str(run), {}) if columns else {}
     return {
         "cursor": token, "reset": reset, "more": more,
+        **({"titles": {key: titles[key] for key in columns if key in titles}} if titles else {}),
         "series": {key: [number(value) for value in values] for key, values in columns.items()
                    if key and len(key) <= 512 and isinstance(values, list)},
     }

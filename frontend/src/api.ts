@@ -347,6 +347,7 @@ export const getTask = (name: string, refresh = true, summary = false, signal?: 
   request<Task>(`/api/tasks/${encodeURIComponent(name)}?refresh=${refresh}&include_tracks=false${summary ? '&summary=true' : ''}`, { signal })
 
 export interface TrackPage {
+  titles?: Record<string, string>
   live?: boolean
   cursor: string
   reset: boolean

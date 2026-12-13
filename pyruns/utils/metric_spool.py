@@ -19,10 +19,11 @@ from pyruns.utils.info_io import (
     append_record_note, append_task_track_payloads, ensure_run_slot, guard_task_metric_write,
     metric_position_applied, remember_metric_position, update_task_metadata,
 )
-from pyruns.utils.track_store import MAX_TRACK_BATCH_POINTS, MAX_TRACK_EVENT_BYTES, encode_values
+from pyruns.utils.track_store import MAX_TRACK_BATCH_POINTS, MAX_TRACK_EVENT_BYTES, MAX_TRACK_TITLES, encode_values
 
 
-_MAX_LINE = MAX_TRACK_EVENT_BYTES + MAX_TRACK_BATCH_POINTS + 64
+# The optional run titles are separate from the point payload budget.
+_MAX_LINE = MAX_TRACK_EVENT_BYTES + MAX_TRACK_BATCH_POINTS + 64 + 512 * 1024
 _MAX_BATCH_BYTES = 256 * 1024
 _RECORD_ORDERS = "_metric_record_orders"
 _PUBLISH_INTERVAL = 0.25
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 def append_metric_event(
     path: str, *, record: dict[str, Any] | None = None, tracks: tuple[str, ...] = (), note: str | None = None,
+    titles: dict[str, str] | None = None,
 ) -> None:
     """Commit a single call to local disk. O_APPEND keeps local producers ordered."""
     if record is not None:
@@ -40,7 +42,8 @@ def append_metric_event(
             event["note"] = note
         data = encode_values(event).encode("utf-8")
     else:
-        data = ('{"tracks":[' + ",".join(tracks) + "]}").encode("utf-8")
+        extra = ',"titles":' + encode_values(titles) if titles else ""
+        data = ('{"tracks":[' + ",".join(tracks) + "]" + extra + "}").encode("utf-8")
     # A leading newline bounds the damage of a torn append if a later write succeeds.
     data = b"\n" + data + b"\n"
     fd = regular_file_opener(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
@@ -96,6 +99,7 @@ class MetricSpool:
         handle.seek(offset)
         position = offset
         tracks: list[str] = []
+        titles: dict[str, str] = {}
         operation_ids: list[str] = []
         records: list[tuple[list[Any], dict[str, Any], str | None]] = []
         while position - offset < _MAX_BATCH_BYTES and len(tracks) < MAX_TRACK_BATCH_POINTS:
@@ -125,13 +129,21 @@ class MetricSpool:
                 points = event.get("tracks")
                 if not isinstance(points, list) or not all(isinstance(point, dict) for point in points):
                     raise ValueError(f"Invalid track event ending at byte {position} in {self.path}")
+                if tracks and len(tracks) + len(points) > MAX_TRACK_BATCH_POINTS:
+                    # Resume at the start of this event. Its byte position is
+                    # part of the identity used to suppress duplicates on retry.
+                    position -= len(line)
+                    break
+                for key, title in event.get("titles", {}).items():
+                    if len(titles) < MAX_TRACK_TITLES and isinstance(title, str):
+                        titles.setdefault(key, title)
                 for index, point in enumerate(points):
                     tracks.append(encode_values(point))
                     operation_ids.append(f"{self.spool_id}:{position}:{index}")
         if tracks:
             append_task_track_payloads(
                 self.task_dir, tuple(tracks), run_index=self.run_index,
-                expected_attempt_id=self.attempt_id, operation_ids=tuple(operation_ids),
+                expected_attempt_id=self.attempt_id, operation_ids=tuple(operation_ids), titles=titles,
             )
         if records:
             def apply(info: dict[str, Any]) -> None:
@@ -224,6 +236,7 @@ def stage_metric_event(
     record: dict[str, Any] | None = None,
     tracks: tuple[str, ...] = (),
     note: str | None = None,
+    titles: dict[str, str] | None = None,
 ) -> None:
     """Persist metrics locally, including from a child that outlives its launcher."""
     key = (directory, task_dir, run_index, attempt_id)
@@ -240,7 +253,7 @@ def stage_metric_event(
                 spool = MetricSpool.create(os.path.dirname(directory), task_dir, run_index, attempt_id)
             publisher = MetricPublisher(spool)
             _publishers[key] = publisher
-        append_metric_event(publisher.spool.path, record=record, tracks=tracks, note=note)
+        append_metric_event(publisher.spool.path, record=record, tracks=tracks, note=note, titles=titles)
 
 
 @atexit.register
