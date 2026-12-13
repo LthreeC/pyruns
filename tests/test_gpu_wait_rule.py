@@ -389,9 +389,11 @@ def test_legacy_task_rule_is_ignored_and_off_only_skips_one_submission(tmp_path,
         manager.shutdown()
 
 
-def test_old_settings_migrate_idle_threshold_and_retire_hidden_limits(tmp_path):
+@pytest.mark.parametrize("mode", ["MANUAL", "fixed"])
+def test_existing_workspace_keeps_its_gpu_limits_on_load_and_save(tmp_path, mode):
     settings_path = tmp_path / "_pyruns_settings.yaml"
     settings_path.write_text(
+        f"gpu_scheduler_selection_mode: {mode}\ngpu_scheduler_device_ids: [2, 4]\n"
         "gpu_scheduler_compute_used_pct: 10\ngpu_scheduler_memory_used_pct: 1\n"
         "gpu_scheduler_max_tasks_per_gpu: 3\n", encoding="utf-8",
     )
@@ -399,8 +401,12 @@ def test_old_settings_migrate_idle_threshold_and_retire_hidden_limits(tmp_path):
     assert settings["gpu_scheduler_min_idle_pct"] == 90
     config = GpuSchedulerConfig.from_settings(settings)
     assert config.compute_used_pct == 10
+    assert config.selection_mode == "specified" and config.device_ids == [2, 4]
     assert config.memory_used_pct == 100
     assert config.max_tasks_per_gpu == 1
     save_settings_for_root(str(tmp_path), {"log_level": "INFO"})
     assert load_settings(str(tmp_path))["gpu_scheduler_min_idle_pct"] == 90
-    assert "gpu_scheduler_memory_used_pct" not in settings_path.read_text(encoding="utf-8")
+    updated = settings_path.read_text(encoding="utf-8")
+    assert "gpu_scheduler_selection_mode: specified" in updated
+    assert "gpu_scheduler_compute_used_pct" not in updated
+    assert "gpu_scheduler_memory_used_pct" not in updated

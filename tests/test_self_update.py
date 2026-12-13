@@ -1,4 +1,3 @@
-import errno
 import http.client
 import json
 import os
@@ -12,15 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import pyruns.update_coordination as update_coordination
 from pyruns import update_release
-from pyruns.update_coordination import (
-    CoordinationStore,
-    EnvironmentActivityLease,
-    UpdateCoordinationError,
-    UpdateInProgressError,
-    process_record,
-)
 from pyruns.web import self_update
 
 
@@ -34,12 +25,11 @@ class _Runtime:
 
 def test_blocked_task_submission_keeps_update_status_responsive(monkeypatch):
     coordinator = self_update.UiUpdateCoordinator(lambda: None, current_version="0.3.27")
-    monkeypatch.setattr(coordinator, "_installed_version", lambda fallback: fallback)
     runtime = _Runtime(0)
     entered, release = threading.Event(), threading.Event()
 
     def submit():
-        with coordinator.task_start_guard(create_only=True):
+        with coordinator.task_start_guard():
             entered.set()
             assert release.wait(5)
 
@@ -63,16 +53,16 @@ def test_blocked_task_submission_keeps_update_status_responsive(monkeypatch):
 def test_slow_shared_update_probe_does_not_hold_local_update_state(tmp_path, monkeypatch):
     runtime = _Runtime(0)
     coordinator = self_update.UiUpdateCoordinator(
-        lambda: None, current_version="0.3.27", shared=True, state_dir=str(tmp_path),
+        lambda: None, current_version="0.3.27",
     )
     entered, release = threading.Event(), threading.Event()
 
-    def slow_probe(_store, **_kwargs):
+    def slow_probe(fallback):
         entered.set()
         assert release.wait(5)
-        return None
+        return fallback, None
 
-    monkeypatch.setattr(CoordinationStore, "read_request", slow_probe)
+    monkeypatch.setattr(self_update, "selected_release", slow_probe)
     try:
         with ThreadPoolExecutor(2) as pool:
             update = pool.submit(coordinator.prepare, runtime, target_version="0.3.28")
@@ -89,16 +79,16 @@ def test_slow_shared_update_probe_does_not_hold_local_update_state(tmp_path, mon
 
 
 def test_stuck_upgrade_probe_returns_and_cannot_schedule_a_late_update(tmp_path, monkeypatch):
-    coordinator = self_update.UiUpdateCoordinator(lambda: None, shared=True, state_dir=str(tmp_path))
+    coordinator = self_update.UiUpdateCoordinator(lambda: None)
     entered, release = threading.Event(), threading.Event()
 
     def stalled_probe(*_args, **_kwargs):
         entered.set()
         assert release.wait(5)
-        return None
+        return "0.3.27", None
 
     monkeypatch.setattr(self_update, "SHARED_UPGRADE_PROBE_TIMEOUT_SECONDS", 0.2)
-    monkeypatch.setattr(coordinator._store, "read_request", stalled_probe)
+    monkeypatch.setattr(self_update, "selected_release", stalled_probe)
     try:
         with pytest.raises(self_update.UpdateCheckError, match="timed out"):
             coordinator.prepare(_Runtime(0))
@@ -117,13 +107,11 @@ def test_isolated_upgrade_does_not_wait_for_active_runners(tmp_path, monkeypatch
         def strict_restart_active_task_count(self) -> int:
             return 0
 
-    state_dir = str(tmp_path / "state")
     monkeypatch.setattr(update_release, "installation_root", lambda: tmp_path)
-    monkeypatch.setattr(self_update.UiUpdateCoordinator, "_start_monitor", lambda self: None)
 
     def install(previous_version, *, target_version, install_root):
         assert (previous_version, target_version) == ("0.3.19.1", "0.3.19.2")
-        assert CoordinationStore(state_dir).read_request() is None
+        assert not (tmp_path / ".pyruns-update").exists()
         package = install_root / "pyruns"
         package.mkdir()
         (package / "__init__.py").touch()
@@ -138,36 +126,23 @@ def test_isolated_upgrade_does_not_wait_for_active_runners(tmp_path, monkeypatch
         }
 
     monkeypatch.setattr(self_update, "run_pip_upgrade", install)
-    leader = self_update.UiUpdateCoordinator(
-        lambda: None, shared=True, state_dir=state_dir,
-        current_version="0.3.19.1",
-    )
-    peer = self_update.UiUpdateCoordinator(
-        lambda: None, shared=True, state_dir=state_dir,
-        current_version="0.3.19.1",
-    )
+    leader = self_update.UiUpdateCoordinator(lambda: None, current_version="0.3.19.1")
+    peer = self_update.UiUpdateCoordinator(lambda: None, current_version="0.3.19.1")
     runtime = DetachedRuntime(2)
-    leader.attach(runtime)
-    peer.attach(runtime)
     try:
-        with EnvironmentActivityLease("cli-runner", state_dir=state_dir):
-            assert leader.prepare(runtime, target_version="0.3.19.2", defer_if_busy=True)
-            assert CoordinationStore(state_dir).read_request() is None
-            handoff = leader.handoff()
-            assert handoff["request_id"] == ""
-            peer._monitor_tick()
-            assert not peer.requested
-            with EnvironmentActivityLease("cli-runner", state_dir=state_dir):
-                result = self_update.run_isolated_update("0.3.19.1", target_version="0.3.19.2")
-            assert result["ok"] is installed
-            version, release = update_release.selected_release("0.3.19.1")
-            if installed:
-                assert version == "0.3.19.2" and release is not None
-                assert peer.prepare(runtime, target_version="0.3.19.2")
-                assert peer.handoff()["operation"] == "restart"
-            else:
-                assert (version, release) == ("0.3.19.1", None)
-                assert not list((tmp_path / ".pyruns-releases").iterdir())
+        assert leader.prepare(runtime, target_version="0.3.19.2", defer_if_busy=True)
+        assert leader.handoff() == {"operation": "upgrade", "target_version": "0.3.19.2"}
+        result = self_update.run_isolated_update("0.3.19.1", target_version="0.3.19.2")
+        assert result["ok"] is installed
+        version, release = update_release.selected_release("0.3.19.1")
+        if installed:
+            assert version == "0.3.19.2" and release is not None
+            assert peer.prepare(runtime, target_version="0.3.19.2")
+            assert peer.handoff() == {"operation": "restart", "target_version": version}
+        else:
+            assert (version, release) == ("0.3.19.1", None)
+            assert not list((tmp_path / ".pyruns-releases").iterdir())
+        assert not (tmp_path / ".pyruns-update").exists()
     finally:
         peer.close()
         leader.close()
@@ -196,82 +171,78 @@ def test_late_shared_update_does_not_replace_newer_or_equivalent_release(tmp_pat
     assert update_release.selected_release("0.3.26") == ("0.4.1", newest)
 
 
-def test_peer_loads_published_release_after_request_was_replaced(tmp_path, monkeypatch):
-    state_dir = str(tmp_path / "state")
-    store = CoordinationStore(state_dir)
-    monkeypatch.setattr(self_update.UiUpdateCoordinator, "_start_monitor", lambda self: None)
-    monkeypatch.setattr(self_update, "selected_release", lambda _fallback: ("0.3.21", tmp_path / "release"))
-
-    class Observer(_Runtime):
-        detached_task_runs = True
-
-        def strict_restart_active_task_count(self) -> int:
-            return 0
-
-    shutdown = []
-    peer = self_update.UiUpdateCoordinator(
-        lambda: shutdown.append(True), shared=True, state_dir=state_dir,
-        current_version="0.3.20",
-    )
-    peer.attach(Observer(2))
-    try:
-        update_coordination._atomic_write_json(store.request_path, {
-            "request_id": "later-failed",
-            "stage": "completed",
-            "result": {"ok": False, "installed_version": "0.3.21"},
-        })
-        peer._monitor_tick()
-        assert shutdown == [True]
-        handoff = peer.handoff()
-        assert handoff["operation"] == "restart"
-        assert handoff["target_version"] == "0.3.21"
-        assert handoff["request_id"] == ""
-    finally:
-        peer.close()
+def test_installed_release_marker_requires_verified_files_and_matching_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_release, "installation_root", lambda: tmp_path)
+    root = update_release.create_release_directory()
+    marker = root.parent / f"active-{update_release._RUNTIME_TAG}.json"
+    marker.write_text(json.dumps({"directory": root.name, "version": "0.4.0"}), encoding="ascii")
+    assert update_release.selected_release("0.3.0") == ("0.3.0", None)
+    (root / "pyruns").mkdir()
+    (root / "pyruns" / "__init__.py").touch()
+    metadata = root / "pyruns-0.4.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: pyruns\nVersion: 0.4.0\n", encoding="ascii")
+    assert update_release.selected_release("0.3.0") == ("0.4.0", root)
+    for data in ('{"version":', '[]', ' ' * 65537, json.dumps({"directory": root.name, "version": "1.0.0"})):
+        marker.write_text(data, encoding="ascii")
+        assert update_release.selected_release("0.3.0") == ("0.3.0", None)
 
 
-@pytest.mark.parametrize("writable_coordination", [True, False])
-def test_local_restart_does_not_wait_for_busy_peers(tmp_path, monkeypatch, writable_coordination):
-    state_dir = str(tmp_path / "state")
-    store = CoordinationStore(state_dir)
-    monkeypatch.setattr(self_update.UiUpdateCoordinator, "_start_monitor", lambda self: None)
-    peer = process_record(record_id="b" * 32, kind="ui")
-    peer.update(phase="serving", active_count=3, restart_active_count=3)
-    store.write_record("instances", peer["id"], peer)
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None, shared=True, state_dir=state_dir,
-        current_version="0.3.20",
-    )
+def test_failed_version_probe_does_not_prevent_plain_restart(monkeypatch):
+    def fail(_fallback):
+        raise OSError("temporary storage error")
+
+    monkeypatch.setattr(self_update, "selected_release", fail)
+    coordinator = self_update.UiUpdateCoordinator(lambda: None, current_version="0.3.0")
     runtime = _Runtime(0)
-    coordinator.attach(runtime)
-    monkeypatch.setattr(
-        coordinator, "refresh_installed_version", lambda **_kwargs: pytest.fail("restart must not probe before handoff"),
-    )
+    with pytest.raises(self_update.UpdateCheckError, match="temporary storage error"):
+        coordinator.prepare(runtime)
+    assert coordinator.prepare_restart(runtime)
+    assert coordinator.handoff()["operation"] == "restart"
+
+
+def test_published_release_triggers_one_restart_despite_retired_update_state(tmp_path, monkeypatch):
+    state = tmp_path / ".pyruns-update"
+    state.mkdir()
+    request = state / "request.json"
+    request.write_text('{"stage":"updating","request_id":"outdated"}', encoding="ascii")
+    before = request.read_bytes()
+    monkeypatch.setattr(update_release, "installation_root", lambda: tmp_path)
+    monkeypatch.setenv("PYRUNS_UPDATE_STATE_DIR", str(state))
+    monkeypatch.setattr(self_update, "INSTALLED_VERSION_CHECK_SECONDS", 0.02)
+    shutdown = threading.Event()
+    coordinator = self_update.UiUpdateCoordinator(shutdown.set, current_version="0.3.0")
+    runtime = _Runtime(0)
     try:
-        if not writable_coordination:
-            coordinator._coordination_error = "The shared coordination directory is unavailable."
-        assert coordinator.prepare_restart(runtime)
-        handoff = coordinator.handoff()
-        assert (handoff["operation"], handoff["target_version"], handoff["request_id"]) == ("restart", "", "")
-        assert store.read_request() is None
-        assert Path(store.record_path("instances", peer["id"])).is_file()
+        with coordinator.task_start_guard():
+            coordinator.attach(runtime)
+            staging = update_release.create_release_directory()
+            package = staging / "pyruns"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            metadata = staging / "pyruns-0.4.0.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_text("Name: pyruns\nVersion: 0.4.0\n", encoding="ascii")
+            assert not shutdown.wait(0.1)
+            update_release.publish_isolated_release(staging, "0.4.0")
+            deadline = time.monotonic() + 4
+            while not coordinator.restart_required and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert coordinator.restart_required
+            assert not shutdown.is_set()
+        assert shutdown.wait(4)
+        assert coordinator.handoff() == {"operation": "restart", "target_version": "0.4.0"}
+        assert list(state.iterdir()) == [request]
+        assert request.read_bytes() == before
     finally:
         coordinator.close()
 
 
-def test_update_button_preserves_a_live_in_place_upgrade(tmp_path, monkeypatch):
-    store = _publish_update_request(
-        tmp_path / "state", "a" * 32, "b" * 32, stage="updating", target_version="0.3.22",
-    )
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None, current_version="0.3.20", shared=True,
-        state_dir=store.state_dir,
-    )
-    monkeypatch.setattr(self_update, "selected_release", lambda _fallback: ("0.3.21", tmp_path / "release"))
-    assert coordinator.prepare(_Runtime(0), target_version="0.3.21")
-    handoff = coordinator.handoff()
-    assert (handoff["operation"], handoff["role"], handoff["request_id"]) == ("upgrade", "follower", "b" * 32)
-    coordinator.close()
+def test_local_restart_does_not_wait_for_busy_peers(tmp_path, monkeypatch):
+    monkeypatch.setattr(self_update, "selected_release", lambda *_: pytest.fail("unexpected disk probe"))
+    coordinator = self_update.UiUpdateCoordinator(lambda: None, current_version="0.3.20")
+    assert coordinator.prepare_restart(_Runtime(0))
+    assert coordinator.handoff() == {"operation": "restart", "target_version": ""}
 
 
 def test_manual_restart_cannot_take_over_accepted_upgrade(monkeypatch):
@@ -294,7 +265,7 @@ def test_local_restart_can_retry_without_a_confirmed_version(monkeypatch):
     coordinator = self_update.UiUpdateCoordinator(
         lambda: shutdowns.append(True), current_version="0.3.20",
     )
-    monkeypatch.setattr(coordinator, "_start_monitor", lambda: None)
+    monkeypatch.setattr(coordinator, "_start_retry_monitor", lambda: None)
     monkeypatch.setattr(
         coordinator, "refresh_installed_version", lambda **_kwargs: pytest.fail("restart must not probe before handoff"),
     )
@@ -305,7 +276,7 @@ def test_local_restart_can_retry_without_a_confirmed_version(monkeypatch):
     assert state == "waiting"
     assert scheduled is not None and scheduled["target_version"] == ""
     runtime.active_count = 0
-    coordinator._monitor_tick()
+    coordinator._retry_scheduled_operation()
 
     assert shutdowns == [True]
     assert coordinator.handoff()["target_version"] == ""
@@ -325,8 +296,7 @@ def test_plain_restart_resolves_and_launches_the_visible_version(tmp_path, monke
     monkeypatch.setattr(self_update, "run_pip_upgrade", lambda *_args: pytest.fail("restart must not install packages"))
 
     self_update.restart_ui_after_handoff(
-        port=8123, token="private-token", previous_version="0.3.20", request_id="",
-        instance_id="", state_dir="", installed_version="",
+        port=8123, token="private-token", previous_version="0.3.20", installed_version="",
     )
 
     assert probes == ["0.3.20"]
@@ -378,87 +348,30 @@ class _PyPIResponse:
         return self.payload[:limit]
 
 
-def _publish_update_request(
-    state_dir,
-    owner_id: str,
-    request_id: str,
-    **values,
-) -> CoordinationStore:
-    store = CoordinationStore(state_dir)
-    request = process_record(record_id=owner_id, kind="ui-update")
-    request.update({
-        "request_id": request_id,
-        "owner_instance_id": owner_id,
-        "previous_version": "0.3.0",
-        **values,
-    })
-    store.ensure()
-    update_coordination._atomic_write_json(store.request_path, request)
-    return store
-
-
-@pytest.mark.parametrize("release_becomes_visible", [True, False])
-def test_update_reuses_completed_request_before_release_is_visible(tmp_path, monkeypatch, release_becomes_visible):
-    store = _publish_update_request(
-        tmp_path / "coordination", "a" * 32, "b" * 32, stage="completed", isolated=True,
-        result={"ok": True, "previous_version": "0.3.20", "installed_version": "0.3.21", "exit_code": 0},
-    )
-    completed = store.read_request()
-    clock = 100.0
-    restarts = []
-
-    def advance(seconds):
-        nonlocal clock
-        clock += seconds
-
-    def select_release(_fallback):
-        return ("0.3.21", tmp_path / "release") if release_becomes_visible and clock >= 102 else ("0.3.20", None)
-
-    monkeypatch.setattr(self_update.UiUpdateCoordinator, "_start_monitor", lambda self: None)
-    monkeypatch.setattr(self_update, "selected_release", select_release)
-    monkeypatch.setattr(self_update, "LOCAL_RELEASE_WAIT_SECONDS", 3.0)
-    monkeypatch.setattr(self_update.time, "monotonic", lambda: clock)
-    monkeypatch.setattr(self_update.time, "sleep", advance)
-    monkeypatch.setattr(self_update, "run_pip_upgrade", lambda *_a, **_kw: pytest.fail("a peer must not reinstall"))
-    monkeypatch.setattr(self_update, "relaunch_ui", lambda **kwargs: restarts.append(kwargs))
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None, state_dir=store.state_dir, shared=True, current_version="0.3.20",
-    )
-    runtime = _Runtime(0)
-    coordinator.attach(runtime)
-    try:
-        assert coordinator.installed_version == "0.3.20"
-        assert coordinator.prepare(runtime, target_version="0.3.21")
-        # The monitor must leave the accepted local restart to the HTTP response.
-        coordinator._monitor_tick()
-        assert coordinator.operation_response()["operation"] == "restart"
-        handoff = coordinator.handoff()
-        assert handoff["request_id"] == ""
-        self_update.restart_ui_after_handoff(
-            port=8123, token="browser-token", previous_version="0.3.20",
-            request_id=handoff["request_id"], state_dir=handoff["state_dir"], instance_id=handoff["instance_id"],
-            installed_version=handoff["target_version"],
-        )
-        result = restarts[0]["result"]
-        assert result["operation"] == "restart"
-        assert result["ok"] is release_becomes_visible
-        assert result["installed_version"] == ("0.3.21" if release_becomes_visible else "0.3.20")
-        assert clock == (102.0 if release_becomes_visible else 103.0)
-        assert store.read_request() == completed
-    finally:
-        coordinator.close()
+@pytest.mark.parametrize("visible", ["0.4.0", "0.4.1", "0.3.0"])
+def test_restart_checks_local_version_again_after_handoff(monkeypatch, visible):
+    versions = iter(["0.3.0", visible])
+    monkeypatch.setattr(self_update, "selected_release", lambda _: (next(versions), None))
+    monkeypatch.setattr(self_update.time, "sleep", lambda _: None)
+    ticks = iter([0.0, 1.0, 70.0])
+    monkeypatch.setattr(self_update.time, "monotonic", lambda: next(ticks))
+    results = []
+    monkeypatch.setattr(self_update, "relaunch_ui", lambda **kwargs: results.append(kwargs["result"]))
+    self_update.restart_ui_after_handoff(port=8123, token="token", previous_version="0.3.0", installed_version="0.4.0")
+    [result] = results
+    assert result["installed_version"] == visible
+    assert result["ok"] is (visible != "0.3.0")
+    assert result["exit_code"] == (124 if visible == "0.3.0" else 0)
 
 
 @pytest.mark.parametrize("staged", [True, False])
 def test_updater_reuses_release_that_becomes_visible_after_admission(tmp_path, monkeypatch, staged):
     release = tmp_path / "release" if staged else None
-    store = _publish_update_request(tmp_path / "state", "a" * 32, "b" * 32, stage="draining", isolated=True)
     monkeypatch.setattr(self_update, "selected_release", lambda _fallback: ("0.3.21", release))
     monkeypatch.setattr(self_update, "create_release_directory", lambda: pytest.fail("no staging directory needed"))
     monkeypatch.setattr(self_update, "run_pip_upgrade", lambda *_a, **_kw: pytest.fail("release is already on disk"))
     result = self_update.run_isolated_update("0.3.20", target_version="0.3.21")
     assert result["ok"] and result["installed_version"] == "0.3.21"
-    assert store.read_request()["stage"] == "draining"
 
 
 def test_update_coordinator_requires_idle_runtime_and_gates_new_starts():
@@ -481,44 +394,6 @@ def test_update_coordinator_requires_idle_runtime_and_gates_new_starts():
             pass
     idle.trigger_shutdown()
     assert shutdowns == ["idle"]
-
-
-@pytest.mark.parametrize("completion", ["matching", "missing", "another"])
-def test_follower_resumes_only_after_its_update_finishes_before_it_drains(tmp_path, completion):
-    state_dir = str(tmp_path / "coordination")
-    shutdowns = []
-    follower = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append("follower"), shared=True, state_dir=state_dir,
-    )
-    runtime = _Runtime(1)
-    store = _publish_update_request(
-        state_dir, "a" * 32, "b" * 32, stage="draining", operation="upgrade",
-    )
-    follower.attach(runtime)
-    try:
-        follower._monitor_tick()
-        assert follower.requested
-        if completion == "missing":
-            os.remove(store.request_path)
-        else:
-            request = store.read_request()
-            request.update(stage="completed", result={"ok": False, "exit_code": 1})
-            if completion == "another":
-                request["request_id"] = "c" * 32
-            update_coordination._atomic_write_json(store.request_path, request)
-        follower._monitor_tick()
-        if completion == "matching":
-            assert follower.state == "idle"
-            with follower.task_start_guard():
-                pass
-        else:
-            assert follower.state == "restarting"
-            with pytest.raises(UpdateInProgressError):
-                with follower.task_start_guard():
-                    pass
-        assert shutdowns == []
-    finally:
-        follower.close()
 
 
 def test_update_coordinator_fails_closed_when_idle_check_fails():
@@ -560,69 +435,9 @@ def test_update_coordinator_uses_strict_runtime_count_before_shutdown():
             return 1
 
     coordinator = self_update.UiUpdateCoordinator(lambda: shutdowns.append("shutdown"))
-    coordinator._runtime = Runtime()
-
-    coordinator._drain_once()
-
+    with pytest.raises(self_update.ActiveTasksError):
+        coordinator.prepare_restart(Runtime())
     assert shutdowns == []
-
-
-@pytest.mark.parametrize("action", ["close", "handoff"])
-def test_ui_retirement_preserves_final_state_after_pending_monitor_write(tmp_path, monkeypatch, action):
-    shutdowns = []
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append("shutdown"),
-        state_dir=str(tmp_path / "coordination"), shared=True, current_version="0.3.0",
-    )
-    coordinator._runtime = _Runtime(1)
-    if action == "handoff":
-        legacy = _publish_update_request(coordinator._store.state_dir, "a" * 32, "b" * 32, stage="draining")
-        coordinator._join_request(legacy.read_request())
-    store = coordinator._store
-    assert store is not None
-    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-    monitor = threading.Thread(target=coordinator._monitor_tick, daemon=True)
-    coordinator._monitor = monitor
-    original_write = store.write_record
-    original_remove = store.remove_record
-    original_join = monitor.join
-
-    def delayed_write(group, identifier, payload):
-        if threading.current_thread() is monitor:
-            entered.set()
-            assert release.wait(5), "pending monitor write was not released"
-        original_write(group, identifier, payload)
-        if payload["phase"] == "handoff":
-            finished.set()
-
-    def remove(group, identifier):
-        original_remove(group, identifier)
-        finished.set()
-
-    monkeypatch.setattr(store, "write_record", delayed_write)
-    monkeypatch.setattr(store, "remove_record", remove)
-    # Model the bounded monitor join expiring while its record write is pending.
-    monkeypatch.setattr(monitor, "join", lambda timeout: None)
-    monitor.start()
-    try:
-        assert entered.wait(3)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            retired = executor.submit(getattr(coordinator, action))
-            try:
-                retired.result(timeout=2)
-                assert not finished.is_set()
-            finally:
-                release.set()
-                original_join(timeout=3)
-            assert finished.wait(3)
-        assert not monitor.is_alive()
-        records = [json.loads(path.read_bytes()) for path in Path(store.instances_dir).glob("*.json")]
-        assert [record["phase"] for record in records] == ([] if action == "close" else ["handoff"])
-        assert shutdowns == []
-    finally:
-        release.set()
-        original_join(timeout=3)
-        coordinator.close()
 
 
 @pytest.mark.parametrize("operation", ["upgrade", "restart"])
@@ -631,8 +446,8 @@ def test_scheduled_operation_uses_the_release_visible_at_handoff(monkeypatch, op
     runtime = _Runtime(1)
     shutdowns = []
     coordinator = self_update.UiUpdateCoordinator(lambda: shutdowns.append(True), current_version="0.3.0")
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: installed)
-    monkeypatch.setattr(coordinator, "_start_monitor", lambda: None)
+    monkeypatch.setattr(self_update, "selected_release", lambda _fallback: (installed, None))
+    monkeypatch.setattr(coordinator, "_start_retry_monitor", lambda: None)
     monkeypatch.setattr(self_update, "SCHEDULED_OPERATION_RETRY_SECONDS", 0)
 
     if operation == "restart":
@@ -641,94 +456,12 @@ def test_scheduled_operation_uses_the_release_visible_at_handoff(monkeypatch, op
         assert not coordinator.prepare(runtime, target_version="0.4.0", defer_if_busy=True)
     installed = "0.5.0"
     runtime.active_count = 0
-    coordinator._monitor_tick()
+    coordinator._retry_scheduled_operation()
 
     state, scheduled = coordinator.operation_status()
     assert state == "restarting" and scheduled is None
     assert shutdowns == [True]
     assert coordinator.handoff()["target_version"] == ("0.5.0" if operation == "upgrade" else "")
-
-
-def test_ui_attach_failure_does_not_bypass_shared_task_guard(tmp_path, monkeypatch):
-    state_dir = tmp_path / "coordination"
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None,
-        state_dir=str(state_dir),
-        shared=True,
-        current_version="0.3.0",
-    )
-
-    def unavailable(*_args, **_kwargs):
-        raise OSError(errno.ESTALE, "stale file handle")
-
-    assert coordinator._store is not None
-    monkeypatch.setattr(coordinator._store, "read_request", unavailable)
-    coordinator.attach(_Runtime(0))
-
-    try:
-        assert coordinator.coordination_issue
-        assert coordinator._monitor is not None
-        with pytest.raises(UpdateInProgressError, match="Could not check"):
-            with coordinator.task_start_guard():
-                pass
-    finally:
-        coordinator.close()
-
-
-def test_ui_attach_allows_tasks_only_for_explicit_read_only_storage(tmp_path, monkeypatch):
-    state_dir = tmp_path / "coordination"
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None,
-        state_dir=str(state_dir),
-        shared=True,
-        current_version="0.3.0",
-    )
-
-    def read_only(*_args, **_kwargs):
-        raise OSError(errno.EROFS, "read-only file system")
-
-    assert coordinator._store is not None
-    monkeypatch.setattr(coordinator._store, "ensure", read_only)
-    coordinator.attach(_Runtime(0))
-
-    assert coordinator.coordination_issue
-    with coordinator.task_start_guard():
-        pass
-
-
-def test_ui_monitor_recovers_after_temporary_coordination_error(tmp_path, monkeypatch):
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None,
-        state_dir=str(tmp_path / "coordination"),
-        shared=True,
-        current_version="0.3.0",
-    )
-    attempts = 0
-    observed_errors: list[bool] = []
-
-    class TwoTickStop:
-        def __init__(self) -> None:
-            self.waits = 0
-
-        def wait(self, _timeout: float) -> bool:
-            self.waits += 1
-            return self.waits > 2
-
-    def temporary_failure_then_success() -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise OSError(errno.ESTALE, "stale file handle")
-        observed_errors.append(bool(coordinator.coordination_issue))
-
-    monkeypatch.setattr(coordinator, "_stop", TwoTickStop())
-    monkeypatch.setattr(coordinator, "_monitor_tick", temporary_failure_then_success)
-
-    coordinator._monitor_loop()
-
-    assert attempts == 2
-    assert observed_errors == [True]
-    assert coordinator.supported is True
 
 
 def test_update_coordinator_rejects_invalid_or_older_target_versions():
@@ -745,328 +478,49 @@ def test_update_coordinator_rejects_invalid_or_older_target_versions():
     assert coordinator.requested is False
 
 
-def test_strict_coordination_json_rejects_recursion_errors(tmp_path, monkeypatch):
-    state_dir = tmp_path / "coordination"
-    store = CoordinationStore(state_dir)
-    store.ensure()
-    (state_dir / "request.json").write_text("{}", encoding="ascii")
+def test_restart_retry_does_not_wait_for_stalled_version_scan(monkeypatch):
+    entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
 
-    def recursive_loads(*_args, **_kwargs):
-        raise RecursionError("JSON nesting is too deep")
+    def read_version(fallback):
+        entered.set()
+        assert release.wait(5)
+        return fallback, None
 
-    monkeypatch.setattr(update_coordination.json, "loads", recursive_loads)
-
-    with pytest.raises(UpdateCoordinationError, match="invalid"):
-        store.read_request()
-
-    assert store.read_request(strict=False) is None
-
-
-def test_shared_task_guard_preserves_task_start_errors(tmp_path):
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: None,
-        state_dir=str(tmp_path / "coordination"),
-        shared=True,
-        current_version="0.3.0",
-    )
-    coordinator.attach(_Runtime(0))
+    monkeypatch.setattr(self_update, "selected_release", read_version)
+    monkeypatch.setattr(self_update, "SCHEDULED_OPERATION_RETRY_SECONDS", 0.02)
+    coordinator = self_update.UiUpdateCoordinator(stopped.set, current_version="0.3.0")
+    runtime = _Runtime(1)
+    coordinator.attach(runtime)
     try:
-        with pytest.raises(ValueError, match="task start failed"):
-            with coordinator.task_start_guard():
-                raise ValueError("task start failed")
+        assert entered.wait(2)
+        assert not coordinator.prepare_restart(runtime, defer_if_busy=True)
+        runtime.active_count = 0
+        assert stopped.wait(2)
+        assert not release.is_set()
     finally:
+        release.set()
         coordinator.close()
 
 
-@pytest.mark.parametrize("release_becomes_visible", [True, False])
-def test_waiter_checks_local_version_after_shared_success(tmp_path, monkeypatch, release_becomes_visible):
-    result = {"ok": True, "previous_version": "0.3.0", "installed_version": "0.4.0", "exit_code": 0}
-    store = _publish_update_request(
-        tmp_path / "coordination", "a" * 32, "b" * 32, stage="completed", result=result,
-    )
-    clock = 100.0
-    sleeps = []
+def test_late_version_probe_after_close_cannot_request_shutdown(monkeypatch, tmp_path):
+    coordinator = self_update.UiUpdateCoordinator(lambda: pytest.fail("late shutdown"), current_version="0.3.0")
 
-    def advance(seconds):
-        nonlocal clock
-        sleeps.append(seconds)
-        clock += seconds
+    def close_during_probe(_fallback):
+        coordinator.close()
+        return "0.4.0", tmp_path
 
-    def local_version(_fallback):
-        return "0.4.0" if release_becomes_visible and clock >= 102.0 else "0.3.0"
-
-    monkeypatch.setattr(self_update, "LOCAL_RELEASE_WAIT_SECONDS", 3.0)
-    monkeypatch.setattr(self_update.time, "monotonic", lambda: clock)
-    monkeypatch.setattr(self_update.time, "sleep", advance)
-    monkeypatch.setattr(self_update, "_query_installed_version", local_version)
-
-    observed = self_update.wait_for_coordinated_update(
-        state_dir=store.state_dir, request_id="b" * 32, instance_id="c" * 32, previous_version="0.3.0",
-    )
-    if release_becomes_visible:
-        assert sleeps == [1.0, 1.0]
-        assert observed == result
-    else:
-        assert sleeps == [1.0, 1.0, 1.0]
-        assert observed["ok"] is False and observed["exit_code"] == 124
-        assert observed["installed_version"] == "0.3.0"
-        assert "could not verify Pyruns 0.4.0 on disk" in observed["error"]
-    assert store.read_request()["result"] == result
-    assert [json.loads(path.read_bytes()) for path in Path(store.instances_dir).glob("*.json")] == []
-
-
-@pytest.mark.parametrize("first_read", [None, {"request_id": "old-request", "stage": "completed"}])
-def test_waiter_retries_a_stale_shared_request_read(tmp_path, monkeypatch, first_read):
-    result = {"ok": True, "previous_version": "0.3.0", "installed_version": "0.4.0", "exit_code": 0}
-    store = _publish_update_request(
-        tmp_path / "coordination", "a" * 32, "b" * 32, stage="completed", result=result,
-    )
-    responses = iter([first_read, store.read_request()])
-    sleeps = []
-    monkeypatch.setattr(CoordinationStore, "read_request", lambda _store, **_kwargs: next(responses))
-    monkeypatch.setattr(self_update.time, "sleep", sleeps.append)
-    monkeypatch.setattr(self_update, "_query_installed_version", lambda _fallback: "0.4.0")
-    assert self_update.wait_for_coordinated_update(
-        state_dir=store.state_dir, request_id="b" * 32, instance_id="c" * 32, previous_version="0.3.0",
-    ) == result
-    assert sleeps == [0.2]
-
-
-def test_waiter_reloads_verified_release_even_after_request_replacement(tmp_path, monkeypatch):
-    store = _publish_update_request(
-        tmp_path / "state", "a" * 32, "b" * 32, stage="completed", result={"ok": False},
-    )
-    monkeypatch.setattr(self_update, "selected_release", lambda _fallback: ("0.4.1", tmp_path / "release"))
-    monkeypatch.setattr(self_update.time, "sleep", lambda _seconds: pytest.fail("the verified release is visible"))
-    release, removal_started, removal_finished = threading.Event(), threading.Event(), threading.Event()
-
-    def blocked_remove(*_args):
-        removal_started.set()
-        try:
-            assert release.wait(5)
-        finally:
-            removal_finished.set()
-
-    with monkeypatch.context() as patch:
-        patch.setattr(CoordinationStore, "read_request", lambda *_args, **_kwargs: pytest.fail("legacy read"))
-        patch.setattr(CoordinationStore, "remove_record", blocked_remove)
-        patch.setattr(self_update, "SHARED_RETIREMENT_WAIT_SECONDS", 0.1)
-        try:
-            result = self_update.wait_for_coordinated_update(
-                state_dir=store.state_dir, request_id="c" * 32, instance_id="d" * 32,
-                previous_version="0.3.0", target_version="0.4.0",
-            )
-            assert removal_started.is_set() and not removal_finished.is_set()
-        finally:
-            release.set()
-            assert removal_finished.wait(5)
-    assert result["ok"] is True and result["installed_version"] == "0.4.1"
-    assert store.read_request()["result"] == {"ok": False}
-
-
-def test_waiter_does_not_load_in_place_metadata_until_shared_install_completes(tmp_path, monkeypatch):
-    result = {"ok": True, "previous_version": "0.3.0", "installed_version": "0.4.0", "exit_code": 0}
-    store = _publish_update_request(
-        tmp_path / "state", "a" * 32, "b" * 32, stage="updating", target_version="0.4.0",
-    )
-    active = store.read_request()
-    responses = iter([active, {**active, "stage": "completed", "result": result}])
-    sleeps = []
-    monkeypatch.setattr(CoordinationStore, "read_request", lambda _store, **_kwargs: next(responses))
-    monkeypatch.setattr(self_update, "selected_release", lambda _fallback: ("0.4.0", None))
-    monkeypatch.setattr(self_update, "_query_installed_version", lambda _fallback: "0.4.0")
-    monkeypatch.setattr(self_update.time, "sleep", sleeps.append)
-    assert self_update.wait_for_coordinated_update(
-        state_dir=store.state_dir, request_id="b" * 32, instance_id="c" * 32,
-        previous_version="0.3.0", target_version="0.4.0",
-    ) == result
-    assert sleeps == [0.2]
-
-
-def test_waiter_recognizes_expired_request_without_rewriting_shared_state(tmp_path, monkeypatch):
-    store = _publish_update_request(
-        tmp_path / "state", "a" * 32, "b" * 32, stage="updating", isolated=True,
-        host="remote.invalid", heartbeat_at=1,
-    )
-    original = Path(store.request_path).read_bytes()
-    observed = self_update.wait_for_coordinated_update(
-        state_dir=store.state_dir, request_id="b" * 32, instance_id="c" * 32, previous_version="0.3.0",
-    )
-    assert observed["ok"] is False
-    assert observed["error"] == "The update owner exited before coordination completed."
-    assert Path(store.request_path).read_bytes() == original
-
-
-def test_coordinated_waiter_times_out_and_restarts_available_version(tmp_path, monkeypatch):
-    owner_id = "a" * 32
-    waiter_id = "b" * 32
-    request_id = "c" * 32
-    _publish_update_request(
-        tmp_path / "coordination",
-        owner_id,
-        request_id,
-        operation="upgrade",
-        stage="updating",
-    )
-    monkeypatch.setattr(self_update, "COORDINATED_UPDATE_WAIT_SECONDS", 0.0)
-    monkeypatch.setattr(self_update, "_query_installed_version", lambda _fallback: "0.3.0")
-
-    result = self_update.wait_for_coordinated_update(
-        state_dir=str(tmp_path / "coordination"),
-        request_id=request_id,
-        instance_id=waiter_id,
-        previous_version="0.3.0",
-    )
-
-    assert result == {
-        "ok": False,
-        "previous_version": "0.3.0",
-        "installed_version": "0.3.0",
-        "exit_code": 124,
-    }
-
-
-def test_activity_lease_rejects_starts_while_shared_gate_is_active(tmp_path):
-    state_dir = tmp_path / "coordination"
-    owner_id = "d" * 32
-    _publish_update_request(
-        state_dir,
-        owner_id,
-        "e" * 32,
-        stage="updating",
-    )
-
-    lease = EnvironmentActivityLease("cli-runner", state_dir=state_dir)
-    with pytest.raises(UpdateInProgressError, match="new tasks are disabled"):
-        lease.start()
-    assert not Path(lease.store.record_path("activities", lease.activity_id)).exists()
-
-
-def test_activity_lease_registers_before_checking_update_without_lock(tmp_path, monkeypatch):
-    lease = EnvironmentActivityLease("cli-runner", state_dir=str(tmp_path / "coordination"))
-    recorded = Path(lease.store.record_path("activities", lease.activity_id))
-    read_request = lease.store.read_request
-
-    def read_after_registration(**kwargs):
-        assert recorded.is_file()
-        return read_request(**kwargs)
-
-    monkeypatch.setattr(lease.store, "read_request", read_after_registration)
-    with lease:
-        assert recorded.is_file()
-        assert not (Path(lease.store.state_dir) / "coordination.lock.guard").exists()
-
-
-def test_activity_lease_disables_coordination_for_read_only_installation(
-    tmp_path,
-    monkeypatch,
-):
-    lease = EnvironmentActivityLease(
-        "cli-runner",
-        state_dir=str(tmp_path / "coordination"),
-    )
-
-    def read_only_record(*_args, **_kwargs):
-        raise OSError(errno.EROFS, "read-only file system")
-
-    monkeypatch.setattr(lease.store, "write_record", read_only_record)
-
-    assert lease.start() is lease
-    assert lease._disabled is True
-
-
-def test_activity_lease_fails_closed_when_update_request_is_unreadable(tmp_path):
-    lease = EnvironmentActivityLease(
-        "cli-runner",
-        state_dir=str(tmp_path / "coordination"),
-    )
-    lease.store.ensure()
-    Path(lease.store.request_path).write_text("{", encoding="utf-8")
-
-    with pytest.raises(UpdateCoordinationError, match="invalid"):
-        lease.start()
-
-    assert not Path(lease.store.record_path("activities", lease.activity_id)).exists()
-    assert lease._disabled is False
-    assert lease._started is False
-
-
-def test_strict_request_read_rejects_missing_state_directory(tmp_path):
-    store = CoordinationStore(tmp_path / "missing-coordination")
-
-    with pytest.raises(UpdateCoordinationError, match="state directory"):
-        store.read_request(allow_missing=False)
-
-    assert store.read_request(strict=False) is None
-
-
-def test_activity_lease_cleanup_is_best_effort(tmp_path, monkeypatch):
-    lease = EnvironmentActivityLease(
-        "cli-runner",
-        state_dir=str(tmp_path / "coordination"),
-    )
-    lease._started = True
-
-    def stale_record(*_args, **_kwargs):
-        raise OSError(errno.ESTALE, "stale file handle")
-
-    monkeypatch.setattr(lease.store, "remove_record", stale_record)
-
-    lease.close()
-
-    assert lease._started is False
-
-
-def test_activity_lease_close_bounds_slow_heartbeat_join(tmp_path):
-    lease = EnvironmentActivityLease(
-        "cli-runner",
-        state_dir=str(tmp_path / "coordination"),
-    )
-    lease._started = True
-
-    class ThreadStub:
-        def __init__(self):
-            self.timeout = None
-
-        def join(self, *, timeout):
-            self.timeout = timeout
-
-    thread = ThreadStub()
-    lease._thread = thread
-    lease.close()
-
-    assert lease._started is False
-    assert thread.timeout == update_coordination._ACTIVITY_CLOSE_JOIN_SECONDS
-
-
-def test_local_live_update_owner_is_not_recovered_from_old_heartbeat():
-    request = process_record(record_id="a" * 32, kind="ui-update")
-    request.update(
-        {
-            "request_id": "b" * 32,
-            "stage": "updating",
-            "heartbeat_at": time.time()
-            - update_coordination.UPDATE_REQUEST_TIMEOUT_SECONDS
-            - 1,
-        }
-    )
-
-    assert CoordinationStore.request_is_stale(request) is False
+    monkeypatch.setattr(self_update, "selected_release", close_during_probe)
+    coordinator._runtime = _Runtime(0)
+    coordinator._check_published_release()
+    assert not coordinator.requested
 
 
 def test_external_install_version_change_waits_for_manual_restart(tmp_path, monkeypatch):
     shutdowns: list[str] = []
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append("shutdown"),
-        state_dir=str(tmp_path / "coordination"),
-        shared=True,
-        current_version="0.3.0",
-    )
-    coordinator.attach(_Runtime(0))
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: "0.4.0")
-    coordinator._next_version_check = 0.0
+    coordinator = self_update.UiUpdateCoordinator(lambda: shutdowns.append("shutdown"), current_version="0.3.0")
+    monkeypatch.setattr(self_update, "selected_release", lambda _: ("0.4.0", None))
     try:
-        coordinator._monitor_tick()
+        coordinator._check_published_release()
 
         assert coordinator.requested is False
         assert coordinator.restart_required is True
@@ -1086,40 +540,20 @@ def test_external_install_version_change_waits_for_manual_restart(tmp_path, monk
         coordinator.close()
 
 
-def test_stale_ui_follows_successful_shared_update_after_its_tasks_finish(tmp_path, monkeypatch):
-    installed = "0.3.0"
+def test_published_release_waits_for_tasks_bound_to_the_current_ui(tmp_path, monkeypatch):
     shutdowns = []
+    coordinator = self_update.UiUpdateCoordinator(lambda: shutdowns.append(True), current_version="0.3.0")
     runtime = _Runtime(1)
-    state_dir = tmp_path / "coordination"
-    coordinator = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append("shutdown"), state_dir=str(state_dir), shared=True, current_version="0.3.0",
-    )
-    monkeypatch.setattr(coordinator, "_start_monitor", lambda: None)
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: installed)
-    store = _publish_update_request(
-        state_dir, "a" * 32, "b" * 32, stage="completed", operation="upgrade",
-        result={"ok": True, "previous_version": "0.3.0", "installed_version": "0.4.0", "exit_code": 0},
-    )
-    completed = store.read_request()
-    coordinator.attach(runtime)
-    try:
-        coordinator._monitor_tick()
-        assert shutdowns == []
-        installed = "0.4.0"
-        coordinator._next_version_check = 0
-        coordinator._monitor_tick()
-        assert coordinator.state == "restart_required"
-        with coordinator.task_start_guard():
-            assert shutdowns == []
-
-        runtime.active_count = 0
-        coordinator._monitor_tick()
-        assert shutdowns == ["shutdown"]
-        handoff = coordinator.handoff()
-        assert (handoff["role"], handoff["operation"], handoff["request_id"]) == ("follower", "restart", "b" * 32)
-        assert store.read_request() == completed
-    finally:
-        coordinator.close()
+    coordinator._runtime = runtime
+    monkeypatch.setattr(self_update, "selected_release", lambda _: ("0.4.0", tmp_path))
+    coordinator._check_published_release()
+    assert coordinator.state == "restart_required"
+    assert shutdowns == []
+    runtime.active_count = 0
+    coordinator._check_published_release()
+    coordinator._check_published_release()
+    assert shutdowns == [True]
+    assert coordinator.handoff() == {"operation": "restart", "target_version": "0.4.0"}
 
 
 @pytest.mark.parametrize(
@@ -1194,8 +628,16 @@ def test_check_latest_version_handles_invalid_responses(monkeypatch):
         self_update.check_latest_version("0.3.0")
 
 
+@pytest.fixture
+def staged_ui(tmp_path):
+    static = tmp_path / "pyruns" / "web" / "static"
+    static.mkdir(parents=True)
+    (static / "index.html").touch()
+    return tmp_path
+
+
 @pytest.mark.parametrize("hidden_flags", [{}, {"creationflags": 0x08000000}])
-def test_run_pip_upgrade_uses_current_interpreter(monkeypatch, hidden_flags):
+def test_run_pip_upgrade_uses_current_interpreter(staged_ui, monkeypatch, hidden_flags):
     calls = []
     monkeypatch.setattr(self_update, "hidden_subprocess_kwargs", lambda: hidden_flags)
     # A coarse clock can return the same tick before pip starts.
@@ -1209,14 +651,16 @@ def test_run_pip_upgrade_uses_current_interpreter(monkeypatch, hidden_flags):
 
     monkeypatch.setattr(self_update.subprocess, "run", fake_run)
 
-    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0")
+    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0", install_root=staged_ui)
 
     assert calls[0][0] == [
         sys.executable,
         "-m",
         "pip",
         "install",
-        "--upgrade",
+        "--target",
+        str(staged_ui),
+        "--ignore-installed",
         "--no-input",
         "--disable-pip-version-check",
         "pyruns>=0.4.0",
@@ -1225,7 +669,7 @@ def test_run_pip_upgrade_uses_current_interpreter(monkeypatch, hidden_flags):
     assert calls[0][1]["timeout"] == self_update.PIP_UPGRADE_TIMEOUT_SECONDS
     assert {key: value for key, value in calls[0][1].items() if key not in {"stderr", "timeout"}} == {
         "check": False,
-        "env": None,
+        "env": {**os.environ, "PIP_USER": "0"},
         **hidden_flags,
     }
     assert result == {
@@ -1237,7 +681,7 @@ def test_run_pip_upgrade_uses_current_interpreter(monkeypatch, hidden_flags):
 
 
 @pytest.mark.parametrize("installed_version", ["0.3.0", "0.3.1"])
-def test_run_pip_upgrade_requires_confirmed_target(monkeypatch, installed_version):
+def test_run_pip_upgrade_requires_confirmed_target(staged_ui, monkeypatch, installed_version):
     def fake_run(command, **_kwargs):
         if "pip" in command:
             return SimpleNamespace(returncode=0, stdout="")
@@ -1245,7 +689,7 @@ def test_run_pip_upgrade_requires_confirmed_target(monkeypatch, installed_versio
 
     monkeypatch.setattr(self_update.subprocess, "run", fake_run)
 
-    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0")
+    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0", install_root=staged_ui)
 
     assert result == {
         "ok": False,
@@ -1255,7 +699,7 @@ def test_run_pip_upgrade_requires_confirmed_target(monkeypatch, installed_versio
     }
 
 
-def test_run_pip_upgrade_failure_keeps_relaunch_result(monkeypatch):
+def test_run_pip_upgrade_failure_keeps_relaunch_result(tmp_path, monkeypatch):
     def fake_run(command, **_kwargs):
         if "pip" in command:
             raise OSError("offline")
@@ -1263,7 +707,7 @@ def test_run_pip_upgrade_failure_keeps_relaunch_result(monkeypatch):
 
     monkeypatch.setattr(self_update.subprocess, "run", fake_run)
 
-    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0")
+    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0", install_root=tmp_path)
 
     assert result == {
         "ok": False,
@@ -1274,7 +718,7 @@ def test_run_pip_upgrade_failure_keeps_relaunch_result(monkeypatch):
     }
 
 
-def test_run_pip_upgrade_timeout_keeps_relaunch_result(monkeypatch):
+def test_run_pip_upgrade_timeout_keeps_relaunch_result(tmp_path, monkeypatch):
     def fake_run(command, **_kwargs):
         if "pip" in command:
             raise subprocess.TimeoutExpired(command, self_update.PIP_UPGRADE_TIMEOUT_SECONDS)
@@ -1282,7 +726,7 @@ def test_run_pip_upgrade_timeout_keeps_relaunch_result(monkeypatch):
 
     monkeypatch.setattr(self_update.subprocess, "run", fake_run)
 
-    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0")
+    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0", install_root=tmp_path)
 
     assert result == {
         "ok": False,
@@ -1293,7 +737,7 @@ def test_run_pip_upgrade_timeout_keeps_relaunch_result(monkeypatch):
     }
 
 
-def test_pip_failure_details_survive_restart_result(monkeypatch):
+def test_pip_failure_details_survive_restart_result(tmp_path, monkeypatch):
     detail = "ERROR: No matching distribution found for pyruns==0.4.0"
 
     def fake_run(command, **kwargs):
@@ -1304,7 +748,7 @@ def test_pip_failure_details_survive_restart_result(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="0.3.0\n")
 
     monkeypatch.setattr(self_update.subprocess, "run", fake_run)
-    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0")
+    result = self_update.run_pip_upgrade("0.3.0", target_version="0.4.0", install_root=tmp_path)
     assert result["ok"] is False and result["installed_version"] == "0.3.0"
     assert len(result["error"]) <= 1024
     assert "Could not fetch the Pyruns 0.4.0 wheel from PyPI" in result["error"]
@@ -1367,22 +811,6 @@ def test_dependency_or_different_requirement_failure_keeps_configured_sources(tm
     monkeypatch.setattr(self_update.subprocess, "run", pip)
     result = self_update.run_pip_upgrade("0.3.22", target_version="0.3.22.1", install_root=tmp_path)
     assert not result["ok"] and result["error"].endswith(missing)
-
-
-def test_waiter_preserves_coordination_failure_details(tmp_path):
-    detail = "Timed out waiting for ui@worker pid=42 phase=draining"
-    result = {
-        "ok": False, "previous_version": "0.3.0", "installed_version": "0.3.0",
-        "exit_code": 1,
-    }
-    store = _publish_update_request(
-        tmp_path / "coordination", "a" * 32, "b" * 32,
-        stage="completed", result=result, error=detail,
-    )
-    assert self_update.wait_for_coordinated_update(
-        state_dir=store.state_dir, request_id="b" * 32,
-        instance_id="c" * 32, previous_version="0.3.0",
-    ) == {**result, "error": detail}
 
 
 def test_process_replacements_keep_token_out_of_command_line(monkeypatch):
@@ -1498,7 +926,7 @@ def test_restart_launches_replacement_while_disk_io_is_stuck(tmp_path, thread_na
         stuck.join(2)
 
 
-def test_windows_update_processes_hide_console_windows(monkeypatch):
+def test_windows_update_processes_hide_console_windows(staged_ui, monkeypatch):
     hidden_flags = {"creationflags": 0x08000000}
     monkeypatch.setattr(self_update, "hidden_subprocess_kwargs", lambda: hidden_flags)
     monkeypatch.setattr(self_update, "_WINDOWS_PROCESS_REPLACEMENT", True)
@@ -1526,7 +954,7 @@ def test_windows_update_processes_hide_console_windows(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="0.4.0\n")
 
     monkeypatch.setattr(self_update.subprocess, "run", fake_run)
-    assert self_update.run_pip_upgrade("0.3.0", target_version="0.4.0")["ok"] is True
+    assert self_update.run_pip_upgrade("0.3.0", target_version="0.4.0", install_root=staged_ui)["ok"] is True
     assert len(run_calls) == 2
     assert all(
         call_kwargs["creationflags"] == hidden_flags["creationflags"]
@@ -1572,130 +1000,31 @@ def test_updater_main_removes_token_before_pip_and_relaunches(monkeypatch):
     assert observed["relaunch"]["token"] == "private-token"
 
 
-def test_restart_only_main_relaunches_without_running_pip(monkeypatch):
-    observed = {}
-    monkeypatch.setenv(self_update.UI_TOKEN_ENV, "private-token")
-
-    def unexpected_upgrade(*_args, **_kwargs):
-        raise AssertionError("a restart-only request must not run pip")
-
-    monkeypatch.setattr(self_update, "run_pip_upgrade", unexpected_upgrade)
-    monkeypatch.setattr(
-        self_update,
-        "relaunch_ui",
-        lambda **kwargs: observed.setdefault("relaunch", kwargs),
-    )
-
-    assert self_update.main(
-        [
-            "--port",
-            "8123",
-            "--previous-version",
-            "0.3.0",
-            "--restart-only",
-            "--installed-version",
-            "0.4.0",
-        ]
-    ) == 1
-    assert observed["relaunch"] == {
-        "port": 8123,
-        "token": "private-token",
-        "result": {
-            "ok": True,
-            "previous_version": "0.3.0",
-            "installed_version": "0.4.0",
-            "exit_code": 0,
-        },
-    }
+@pytest.mark.parametrize("removed", ["--wait", "--request-id", "--instance-id", "--state-dir", "--restart-only", "--installed-version"])
+def test_retired_updater_flags_cannot_trigger_an_install(monkeypatch, removed):
+    monkeypatch.setattr(self_update, "run_isolated_update", lambda *_a, **_kw: pytest.fail("unexpected install"))
+    args = ["--port", "8123", "--previous-version", "0.3.0", removed]
+    if removed not in {"--wait", "--restart-only"}:
+        args.append("ignored")
+    with pytest.raises(SystemExit) as error:
+        self_update.main(args)
+    assert error.value.code == 2
 
 
-def test_waiter_main_uses_shared_result_without_running_upgrade(monkeypatch):
-    observed = {}
-    result = {
-        "ok": True,
-        "previous_version": "0.3.0",
-        "installed_version": "0.4.0",
-        "exit_code": 0,
-    }
-    monkeypatch.setenv(self_update.UI_TOKEN_ENV, "private-token")
+def test_updater_recovers_from_failed_staging(monkeypatch):
+    results = []
+    monkeypatch.setattr(self_update, "selected_release", lambda fallback: (fallback, None))
 
-    def fake_wait(**kwargs):
-        observed["wait"] = kwargs
-        return dict(result)
+    def fail():
+        raise OSError("read-only installation")
 
-    def unexpected_call(*_args, **_kwargs):
-        raise AssertionError("a follower must not run the shared upgrade")
-
-    monkeypatch.setattr(self_update, "wait_for_coordinated_update", fake_wait)
-    monkeypatch.setattr(self_update, "run_pip_upgrade", unexpected_call)
-    monkeypatch.setattr(
-        self_update,
-        "relaunch_ui",
-        lambda **kwargs: observed.setdefault("relaunch", kwargs),
-    )
-
-    assert self_update.main(
-        [
-            "--wait",
-            "--port",
-            "8123",
-            "--previous-version",
-            "0.3.0",
-            "--request-id",
-            "request-id",
-            "--instance-id",
-            "instance-id",
-            "--state-dir",
-            "state-dir",
-            "--target-version",
-            "0.4.0",
-        ]
-    ) == 1
-    assert observed["wait"] == {
-        "state_dir": "state-dir",
-        "request_id": "request-id",
-        "instance_id": "instance-id",
-        "previous_version": "0.3.0",
-        "target_version": "0.4.0",
-    }
-    assert observed["relaunch"] == {
-        "port": 8123,
-        "token": "private-token",
-        "result": result,
-    }
-
-
-def test_incomplete_waiter_arguments_never_run_upgrade(monkeypatch):
-    observed = {}
-    monkeypatch.setenv(self_update.UI_TOKEN_ENV, "private-token")
-    monkeypatch.setattr(self_update, "_query_installed_version", lambda _fallback: "0.3.0")
-
-    def unexpected_upgrade(*_args, **_kwargs):
-        raise AssertionError("an incomplete waiter must not run pip")
-
-    monkeypatch.setattr(self_update, "run_pip_upgrade", unexpected_upgrade)
-    monkeypatch.setattr(
-        self_update,
-        "relaunch_ui",
-        lambda **kwargs: observed.setdefault("relaunch", kwargs),
-    )
-
-    assert self_update.main(
-        [
-            "--wait",
-            "--port",
-            "8123",
-            "--previous-version",
-            "0.3.0",
-        ]
-    ) == 1
-    assert observed["relaunch"]["result"] == {
-        "ok": False,
-        "previous_version": "0.3.0",
-        "installed_version": "0.3.0",
-        "exit_code": 1,
-        "error": "A shared update waiter requires request, instance, and state identifiers.",
-    }
+    monkeypatch.setattr(self_update, "create_release_directory", fail)
+    monkeypatch.setattr(self_update, "relaunch_ui", lambda **kwargs: results.append(kwargs["result"]))
+    self_update.main(["--port", "8123", "--previous-version", "0.3.0", "--target-version", "0.4.0"])
+    [result] = results
+    assert not result["ok"]
+    assert result["installed_version"] == "0.3.0"
+    assert "read-only installation" in result["error"]
 
 
 def test_read_update_result_rejects_invalid_payload(monkeypatch):

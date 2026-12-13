@@ -142,11 +142,9 @@ class GpuSchedulerConfig:
         return cls(
             enabled=_coerce_bool(settings.get("gpu_scheduler_enabled", False), False),
             task_mode=task_mode,
-            selection_mode=_coerce_selection_mode(settings.get("gpu_scheduler_selection_mode", GPU_SELECTION_AUTO)),
+            selection_mode=settings.get("gpu_scheduler_selection_mode", GPU_SELECTION_AUTO),
             gpus_per_task=max(1, _coerce_int(settings.get("gpu_scheduler_gpus_per_task"), 1)),
             device_ids=_coerce_device_ids(settings.get("gpu_scheduler_device_ids", [])),
-            # Admission uses concrete free GiB, not the retired memory-percent limit.
-            memory_used_pct=100.0,
             min_free_memory_gb=max(
                 0.0,
                 _coerce_float(
@@ -154,14 +152,9 @@ class GpuSchedulerConfig:
                     DEFAULT_GPU_MIN_FREE_MEMORY_GB,
                 ),
             ),
-            compute_used_pct=(
-                100.0 - _coerce_pct(settings.get("gpu_scheduler_min_idle_pct"), 70.0)
-                if "gpu_scheduler_min_idle_pct" in settings
-                else _coerce_pct(settings.get("gpu_scheduler_compute_used_pct"), 30.0)
-            ),
+            compute_used_pct=100.0 - _coerce_pct(settings.get("gpu_scheduler_min_idle_pct"), 70.0),
             stable_seconds=max(0.0, _coerce_float(settings.get("gpu_scheduler_stable_seconds"), 15.0)),
             max_wait_seconds=max(0.0, _coerce_float(settings.get("gpu_scheduler_max_wait_seconds"), 172800.0)),
-            max_tasks_per_gpu=1,
             respect_cuda_visible_devices=_coerce_bool(settings.get("gpu_scheduler_respect_cuda_visible_devices", True), True),
             require_same_gpu_model=_coerce_bool(settings.get("gpu_scheduler_require_same_gpu_model", False), False),
         )
@@ -747,9 +740,7 @@ def _coerce_pct(value: Any, default: float) -> float:
 
 def _coerce_selection_mode(value: Any) -> str:
     text = str(value or GPU_SELECTION_AUTO).strip().lower()
-    if text in {GPU_SELECTION_SPECIFIED, "fixed", "manual"}:
-        return GPU_SELECTION_SPECIFIED
-    return GPU_SELECTION_AUTO
+    return GPU_SELECTION_SPECIFIED if text == GPU_SELECTION_SPECIFIED else GPU_SELECTION_AUTO
 
 
 def _coerce_device_ids(value: Any) -> List[int]:

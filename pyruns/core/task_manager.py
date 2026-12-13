@@ -2243,8 +2243,6 @@ class TaskManager:
             "_gpu_assignment",
             "gpu_wait",
             "queued_at",
-            "_gpu_wait_started_at",
-            "_gpu_wait_logged_for",
             "_gpu_last_wait_log_at",
             "_gpu_wait_refresh_width",
             "_gpu_wait_persisted_signature",
@@ -5431,25 +5429,14 @@ class TaskManager:
                 current["_gpu_wait_persisted_signature"] = signature
         return True
 
+    @staticmethod
     def _ensure_gpu_wait_state(
-        self,
         task: Dict[str, Any],
         run_index: int,
         config: GpuSchedulerConfig,
         *,
         now: float,
     ) -> Dict[str, Any]:
-        legacy_started = task.get("_gpu_wait_started_at")
-        legacy_wall_started = 0.0
-        legacy_elapsed = -1.0
-        if legacy_started is not None:
-            try:
-                legacy_elapsed = self.gpu_scheduler.clock() - float(legacy_started)
-            except (TypeError, ValueError):
-                pass
-        if legacy_elapsed >= 0:
-            legacy_wall_started = max(0.0, now - legacy_elapsed)
-
         current = task.get("gpu_wait")
         try:
             current_run_index = int(current.get("run_index", 0) or 0) if isinstance(current, dict) else 0
@@ -5472,14 +5459,8 @@ class TaskManager:
                     current["remaining_seconds"] = None
                     task["queued_at"] = started_at
                     return current
-                if legacy_wall_started > 0 and legacy_wall_started < started_at:
-                    started_at = legacy_wall_started
-                    current["started_at"] = started_at
-                    current["deadline_at"] = started_at + max_wait
-                    deadline_at = float(current["deadline_at"])
                 if deadline_at <= 0:
-                    deadline_at = started_at + max_wait
-                    current["deadline_at"] = deadline_at
+                    current["deadline_at"] = started_at + max_wait
                 task["queued_at"] = started_at
                 return current
 
@@ -5487,11 +5468,7 @@ class TaskManager:
             queued_at = float(task.get("queued_at", 0.0) or 0.0)
         except (TypeError, ValueError):
             queued_at = 0.0
-        state = self._new_gpu_wait_state(
-            run_index,
-            config,
-            started_at=(legacy_wall_started or queued_at or now),
-        )
+        state = TaskManager._new_gpu_wait_state(run_index, config, started_at=queued_at or now)
         task["gpu_wait"] = state
         task["queued_at"] = state["started_at"]
         return state
@@ -5864,7 +5841,6 @@ class TaskManager:
         run_index: int,
         config: GpuSchedulerConfig,
     ) -> None:
-        task["_gpu_wait_logged_for"] = run_index
         # Show the first sampled decision immediately, then keep periodic updates bounded.
         task["_gpu_last_wait_log_at"] = 0.0
         timeout = self._format_duration(config.max_wait_seconds) if config.max_wait_seconds else "unlimited"

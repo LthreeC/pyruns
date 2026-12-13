@@ -31,69 +31,32 @@ from pyruns.launcher import bootstrap_shell_workspace, bootstrap_workspace
 from pyruns.core.task_generator import TaskGenerator
 from pyruns.utils.runner_device import local_runner_device
 from pyruns.utils.info_io import ensure_run_slot, load_task_info, save_task_info, update_task_info
-from pyruns.update_coordination import (
-    UPDATE_STATE_DIR_ENV,
-    CoordinationStore,
-    process_record,
-)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _publish_active_update_request(state_dir: Path, owner_char: str, request_char: str) -> None:
-    store = CoordinationStore(state_dir)
-    owner_id = owner_char * 32
-    request = process_record(record_id=owner_id, kind="ui-update")
-    request.update(
-        {
-            "request_id": request_char * 32,
-            "owner_instance_id": owner_id,
-            "stage": "updating",
-            "previous_version": "0.3.0",
-        }
-    )
-    store.ensure()
-    Path(store.request_path).write_text(json.dumps(request), encoding="utf-8")
-
-
-def test_cli_submission_guard_rejects_before_command_body_during_update(tmp_path, monkeypatch):
-    from pyruns.cli import commands
-
-    state_dir = tmp_path / "update-state"
-    monkeypatch.setenv(UPDATE_STATE_DIR_ENV, str(state_dir))
-    _publish_active_update_request(state_dir, "a", "b")
-
-    entered = False
-    with pytest.raises(commands.CliError, match="new tasks are disabled"):
-        with commands._task_submission_guard():
-            entered = True
-
-    assert entered is False
-
-
-def test_cli_add_is_blocked_before_task_creation_during_update(tmp_path, monkeypatch):
-    from pyruns.cli import commands
-
-    state_dir = tmp_path / "update-state"
-    monkeypatch.setenv(UPDATE_STATE_DIR_ENV, str(state_dir))
-    _publish_active_update_request(state_dir, "c", "d")
-
-    created = False
-
-    def unexpected_create(*_args, **_kwargs):
-        nonlocal created
-        created = True
-        raise AssertionError("task creation must be gated")
-
-    monkeypatch.setattr(commands, "_create_tasks", unexpected_create)
-    context = SimpleNamespace(json_output=False, directory=str(tmp_path), program="pyr")
-    args = SimpleNamespace(config="config.yaml", name=None)
-
-    with pytest.raises(commands.CliError, match="new tasks are disabled"):
-        commands.cmd_add(context, args, SimpleNamespace(), str(tmp_path))
-
-    assert created is False
+def test_cli_and_runner_ignore_retired_installation_state(tmp_path):
+    workspace = Path(bootstrap_shell_workspace(str(tmp_path / "_pyruns_")))
+    old_state = tmp_path / ".pyruns-update"
+    old_state.mkdir()
+    request = old_state / "request.json"
+    request.write_text("{broken", encoding="ascii")
+    env = {**_source_env(), "PYRUNS_UPDATE_STATE_DIR": str(old_state)}
+    command = _render_argument_command([sys.executable, "-c", "print('finished')"], str(workspace))
+    for args in (["exec", "-n", "probe", "-c", command], ["-w", "shell", "run", "probe"]):
+        completed = subprocess.run(
+            _source_cli_command(*args), cwd=tmp_path, env=env,
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    task = workspace / TASKS_DIR / "probe"
+    assert load_task_info(str(task))["status"] == "completed"
+    for index in (1, 2):
+        assert "finished" in (task / "run_logs" / f"run{index}.log").read_text(encoding="utf-8")
+    assert list(old_state.iterdir()) == [request]
+    assert request.read_text(encoding="ascii") == "{broken"
 
 
 def _source_cli_command(*args: str) -> list[str]:

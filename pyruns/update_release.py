@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ from packaging.version import InvalidVersion, Version
 
 
 _RELEASES_DIR = ".pyruns-releases"
+_MAX_MARKER_BYTES = 64 * 1024
 _RELEASE_NAME = re.compile(r"release-[a-z0-9_]{8,32}")
 _RUNTIME_TAG = f"{sys.implementation.cache_tag}-{sysconfig.get_platform()}"
 _PUBLISHED_PREFIX = f"published-{_RUNTIME_TAG}-"
@@ -52,8 +54,18 @@ def _releases_root() -> Path:
     return installation_root() / _RELEASES_DIR
 
 
-def _release_marker() -> str:
-    return str(_releases_root() / f"active-{_RUNTIME_TAG}.json")
+def _installed_release_marker(path: str) -> tuple[Version, str] | None:
+    """Keep an already installed release selectable across a launcher upgrade."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_MAX_MARKER_BYTES + 1)
+        if len(raw) <= _MAX_MARKER_BYTES:
+            record = json.loads(raw)
+            if isinstance(record, dict) and _RELEASE_NAME.fullmatch(record.get("directory", "")):
+                return Version(record["version"]), record["directory"]
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return None
 
 
 def _distribution_version(root: Path) -> str:
@@ -82,8 +94,6 @@ def _verified_release(name: str, expected_version: Version) -> Path | None:
 
 def selected_release(fallback: str) -> tuple[str, Path | None]:
     """Read the version for new app processes, including later manual pip installs."""
-    from pyruns.update_coordination import _bounded_json
-
     installed = _distribution_version(installation_root())
     running_release = current_release_root()
     running_version = _distribution_version(running_release) if running_release is not None else ""
@@ -97,15 +107,12 @@ def selected_release(fallback: str) -> tuple[str, Path | None]:
                 version = _published_version(entry.name)
                 if version is not None:
                     candidates.append((version, entry.name))
+                elif entry.name == f"active-{_RUNTIME_TAG}.json" and entry.is_file(follow_symlinks=False):
+                    candidate = _installed_release_marker(entry.path)
+                    if candidate is not None:
+                        candidates.append(candidate)
     except OSError:
         pass
-    record = _bounded_json(_release_marker())
-    if record and isinstance(record.get("directory"), str) and isinstance(record.get("version"), str):
-        try:
-            if _RELEASE_NAME.fullmatch(record["directory"]):
-                candidates.append((Version(record["version"]), record["directory"]))
-        except InvalidVersion:
-            pass
     for version, name in sorted(candidates, reverse=True):
         if installed and version <= Version(installed):
             break

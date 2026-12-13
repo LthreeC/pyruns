@@ -38,30 +38,23 @@ def test_session_recovery_does_not_cross_workspace_scopes(tmp_path):
     assert not second.accepts("first")
 
 
-def test_session_recovery_migrates_an_old_token_without_a_time_limit(tmp_path):
+def test_session_recovery_only_reuses_the_current_cookie_without_rewriting_state(tmp_path, monkeypatch):
     path = tmp_path / "session.json"
-    old_token = "old-browser-token"
-    path.write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "scope": session_recovery._scope_digest("workspace"),
-                "active": session_recovery._token_digest(old_token),
-                "updated_at": 1.0,
-            }
-        ),
-        encoding="ascii",
-    )
+    previous = SessionRecovery(str(path), scope="workspace", token="first")
+    payload = json.loads(path.read_text(encoding="ascii"))
+    assert set(payload) == {"schema", "scope", "session_token"}
+    payload["legacy_digests"] = [session_recovery._digest("retired")]
+    path.write_text(json.dumps(payload), encoding="ascii")
+    monkeypatch.setattr(session_recovery, "_atomic_write", lambda *_: pytest.fail("unnecessary rewrite"))
 
-    recovery = SessionRecovery(str(path), scope="workspace", token="current")
     restarted = SessionRecovery(str(path), scope="workspace", token="next")
+    assert restarted.accepts(previous.cookie_token)
+    assert restarted.accepts("next")
+    assert not restarted.accepts("first")
+    assert not restarted.accepts("retired")
 
-    assert recovery.accepts(old_token)
-    assert restarted.accepts(old_token)
-    assert restarted.cookie_token == recovery.cookie_token
 
-
-def test_default_session_state_path_migrates_the_legacy_temp_record(monkeypatch, tmp_path):
+def test_default_session_state_path_ignores_the_old_temp_record(monkeypatch, tmp_path):
     home = tmp_path / "home"
     temp_root = tmp_path / "temp"
     monkeypatch.setattr(session_recovery.Path, "home", classmethod(lambda _cls: home))
@@ -77,18 +70,13 @@ def test_default_session_state_path_migrates_the_legacy_temp_record(monkeypatch,
     legacy = temp_root / "pyruns-session" / target.name
     legacy_session = SessionRecovery(str(legacy), scope="scope", token="bootstrap")
 
-    migrated = Path(
-        session_recovery.default_session_state_path(
-            port=8123,
-            workspace=str(tmp_path / "workspace"),
-        )
-    )
-    restored = SessionRecovery(str(migrated), scope="scope", token="next")
-
-    assert migrated == target
-    assert migrated.is_file()
-    assert migrated.parent == home / ".pyruns" / "sessions"
-    assert restored.cookie_token == legacy_session.cookie_token
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: pytest.fail("unnecessary temp lookup"))
+    assert session_recovery.default_session_state_path(port=8123, workspace=str(tmp_path / "workspace")) == str(target)
+    assert target.parent == home / ".pyruns" / "sessions"
+    assert not target.exists()
+    restored = SessionRecovery(str(target), scope="scope", token="next")
+    assert not restored.accepts(legacy_session.cookie_token)
+    assert legacy.is_file()
 
 
 def test_default_session_state_path_honors_an_isolated_state_directory(monkeypatch, tmp_path):
@@ -128,7 +116,7 @@ def test_session_recovery_ignores_an_invalid_state_path(tmp_path):
     assert recovery.accepts("token") is False
 
 
-@pytest.mark.parametrize("schema", [[], {}, True, 1.0, 2.0, "2", None, 99])
+@pytest.mark.parametrize("schema", [[], {}, True, 1, 1.0, 2.0, "2", None, 99])
 def test_session_recovery_replaces_an_invalid_schema_without_accepting_old_tokens(tmp_path, schema):
     path = tmp_path / "session.json"
     old_cookie = "old-browser-cookie-that-must-not-be-reused"
@@ -137,10 +125,10 @@ def test_session_recovery_replaces_an_invalid_schema_without_accepting_old_token
         json.dumps(
             {
                 "schema": schema,
-                "scope": session_recovery._scope_digest("workspace"),
-                "active": session_recovery._token_digest(old_token),
+                "scope": session_recovery._digest("workspace"),
+                "active": session_recovery._digest(old_token),
                 "session_token": old_cookie,
-                "legacy_digests": [session_recovery._token_digest(old_token)],
+                "legacy_digests": [session_recovery._digest(old_token)],
             }
         ),
         encoding="ascii",

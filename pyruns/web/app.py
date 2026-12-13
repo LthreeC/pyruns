@@ -73,7 +73,6 @@ from pyruns.web.self_update import (
     check_latest_version,
     read_update_result,
     replace_process_with_updater,
-    replace_process_with_waiter,
     restart_ui_after_handoff,
 )
 from pyruns.web.session_recovery import (
@@ -724,13 +723,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         if update_coordinator is not None:
-            update_coordinator.attach(application.state.runtime, background=True)
+            update_coordinator.attach(application.state.runtime)
         try:
             yield
         finally:
             if update_coordinator is not None:
                 # The join is bounded and must run even if disk reads fill the worker pool.
-                update_coordinator.quiesce()
+                update_coordinator.close()
 
     app = FastAPI(title="Pyruns API", version=__version__, lifespan=lifespan)
     monitor_log_positions = _MonitorLogPositions()
@@ -915,9 +914,9 @@ def create_app(
     def get_runtime() -> PyrunsRuntime:
         return app.state.runtime
 
-    def task_start_guard(*, create_only: bool = False):
+    def task_start_guard():
         coordinator = app.state.update_coordinator
-        return coordinator.task_start_guard(create_only=create_only) if coordinator is not None else nullcontext()
+        return coordinator.task_start_guard() if coordinator is not None else nullcontext()
 
     def require_item_limit(items: list[Any], *, label: str) -> None:
         if len(items) > MAX_TASK_BATCH_ITEMS:
@@ -1045,7 +1044,7 @@ def create_app(
     @app.post("/api/generator/create")
     def create_tasks_from_generator(payload: GeneratorCreateRequest) -> dict[str, Any]:
         try:
-            with task_start_guard(create_only=True):
+            with task_start_guard():
                 return get_runtime().create_tasks_from_template(
                     name_prefix=payload.name_prefix,
                     mode=payload.mode,
@@ -1304,6 +1303,29 @@ def create_app(
         if task is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_name}' not found")
         return task
+
+    @app.get("/api/tasks/{task_name}/runs/{run_index}/tracks")
+    async def get_run_tracks(
+        task_name: str,
+        run_index: Annotated[int, PathParam(ge=1, le=MAX_RUN_HISTORY_SLOTS)],
+        cursor: Annotated[str, Query(max_length=96)] = "",
+    ) -> JSONResponse:
+        import sqlite3
+
+        runtime = get_runtime()
+
+        def read_page() -> JSONResponse:
+            # Encoding a page of scalars should not stall the log websocket.
+            return JSONResponse(runtime.get_run_tracks(task_name, run_index, cursor))
+
+        try:
+            return await read_workspace(read_page)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(404, "Task or run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, "Track storage is temporarily unavailable") from exc
 
     @app.get("/api/tasks/{task_name}/runs/{run_index}/input")
     def get_run_input(task_name: str, run_index: Annotated[int, PathParam(ge=1, le=MAX_RUN_HISTORY_SLOTS)]) -> dict[str, Any]:
@@ -2489,7 +2511,6 @@ def main(
     token = str(access_token or secrets.token_urlsafe(32))
     update_coordinator = None if reload else UiUpdateCoordinator(
         _request_server_shutdown,
-        shared=True,
         current_version=__version__,
     )
     previous_token = os.environ.get(_UI_TOKEN_ENV) if reload else None
@@ -2501,7 +2522,6 @@ def main(
         # receive the token out of process. Normal single-process startup passes
         # it directly and must not expose it through the server environment.
         os.environ[_UI_TOKEN_ENV] = token
-    server_returned = False
     resolved_session_state_path = str(session_state_path or "")
     resolved_session_scope = str(session_scope_value or "")
     try:
@@ -2587,10 +2607,9 @@ def main(
             log_level="warning",
             timeout_graceful_shutdown=10,
         )
-        server_returned = True
     finally:
         if update_coordinator is not None:
-            update_coordinator.quiesce()
+            update_coordinator.close()
         if reload:
             if previous_token is None:
                 os.environ.pop(_UI_TOKEN_ENV, None)
@@ -2609,15 +2628,8 @@ def main(
             else:
                 os.environ[_UI_SESSION_SCOPE_ENV] = previous_session_scope
         shutdown = getattr(runtime, "shutdown", None)
-        try:
-            if callable(shutdown):
-                shutdown()
-        except BaseException:
-            if update_coordinator is not None:
-                update_coordinator.close()
-            raise
-        if not server_returned and update_coordinator is not None:
-            update_coordinator.close()
+        if callable(shutdown):
+            shutdown()
     if update_coordinator is not None and update_coordinator.requested:
         inherited_session_state = os.environ.get(_UI_SESSION_STATE_ENV)
         inherited_session_scope = os.environ.get(_UI_SESSION_SCOPE_ENV)
@@ -2634,31 +2646,13 @@ def main(
                     port=int(port),
                     token=token,
                     previous_version=__version__,
-                    request_id=str(handoff["request_id"]),
-                    instance_id=str(handoff["instance_id"]),
-                    state_dir=str(handoff["state_dir"]),
                     installed_version=str(handoff["target_version"]),
                 )
-            elif handoff["role"] == "owner":
+            else:
                 replace_process_with_updater(
                     port=int(port),
                     token=token,
                     previous_version=__version__,
-                    request_id=str(handoff["request_id"]),
-                    instance_id=str(handoff["instance_id"]),
-                    state_dir=str(handoff["state_dir"]),
-                    restart_only=False,
-                    installed_version="",
-                    target_version=str(handoff["target_version"]),
-                )
-            else:
-                replace_process_with_waiter(
-                    port=int(port),
-                    token=token,
-                    previous_version=__version__,
-                    request_id=str(handoff["request_id"]),
-                    instance_id=str(handoff["instance_id"]),
-                    state_dir=str(handoff["state_dir"]),
                     target_version=str(handoff["target_version"]),
                 )
         finally:
@@ -2670,11 +2664,6 @@ def main(
                 os.environ.pop(_UI_SESSION_SCOPE_ENV, None)
             else:
                 os.environ[_UI_SESSION_SCOPE_ENV] = inherited_session_scope
-            # Process replacement stays here while active. Reaching this path
-            # means handoff ended or was replaced by a test double.
-            update_coordinator.close()
-    elif update_coordinator is not None:
-        update_coordinator.close()
 
 
 def _parse_main_options(args: list[str]) -> tuple[int | None, bool | None]:

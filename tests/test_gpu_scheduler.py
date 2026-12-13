@@ -790,7 +790,7 @@ def test_gpu_scheduler_config_normalizes_setting_variants():
     check(
         {
             "gpu_scheduler_memory_used_pct": 250,
-            "gpu_scheduler_compute_used_pct": -5,
+            "gpu_scheduler_min_idle_pct": 105,
         },
         memory_used_pct=100.0,
         compute_used_pct=0.0,
@@ -798,7 +798,7 @@ def test_gpu_scheduler_config_normalizes_setting_variants():
     check(
         {
             "gpu_scheduler_enabled": "maybe",
-            "gpu_scheduler_selection_mode": "manual",
+            "gpu_scheduler_selection_mode": "specified",
             "gpu_scheduler_device_ids": ["0", "0", "x", 2],
             "gpu_scheduler_gpus_per_task": "bad",
             "gpu_scheduler_min_free_memory_gb": -4,
@@ -826,7 +826,7 @@ def test_gpu_scheduler_config_normalizes_setting_variants():
             "gpu_scheduler_gpus_per_task": "Infinity",
             "gpu_scheduler_memory_used_pct": "NaN",
             "gpu_scheduler_min_free_memory_gb": "Infinity",
-            "gpu_scheduler_compute_used_pct": "-Infinity",
+            "gpu_scheduler_min_idle_pct": "-Infinity",
             "gpu_scheduler_stable_seconds": "Infinity",
             "gpu_scheduler_max_wait_seconds": "NaN",
             "gpu_scheduler_max_tasks_per_gpu": "Infinity",

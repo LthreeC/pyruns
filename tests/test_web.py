@@ -219,9 +219,9 @@ def test_blocked_update_check_does_not_block_manual_restart(monkeypatch):
 
     def blocked_version(fallback):
         assert release.wait(5)
-        return fallback
+        return fallback, None
 
-    monkeypatch.setattr(coordinator, "_installed_version", blocked_version)
+    monkeypatch.setattr(self_update, "selected_release", blocked_version)
     monkeypatch.setattr(self_update, "SHARED_UPGRADE_PROBE_TIMEOUT_SECONDS", 0.1)
     client = TestClient(create_app(runtime, update_coordinator=coordinator))
     try:
@@ -275,7 +275,8 @@ def test_system_restart_is_available_with_or_without_new_files(monkeypatch, inst
         lambda: shutdowns.append("shutdown"),
         current_version="0.3.0",
     )
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: installed)
+    monkeypatch.setattr("pyruns.web.self_update.selected_release", lambda _fallback: (installed, None))
+    coordinator.refresh_installed_version()
     client = TestClient(create_app(runtime, update_coordinator=coordinator))
 
     info = client.get("/api/system/info")
@@ -304,13 +305,11 @@ def test_system_update_check_offers_visible_shared_release_without_pypi(tmp_path
 
     runtime = _RouteRuntime({"active_task_count": 0})
     coordinator = UiUpdateCoordinator(
-        lambda: None, current_version=__version__, shared=True,
-        state_dir=str(tmp_path / "coordination"),
+        lambda: None, current_version=__version__,
     )
-    monkeypatch.setattr(coordinator, "_start_monitor", lambda: None)
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: "1.0.0")
+    monkeypatch.setattr(coordinator, "_start_retry_monitor", lambda: None)
+    monkeypatch.setattr("pyruns.web.self_update.selected_release", lambda _fallback: ("1.0.0", None))
     monkeypatch.setattr("pyruns.web.app.check_latest_version", lambda _version: pytest.fail("PyPI is unnecessary"))
-    coordinator.attach(runtime)
     client = TestClient(create_app(runtime, update_coordinator=coordinator))
     try:
         assert client.get("/api/system/update/check").json() == {
@@ -319,7 +318,7 @@ def test_system_update_check_offers_visible_shared_release_without_pypi(tmp_path
         response = client.post("/api/system/update", json={"target_version": "1.0.0"})
         assert response.status_code == 202
         assert response.json()["operation"] == "restart"
-        assert coordinator.handoff()["request_id"] == ""
+        assert set(coordinator.handoff()) == {"operation", "target_version"}
     finally:
         coordinator.close()
 
@@ -330,10 +329,8 @@ def test_explicit_update_runs_without_shared_writer(tmp_path, monkeypatch, targe
 
     shutdowns = []
     coordinator = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append(True), current_version=__version__, shared=True,
-        state_dir=str(tmp_path / "coordination"),
+        lambda: shutdowns.append(True), current_version=__version__,
     )
-    coordinator._coordination_error = "Shared update writer unavailable."
     monkeypatch.setattr(self_update, "selected_release", lambda _: ("1.0.0", tmp_path / "release"))
     client = TestClient(create_app(_RouteRuntime({"active_task_count": 0}), update_coordinator=coordinator))
 
@@ -341,7 +338,7 @@ def test_explicit_update_runs_without_shared_writer(tmp_path, monkeypatch, targe
     assert response.status_code == 202
     assert response.json()["operation"] == operation
     assert shutdowns == [True]
-    assert coordinator.handoff()["request_id"] == ""
+    assert set(coordinator.handoff()) == {"operation", "target_version"}
 
 
 def test_system_update_gates_generator_task_creation():
@@ -370,7 +367,7 @@ def test_system_update_refuses_active_tasks_then_accepts_idle_retry(monkeypatch,
     coordinator = UiUpdateCoordinator(
         lambda: shutdowns.append("shutdown"), current_version="0.3.0"
     )
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: "0.4.0")
+    monkeypatch.setattr("pyruns.web.self_update.selected_release", lambda _fallback: ("0.4.0", None))
     client = TestClient(create_app(runtime, update_coordinator=coordinator))
 
     response = client.post(f"/api/system/{operation}")
@@ -403,12 +400,10 @@ def test_system_operation_can_wait_and_cancel_without_gating_work(tmp_path, monk
     })
     coordinator = self_update.UiUpdateCoordinator(
         lambda: shutdowns.append("shutdown"), current_version="0.3.0",
-        shared=True, state_dir=str(tmp_path / "coordination"),
     )
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: "0.3.1")
-    monkeypatch.setattr(coordinator, "_start_monitor", lambda: None)
+    monkeypatch.setattr("pyruns.web.self_update.selected_release", lambda _fallback: ("0.3.1", None))
+    monkeypatch.setattr(coordinator, "_start_retry_monitor", lambda: None)
     monkeypatch.setattr(self_update, "SCHEDULED_OPERATION_RETRY_SECONDS", 0)
-    coordinator.attach(runtime)
 
     try:
         client = TestClient(create_app(runtime, update_coordinator=coordinator))
@@ -423,26 +418,23 @@ def test_system_operation_can_wait_and_cancel_without_gating_work(tmp_path, monk
         assert client.get("/api/system/info").json()["scheduled_operation"] == scheduled
         assert client.post(path, json=payload).json()["scheduled_operation"] == scheduled
         assert client.post("/api/tasks/alpha/run").status_code == 200
-        assert coordinator._store.read_request() is None
-        coordinator._monitor_tick()
+        coordinator._retry_scheduled_operation()
         assert shutdowns == []
 
         cancel_path = "/api/system/update/pending"
         assert client.delete(f"{cancel_path}/{'f' * 32}").status_code == 409
         assert client.delete(f"{cancel_path}/{scheduled['id']}").status_code == 200
         runtime.results["active_task_count"] = 0
-        coordinator._monitor_tick()
-        assert coordinator._store.read_request() is None
+        coordinator._retry_scheduled_operation()
         assert shutdowns == []
 
         runtime.results["active_task_count"] = 2
         next_request = client.post(path, json=payload).json()["scheduled_operation"]
         assert next_request["id"] != scheduled["id"]
         runtime.results["active_task_count"] = 0
-        coordinator._monitor_tick()
-        coordinator._monitor_tick()
+        coordinator._retry_scheduled_operation()
+        coordinator._retry_scheduled_operation()
         assert coordinator.state == "restarting"
-        assert coordinator._store.read_request() is None
         assert shutdowns == ["shutdown"]
         assert client.delete(f"{cancel_path}/{next_request['id']}").status_code == 409
     finally:
@@ -481,7 +473,6 @@ def test_runtime_restart_count_distinguishes_task_ownership(tmp_path, monkeypatc
         assert runtime.strict_active_task_count() == 4
         assert runtime.strict_restart_active_task_count() == 3
         assert runtime.task_manager.active_task_count() == 6
-        assert runtime.cached_restart_active_task_count() == 3
         assert load_task_info(str(workspace / TASKS_DIR / "remote"))["status"] == "running"
     finally:
         runtime.shutdown()
@@ -548,7 +539,7 @@ def test_system_update_reports_busy_during_active_metadata_writes(tmp_path, monk
     runtime = _build_runtime(workspace, owns_task_lifecycle=False)
     shutdowns = []
     coordinator = UiUpdateCoordinator(lambda: shutdowns.append(True), current_version="0.3.0")
-    monkeypatch.setattr(coordinator, "_installed_version", lambda _fallback: "0.4.0")
+    monkeypatch.setattr("pyruns.web.self_update.selected_release", lambda _fallback: ("0.4.0", None))
     try:
         runtime.ensure_tasks_loaded()
         manager = runtime.task_manager
@@ -2204,6 +2195,25 @@ def test_main_explicit_browser_overrides_tmux_default(monkeypatch):
     assert captured["browser_url"] == "http://127.0.0.1:8099/?token=test-token"
 
 
+def test_track_endpoint_validates_run_and_returns_only_changed_series(tmp_path):
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "saved", status="completed")
+    task_dir = workspace / TASKS_DIR / "saved"
+    update_task_info(str(task_dir), lambda info: info.update(tracks=[{"step": [1], "loss": [0.3]}]))
+    client = TestClient(create_app(_build_runtime(workspace)))
+    url = "/api/tasks/saved/runs/1/tracks"
+    first = client.get(url).json()
+    assert first["reset"] and first["series"] == {"step": [1], "loss": [0.3]}
+    assert first["live"] is False
+    update_task_info(str(task_dir), lambda info: info.update(run_index=1, status="running"))
+    assert client.get(url, params={"cursor": first["cursor"]}).json()["live"] is True
+    assert client.get(url, params={"cursor": first["cursor"]}).json()["series"] == {}
+    assert client.get(url.replace("saved", "missing")).status_code == 404
+    assert client.get(url.replace("/1/", "/2/")).status_code == 404
+    assert client.get(url.replace("/1/", "/0/")).status_code == 422
+    assert client.get(url, params={"cursor": "x" * 97}).status_code == 422
+
+
 def test_run_input_endpoints_read_only_selected_history_and_validate_runs(tmp_path):
     from pyruns.core.run_inputs import save_run_input
     from pyruns.utils.info_io import ensure_run_slot
@@ -2463,12 +2473,10 @@ def test_runtime_update_persists_gpu_scheduler_settings(tmp_path, monkeypatch):
                 "selection_mode": "specified",
                 "gpus_per_task": 2,
                 "device_ids": "0,1",
-                "memory_used_pct": 75,
                 "min_free_memory_gb": 8,
-                "compute_used_pct": 30,
+                "min_idle_pct": 70,
                 "stable_seconds": 6,
                 "max_wait_seconds": 86400,
-                "max_tasks_per_gpu": 1,
                 "respect_cuda_visible_devices": True,
                 "require_same_gpu_model": True,
             }
@@ -2573,6 +2581,25 @@ def test_runtime_update_can_refresh_providers_when_requested(tmp_path, monkeypat
     assert calls == [True]
 
 
+@pytest.mark.parametrize("invalid", [
+    {"compute_used_pct": 5}, {"memory_used_pct": 10}, {"max_tasks_per_gpu": 3},
+    {"selection_mode": "manual"}, {"selection_mode": "fixed"}, {"min_idle_pc": 99},
+])
+def test_runtime_rejects_invalid_gpu_settings_before_changing_any_limit(tmp_path, invalid):
+    workspace = _make_workspace(tmp_path, "main")
+    runtime = _build_runtime(workspace)
+    path = workspace.parent / "_pyruns_settings.yaml"
+    before = path.read_bytes() if path.exists() else None
+    try:
+        with TestClient(create_app(runtime)) as client:
+            response = client.patch("/api/runtime", json={"gpu_scheduler": {"enabled": True, **invalid}})
+        assert response.status_code == 400
+        assert next(iter(invalid)) in response.json()["detail"]
+        assert (path.read_bytes() if path.exists() else None) == before
+    finally:
+        runtime.shutdown()
+
+
 def test_runtime_update_gpu_scheduler_sanitizes_limits_with_scheduler_defaults(tmp_path, monkeypatch):
     workspace = _make_workspace(tmp_path, "main")
     runtime = _build_runtime(workspace)
@@ -2583,14 +2610,12 @@ def test_runtime_update_gpu_scheduler_sanitizes_limits_with_scheduler_defaults(t
         "/api/runtime",
         json={
             "gpu_scheduler": {
-                "selection_mode": "bad",
+                "selection_mode": "auto",
                 "device_ids": "0,0,2",
-                "memory_used_pct": 250,
-                "compute_used_pct": -5,
+                "min_idle_pct": 105,
                 "min_free_memory_gb": "bad",
                 "stable_seconds": "bad",
                 "max_wait_seconds": "bad",
-                "max_tasks_per_gpu": "bad",
                 "require_same_gpu_model": "yes",
             }
         },
@@ -2639,12 +2664,10 @@ def test_runtime_update_gpu_scheduler_rejects_non_finite_numeric_values(tmp_path
         json={
             "gpu_scheduler": {
                 "gpus_per_task": "Infinity",
-                "memory_used_pct": "NaN",
                 "min_free_memory_gb": "Infinity",
-                "compute_used_pct": "-Infinity",
+                "min_idle_pct": "-Infinity",
                 "stable_seconds": "Infinity",
                 "max_wait_seconds": "NaN",
-                "max_tasks_per_gpu": "Infinity",
             }
         },
     )
@@ -5608,7 +5631,7 @@ def test_web_main_shutdowns_runtime_after_uvicorn_returns(monkeypatch):
     assert events == ["run", "shutdown"]
 
 
-@pytest.mark.parametrize("stall_on_startup", [True, False], ids=["startup", "heartbeat"])
+@pytest.mark.parametrize("stall_on_startup", [True, False], ids=["startup", "refresh"])
 def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path, monkeypatch, stall_on_startup):
     from pyruns import update_release
     from pyruns.web import self_update
@@ -5632,40 +5655,31 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
     monkeypatch.setattr(runtime, "_submit_detached_runs", submit_detached_runs)
     shutdowns = []
     coordinator = self_update.UiUpdateCoordinator(
-        lambda: shutdowns.append("shutdown"), shared=True, current_version=__version__,
-        state_dir=str(tmp_path / "coordination"),
+        lambda: shutdowns.append("shutdown"), current_version=__version__,
     )
-    store = coordinator._store
-    assert store is not None
-    original_read = store.read_request
+    original_read = self_update.selected_release
     stall, entered, recover = threading.Event(), threading.Event(), threading.Event()
+    first_read = threading.Event()
     if stall_on_startup:
         stall.set()
 
-    def wait_for_server_reply(**kwargs):
-        if stall.is_set() and threading.current_thread() is coordinator._monitor:
-            entered.set()
-            assert recover.wait(timeout=8), "simulated NFS read never returned"
-        return original_read(**kwargs)
+    def wait_for_server_reply(fallback):
+        if threading.current_thread() is coordinator._version_monitor:
+            if stall.is_set():
+                entered.set()
+                assert recover.wait(timeout=8), "simulated NFS read never returned"
+            first_read.set()
+        return original_read(fallback)
 
-    def wait_for_coordination_issue(present):
-        deadline = time.monotonic() + 4
-        while bool(coordinator.coordination_issue) != present and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert bool(coordinator.coordination_issue) == present
-
-    monkeypatch.setattr(store, "read_request", wait_for_server_reply)
-    monkeypatch.setattr(self_update, "UPDATE_HEARTBEAT_SECONDS", 0.05)
-    monkeypatch.setattr(self_update, "SHARED_PROBE_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(self_update, "selected_release", wait_for_server_reply)
     monkeypatch.setattr(self_update, "INSTALLED_VERSION_CHECK_SECONDS", 0.05)
     try:
         with TestClient(create_app(runtime, update_coordinator=coordinator)) as client:
             try:
                 if not stall_on_startup:
-                    wait_for_coordination_issue(False)
+                    assert first_read.wait(4)
                     stall.set()
                 assert entered.wait(timeout=4)
-                wait_for_coordination_issue(True)
                 state = client.get("/api/system/info").json()
                 assert state["restart_supported"] and state["update_supported"]
                 assert state["update_state"] == "idle"
@@ -5691,9 +5705,9 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
                 metadata = installation / f"pyruns-{installed}.dist-info"
                 metadata.mkdir()
                 (metadata / "METADATA").write_text(f"Name: pyruns\nVersion: {installed}\n", encoding="utf-8")
-                deadline = time.monotonic() + 4
-                while coordinator.installed_version != installed and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                # An explicit probe can see the new version even while the periodic scan is stuck.
+                checked = client.get("/api/system/update/check")
+                assert checked.status_code == 200 and checked.json()["operation"] == "restart"
                 state = client.get("/api/system/info").json()
                 assert state["installed_version"] == installed
                 assert state["version"] == __version__
@@ -5706,7 +5720,6 @@ def test_ui_serves_logs_and_accepts_tasks_while_update_snapshot_stalls(tmp_path,
                 assert not recover.is_set()
             finally:
                 recover.set()
-            wait_for_coordination_issue(False)
             assert client.get("/api/system/info").json()["update_supported"]
     finally:
         coordinator.close()
@@ -5767,12 +5780,8 @@ def test_web_main_replaces_idle_server_with_updater_after_shutdown(monkeypatch, 
     assert replacement["port"] == 8123
     assert replacement["token"] == "private-token"
     assert replacement["previous_version"] == __version__
-    assert replacement["request_id"] == ""
-    assert replacement["instance_id"]
-    assert replacement["state_dir"]
-    assert replacement["restart_only"] is False
+    assert set(replacement) == {"port", "token", "previous_version", "target_version"}
     assert replacement["target_version"] == "9999.0.0"
-    assert replacement["installed_version"] == ""
     assert captured["handoff_state"] == captured["session_state"]
     assert captured["handoff_scope"] == captured["session_scope"]
     assert web_app._UI_SESSION_STATE_ENV not in web_app.os.environ
@@ -5795,12 +5804,14 @@ def test_web_main_restarts_idle_server_after_external_package_change(monkeypatch
 
     def fake_run(app_target, **_kwargs):
         events.append("server-run")
-        client = TestClient(app_target, base_url="http://127.0.0.1")
-        assert client.get("/?token=private-token", follow_redirects=False).status_code == 303
-        info = client.get("/api/system/info")
-        assert info.json()["restart_required"] is True
-        response = client.post("/api/system/restart")
-        assert response.status_code == 202
+        with TestClient(app_target, base_url="http://127.0.0.1") as client:
+            assert client.get("/?token=private-token", follow_redirects=False).status_code == 303
+            deadline = time.monotonic() + 3
+            while not app_target.state.update_coordinator.restart_required and time.monotonic() < deadline:
+                time.sleep(0.01)
+            info = client.get("/api/system/info")
+            assert info.json()["restart_required"] is True
+            assert client.post("/api/system/restart").status_code == 202
 
     def fake_restart(**kwargs):
         events.append(("restart", kwargs))
@@ -5812,9 +5823,8 @@ def test_web_main_restarts_idle_server_after_external_package_change(monkeypatch
         lambda port, host="127.0.0.1", max_attempts=100: port,
     )
     monkeypatch.setattr(
-        web_app.UiUpdateCoordinator,
-        "_installed_version",
-        staticmethod(lambda _fallback: "0.4.0"),
+        "pyruns.web.self_update.selected_release",
+        lambda _fallback: ("0.4.0", None),
     )
     monkeypatch.setattr(web_app, "_request_server_shutdown", lambda: events.append("server-stop"))
     monkeypatch.setattr(web_app.uvicorn, "run", fake_run)
@@ -5826,8 +5836,7 @@ def test_web_main_restarts_idle_server_after_external_package_change(monkeypatch
     assert events[3][0] == "restart"
     restart = events[3][1]
     assert restart["installed_version"] == ""
-    assert restart["request_id"] == ""
-    assert restart["state_dir"]
+    assert set(restart) == {"port", "token", "previous_version", "installed_version"}
 
 
 @pytest.mark.parametrize("slow_request", [False, True])
@@ -5922,11 +5931,7 @@ app.main(open_browser=False, port={port}, access_token={token!r})
     assert replacement["port"] == port
     assert replacement["previous_version"] == __version__
     assert replacement["token"] == token
-    assert replacement["request_id"] == ""
-    assert replacement["instance_id"]
-    assert replacement["state_dir"] == os.environ["PYRUNS_UPDATE_STATE_DIR"]
-    assert replacement["restart_only"] is False
-    assert isinstance(replacement["installed_version"], str)
+    assert set(replacement) == {"port", "token", "previous_version", "target_version"}
 
 
 def test_tasks_and_task_detail_endpoints_return_data(tmp_path):

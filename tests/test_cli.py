@@ -96,10 +96,9 @@ def _source_cli(*args: str) -> list[str]:
 
 
 @pytest.mark.parametrize("rule", ["2-20-70-15-2", "2-20GiB-70%-15SEC-2HR"])
-@pytest.mark.parametrize("option", ["--gpu-queue", "--gpu-wait"])
-def test_exec_gpu_wait_preview_uses_fixed_ui_units_without_creating_files(tmp_path, rule, option):
+def test_exec_gpu_queue_preview_uses_fixed_ui_units_without_creating_files(tmp_path, rule):
     result = _run_cli(
-        tmp_path, "exec", option, rule, "--dry-run", "--json", "--stdin",
+        tmp_path, "exec", "--gpu-queue", rule, "--dry-run", "--json", "--stdin",
         input_text="echo preview\n",
     )
     assert result.returncode == 0, result.stderr
@@ -109,10 +108,34 @@ def test_exec_gpu_wait_preview_uses_fixed_ui_units_without_creating_files(tmp_pa
 
 @pytest.mark.parametrize("rule", ["2-20-70--2", "1-8", "1-8-70", "1-8-70-15", "off"])
 def test_exec_rejects_invalid_gpu_rule_before_creating_workspace(tmp_path, rule):
-    result = _run_cli(tmp_path, "exec", "--gpu-wait", rule, "-c", "echo unused")
+    result = _run_cli(tmp_path, "exec", "--gpu-queue", rule, "-c", "echo unused")
     assert result.returncode == 2
     assert "TIMEOUT_HOURS" in result.stderr or "all 5 fields" in result.stderr
     assert not (tmp_path / "_pyruns_").exists()
+
+
+@pytest.mark.parametrize("args", [
+    ("exec", "--gpu-wait", "1-8-70-0-1", "-c", "echo unused"),
+    ("exec", "-c", "echo unused", "--gpu-wait", "1-8-70-0-1"),
+    ("exec", "--command=echo unused", "--gpu-wait=1-8-70-0-1"),
+    ("exec", "--stdin", "--gpu-wait", "1-8-70-0-1"),
+    ("run", "saved", "--gpu-wait", "1-8-70-0-1"),
+    ("run", "--config", "train.yaml", "--gpu-wait=1-8-70-0-1"),
+])
+def test_removed_gpu_option_fails_before_workspace_access(tmp_path, args):
+    result = _run_cli(tmp_path, *args, input_text="echo unused\n")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "unrecognized arguments: --gpu-wait" in result.stderr
+    assert "--gpu-queue" in result.stderr
+    assert not (tmp_path / "_pyruns_").exists()
+
+
+def test_gpu_queue_is_the_only_queue_option_in_help():
+    _, commands = build_parser("pyr")
+    for name in ("exec", "run"):
+        help_text = commands[name].format_help()
+        assert "--gpu-queue" in help_text
+        assert "--gpu-wait" not in help_text
 
 
 def test_exec_gpu_wait_is_passed_to_submission_without_becoming_task_default(tmp_path, monkeypatch):
@@ -166,7 +189,7 @@ def test_exec_gpu_wait_stdin_detaches_without_changing_ui_runtime(tmp_path, outc
     script = "echo gpu-wait-saved-script\n"
     rule = "device=2147483647-8-70-0-" + ("0" if outcome == "cancelled" else "0.001")
     result = _run_cli(
-        tmp_path, "exec", "-n", "gpu-script", "-d", "--gpu-wait",
+        tmp_path, "exec", "-n", "gpu-script", "-d", "--gpu-queue",
         rule, "--stdin", input_text=script,
     )
     assert result.returncode == 0, result.stderr
@@ -358,7 +381,7 @@ def test_no_args_prints_layered_help_without_workspace(tmp_path, capsys, monkeyp
     assert "pyr run check" in output
     assert 'pyr.record("Validation accuracy:", score, accuracy=score)' in output
     assert "pyr help record" in output
-    assert "pyr.track_many(" in output
+    assert "pyr.track(step=" in output and "pyr.track_many(" not in output
     assert "pyr ui shell" in output
     assert "pyr help -a" not in output
     assert "show command options (for example, ui --port)" in output
@@ -383,6 +406,16 @@ def test_help_wraps_to_a_narrow_terminal(monkeypatch):
         lines = help_text.splitlines()
         assert lines, topic
         assert [line for line in lines if len(line) > 72] == [], topic
+
+
+def test_track_help_explains_batching_plot_and_readback(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert main(["help", "track"]) == 0
+    guide = capsys.readouterr().out
+    for text in ("automatically", "pyr.track(step=", "val_step", "Monitor > Charts", "selected_run.track"):
+        assert text in guide
+    assert "with pyr." not in guide and "flush()" not in guide
+    assert not (tmp_path / "_pyruns_").exists()
 
 
 def test_record_help_is_discoverable_by_python_name_without_a_workspace(tmp_path, capsys, monkeypatch):
@@ -619,7 +652,7 @@ def test_exec_accepts_options_after_quoted_command_without_rewriting_command_tex
     assert parsed.name == "after-command"
     assert parsed.detach is True
     assert parsed.json_output is True
-    assert parsed.gpu_wait == "2-20-70-15-2"
+    assert parsed.gpu_queue == "2-20-70-15-2"
     assert parsed.shell_command == "echo -n '-d'"
 
     inline = parser.parse_args(
@@ -630,27 +663,14 @@ def test_exec_accepts_options_after_quoted_command_without_rewriting_command_tex
     assert inline.shell_command == "echo hi"
 
 
-def test_exec_keeps_legacy_unquoted_command_tail_after_non_option_token():
-    parser, _commands = build_parser("pyr", show_all_commands=True)
+def test_exec_keeps_program_options_inside_the_command_string():
+    parser, _commands = build_parser("pyr")
+    command = "python train.py --gpu-wait 10 --gpu-queue data -n literal"
+    parsed = parser.parse_args(("exec", "-c", command, "--gpu-queue=1-8-70-0-1"))
 
-    parsed = parser.parse_args(
-        ("exec", "-n", "legacy", "-c", "echo", "hello", "-n", "literal")
-    )
-
-    assert parsed.name == "legacy"
-    assert parsed.shell_command == "echo"
-    assert parsed._command_tail == ["hello", "-n", "literal"]
-
-
-def test_exec_preserves_option_like_tokens_at_start_of_legacy_command_tail():
-    parser, _commands = build_parser("pyr", show_all_commands=True)
-
-    parsed = parser.parse_args(("exec", "-c", "echo", "-n"))
-
-    # Quote metadata is unavailable in argv. An incomplete Pyruns option
-    # therefore remains part of the legacy unquoted shell command.
-    assert parsed.shell_command == "echo -n"
-    assert parsed._command_tail == []
+    assert parsed.shell_command == command
+    assert parsed.gpu_queue == "1-8-70-0-1"
+    assert parsed.name is None
 
 
 def test_json_output_is_strict_and_versioned(capsys):
@@ -744,9 +764,10 @@ def test_command_help_distinguishes_cancelling_from_stopping_observation():
 def test_removed_run_option_spellings_are_rejected():
     parser, _commands = build_parser("pyr", show_all_commands=True)
 
-    canonical = parser.parse_args(("run", "--config", "sweep.yaml", "--jobs", "3"))
+    canonical = parser.parse_args(("run", "--config", "sweep.yaml", "--jobs", "3", "--gpu-queue", "1-8GiB-70%-0s-1h"))
     assert canonical.config == "sweep.yaml"
     assert canonical.jobs == 3
+    assert canonical.gpu_queue == "1-8-70-0-1"
 
     for removed in (
         ("run", "--from", "sweep.yaml"),
@@ -2793,43 +2814,24 @@ def test_exec_stdin_matches_direct_arguments_environment_and_creation_workdir(tm
     assert rerun_payload == direct_payload
 
 
-def test_exec_command_string_consumes_an_unquoted_tail_and_rejects_separator(tmp_path):
-    result = _run_cli(
-        tmp_path,
-        "exec",
-        "--dry-run",
-        "--json",
-        "-c",
-        "echo",
-        "hello",
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    payload = json.loads(result.stdout)
-    assert payload["command_mode"] == "shell"
-    assert payload["shell_expression"] == "echo hello"
+@pytest.mark.parametrize("tail", [
+    ("hello",),
+    ("-n",),
+    ("--",),
+    ("--gpu-quue", "1-8-70-0-1"),
+    ("--detach", "--unknown"),
+])
+def test_exec_rejects_extra_tokens_instead_of_appending_them_to_the_script(tmp_path, tail):
+    result = _run_cli(tmp_path, "exec", "-c", "echo", *tail)
+    assert result.returncode == 2
+    assert "usage: pyr exec" in result.stderr
     assert not (tmp_path / "_pyruns_").exists()
 
-    separator = _run_cli(tmp_path, "exec", "-c", "echo hello", "--")
-    assert separator.returncode == 2
-    assert "exec no longer accepts" in separator.stderr
-    assert not (tmp_path / "_pyruns_").exists()
 
+def test_exec_rejects_removed_shell_option(tmp_path):
     removed = _run_cli(tmp_path, "exec", "--shell", "echo hello")
     assert removed.returncode == 2
     assert "unrecognized arguments: --shell" in removed.stderr
-
-
-def test_windows_legacy_command_line_recovery_preserves_shell_quotes():
-    from pyruns.cli.commands import _extract_windows_shell_command_from_raw
-
-    expression = (
-        '$colors=@("Red","Green"); '
-        'Write-Host "Test message - $_" -ForegroundColor $colors[0]'
-    )
-    raw = f'"C:\\Tools\\pyr.exe" exec -c "{expression}"'
-
-    assert _extract_windows_shell_command_from_raw(raw) == expression
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows ConPTY")

@@ -383,9 +383,9 @@ def _coerce_gpu_device_ids_payload(value: Any) -> List[int]:
 
 
 def _clean_gpu_scheduler_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    payload = dict(payload)
-    if "min_idle_pct" not in payload and "compute_used_pct" in payload:
-        payload["min_idle_pct"] = 100.0 - min(100.0, _coerce_float_payload(payload["compute_used_pct"], 30.0))
+    unknown = payload.keys() - _GPU_SCHEDULER_PAYLOAD_KEYS.keys()
+    if unknown:
+        raise ValueError(f"Unknown GPU Queue settings: {', '.join(sorted(unknown))}")
     clean: Dict[str, Any] = {}
     for key, setting_key in _GPU_SCHEDULER_PAYLOAD_KEYS.items():
         if key not in payload:
@@ -398,7 +398,9 @@ def _clean_gpu_scheduler_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             clean[setting_key] = "multi" if mode == "multi" else "single"
         elif key == "selection_mode":
             mode = str(value or "auto").strip().lower()
-            clean[setting_key] = "specified" if mode in {"specified", "fixed", "manual"} else "auto"
+            if mode not in {"auto", "specified"}:
+                raise ValueError("GPU Queue selection_mode must be auto or specified.")
+            clean[setting_key] = mode
         elif key == "device_ids":
             clean[setting_key] = _coerce_gpu_device_ids_payload(value)
         elif key == "gpus_per_task":
@@ -702,12 +704,6 @@ class PyrunsRuntime:
     @_workspace_read
     def _strict_restart_active_task_count(self) -> int:
         return self._active_task_count(force_all=True, restart_only=True)
-
-    def cached_restart_active_task_count(self) -> int:
-        """Use the refreshed registry for the shared restart heartbeat."""
-        if self.detached_task_runs:
-            return 0
-        return sum(manager.active_task_count(for_operation="restart") for manager in self._managed_task_managers())
 
     def _retire_task_manager_if_idle(self, manager_key: str, task_manager: TaskManager) -> None:
         """Stop and forget one non-current manager after its active work has finished."""
@@ -1746,6 +1742,23 @@ class PyrunsRuntime:
         if bound is None:
             self._check_read_epoch(epoch)
         return task
+
+    @_workspace_read
+    def get_run_tracks(self, task_name: str, run_index: int, cursor: str = "") -> Dict[str, Any]:
+        from pyruns.utils.track_store import read_chart_page
+
+        error = validate_task_name(task_name)
+        if error:
+            raise ValueError(error)
+        directory = self.task_manager.task_directory(task_name)
+        info = load_task_metadata(directory, raise_error=True)
+        if not 1 <= run_index <= TaskManager._effective_run_slot_count(info):
+            raise KeyError(f"{task_name}@{run_index}")
+        page = read_chart_page(directory, info, run_index, cursor)
+        # A comparison can follow a run outside the current Monitor page.
+        # Reuse this read so the browser can stop polling when the run ends.
+        page["live"] = run_index == info.get("run_index") and info.get("status") in ("running", "unavailable")
+        return page
 
     @_workspace_read
     def get_run_input(self, task_name: str, run_index: int) -> Dict[str, Any]:

@@ -130,11 +130,8 @@ def _isolate_process_state(monkeypatch, tmp_path):
     # usable while each test still gets isolated process state.
     state_root = tmp_path.parent / f".process-state-{uuid.uuid4().hex}"
     state_root.mkdir(parents=True, exist_ok=False)
-    update_dir = state_root / "update"
     session_dir = state_root / "session"
-    update_dir.mkdir()
     session_dir.mkdir()
-    monkeypatch.setenv("PYRUNS_UPDATE_STATE_DIR", str(update_dir))
     monkeypatch.setenv("PYRUNS_UI_SESSION_STATE_DIR", str(session_dir))
     try:
         yield

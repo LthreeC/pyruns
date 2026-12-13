@@ -299,7 +299,7 @@ def _verify(project, report, identities):
         key: value for key, value in os.environ.items()
         if key not in {"PYTHONPATH", "PYTHONHOME"} and not key.startswith("PYRUNS_")
     }
-    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYRUNS_UPDATE_STATE_DIR=str(project / ".update"))
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     env["PATH"] = str(scripts) + os.pathsep + env.get("PATH", "")
 
     def cli(*arguments, expected=0, program="pyr", input_text=None):

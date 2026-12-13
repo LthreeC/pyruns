@@ -1429,9 +1429,8 @@ def test_task_manager_gpu_auto_queues_and_writes_queue_log_before_assignment(tmp
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
                 "gpu_scheduler_gpus_per_task: 1",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 6",
                 "gpu_scheduler_max_wait_seconds: 86400",
             ]
@@ -1473,9 +1472,8 @@ def test_task_manager_gpu_batch_run_waits_each_selected_task(tmp_path, monkeypat
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 40",
                 "gpu_scheduler_min_free_memory_gb: 40",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
                 "gpu_scheduler_max_wait_seconds: 86400",
             ]
@@ -1533,9 +1531,8 @@ def test_task_manager_gpu_auto_assigns_cuda_env_when_queued_task_is_picked(tmp_p
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: multi",
                 "gpu_scheduler_gpus_per_task: 2",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
             ]
         )
@@ -1591,11 +1588,9 @@ def test_task_manager_gpu_scheduler_respects_foreign_running_assignment(tmp_path
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
-                "gpu_scheduler_max_tasks_per_gpu: 1",
             ]
         )
         + "\n",
@@ -1655,11 +1650,9 @@ def test_task_manager_gpu_scheduler_respects_undiscovered_foreign_assignment(tmp
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
-                "gpu_scheduler_max_tasks_per_gpu: 1",
             ]
         )
         + "\n",
@@ -1722,9 +1715,8 @@ def test_task_manager_gpu_claim_failure_restores_disk_state(tmp_path, monkeypatc
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
             ]
         )
@@ -1764,9 +1756,8 @@ def test_task_manager_gpu_wait_does_not_advance_public_run_index_until_assignmen
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
             ]
         )
@@ -1821,9 +1812,8 @@ def test_task_manager_gpu_auto_independent_task_can_bypass_full_batch_slots(tmp_
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
             ]
         )
@@ -1848,10 +1838,8 @@ def test_task_manager_gpu_auto_independent_task_can_bypass_full_batch_slots(tmp_
     with manager._lock:
         manager._tasks_by_name[batch_task["name"]]["status"] = "queued"
         manager._tasks_by_name[batch_task["name"]]["run_index"] = 1
-        manager._tasks_by_name[batch_task["name"]]["_gpu_wait_started_at"] = 290.0
         manager._tasks_by_name[run_now_task["name"]]["status"] = "queued"
         manager._tasks_by_name[run_now_task["name"]]["run_index"] = 1
-        manager._tasks_by_name[run_now_task["name"]]["_gpu_wait_started_at"] = 290.0
         manager._tasks_by_name[run_now_task["name"]]["_queued_independent"] = True
         manager._recompute_processing_flag_locked()
     update_task_info(batch_task["dir"], lambda info: info.update({"status": "queued"}))
@@ -1878,9 +1866,8 @@ def test_task_manager_gpu_independent_submit_does_not_consume_batch_slots(tmp_pa
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 75",
                 "gpu_scheduler_min_free_memory_gb: 8",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
             ]
         )
@@ -1918,10 +1905,8 @@ def test_task_manager_gpu_independent_submit_does_not_consume_batch_slots(tmp_pa
     with manager._lock:
         manager._tasks_by_name[batch_task["name"]]["status"] = "queued"
         manager._tasks_by_name[batch_task["name"]]["run_index"] = 1
-        manager._tasks_by_name[batch_task["name"]]["_gpu_wait_started_at"] = 290.0
         manager._tasks_by_name[run_now_task["name"]]["status"] = "queued"
         manager._tasks_by_name[run_now_task["name"]]["run_index"] = 1
-        manager._tasks_by_name[run_now_task["name"]]["_gpu_wait_started_at"] = 290.0
         manager._tasks_by_name[run_now_task["name"]]["_queued_independent"] = True
         manager._recompute_processing_flag_locked()
     update_task_info(batch_task["dir"], lambda info: info.update({"status": "queued"}))
@@ -1953,9 +1938,8 @@ def test_task_manager_start_task_now_queues_gpu_task_as_independent(tmp_path, mo
     (tmp_path / DEFAULT_ROOT_NAME / "_pyruns_settings.yaml").write_text(
         "\n".join([
             "gpu_scheduler_enabled: true",
-            "gpu_scheduler_memory_used_pct: 99",
             "gpu_scheduler_min_free_memory_gb: 0.5",
-            "gpu_scheduler_compute_used_pct: 30",
+            "gpu_scheduler_min_idle_pct: 70",
             "gpu_scheduler_stable_seconds: 1",
         ])
         + "\n",
@@ -1987,7 +1971,7 @@ def test_task_manager_clears_stale_gpu_schedule_env_before_plain_rerun(tmp_path,
         target = manager._tasks_by_name[task["name"]]
         target["_scheduled_env"] = {"CUDA_VISIBLE_DEVICES": "7", "PYRUNS_ASSIGNED_GPUS": "7"}
         target["_gpu_assignment"] = {"gpu_ids": [7]}
-        target["_gpu_wait_started_at"] = 1.0
+        target["gpu_wait"] = {"run_index": 1, "started_at": 1.0}
         target["_gpu_last_wait_log_at"] = 1.0
         target["_queued_independent"] = True
 
@@ -2002,7 +1986,7 @@ def test_task_manager_clears_stale_gpu_schedule_env_before_plain_rerun(tmp_path,
     assert len(submitted) == 1
     assert "_scheduled_env" not in submitted[0]
     assert "_gpu_assignment" not in submitted[0]
-    assert "_gpu_wait_started_at" not in submitted[0]
+    assert "gpu_wait" not in submitted[0]
     assert "_gpu_last_wait_log_at" not in submitted[0]
     assert "_queued_independent" not in submitted[0]
 
@@ -2020,7 +2004,7 @@ def test_task_manager_plain_rerun_does_not_create_gpu_wait_state(tmp_path, final
 
     queued = manager.get_task(task["name"])
     assert queued["status"] == "queued"
-    assert "_gpu_wait_started_at" not in queued
+    assert "gpu_wait" not in queued
     assert "_queued_independent" not in queued
     assert not (Path(task["dir"]) / RUN_LOGS_DIR / "queue.log").exists()
 
@@ -2093,9 +2077,8 @@ def test_task_manager_gpu_auto_respects_existing_cuda_visible_devices_in_task_en
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: multi",
                 "gpu_scheduler_gpus_per_task: 2",
-                "gpu_scheduler_memory_used_pct: 40",
                 "gpu_scheduler_min_free_memory_gb: 40",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 1",
                 "gpu_scheduler_respect_cuda_visible_devices: true",
             ]
@@ -2139,9 +2122,8 @@ def test_task_manager_gpu_auto_times_out_waiting_tasks_and_writes_logs(tmp_path)
             [
                 "gpu_scheduler_enabled: true",
                 "gpu_scheduler_task_mode: single",
-                "gpu_scheduler_memory_used_pct: 40",
                 "gpu_scheduler_min_free_memory_gb: 40",
-                "gpu_scheduler_compute_used_pct: 30",
+                "gpu_scheduler_min_idle_pct: 70",
                 "gpu_scheduler_stable_seconds: 15",
                 "gpu_scheduler_max_wait_seconds: 1",
             ]
@@ -2155,7 +2137,9 @@ def test_task_manager_gpu_auto_times_out_waiting_tasks_and_writes_logs(tmp_path)
 
     manager.start_batch_tasks([task["name"]], max_workers=1)
     with manager._lock:
-        manager._tasks_by_name[task["name"]]["_gpu_wait_started_at"] = time.monotonic() - 10
+        wait = manager._tasks_by_name[task["name"]]["gpu_wait"]
+        wait["started_at"] -= 10
+        wait["deadline_at"] -= 10
 
     target, _ = manager._pick_queued_task()
 
@@ -2251,7 +2235,9 @@ def test_task_manager_gpu_wait_timeout_preserves_task_when_foreign_runner_renews
     )
     manager.refresh_from_disk(check_all=True)
     with manager._lock:
-        manager._tasks_by_name[task["name"]]["_gpu_wait_started_at"] = time.monotonic() - 10
+        wait = manager._tasks_by_name[task["name"]]["gpu_wait"]
+        wait["started_at"] -= 10
+        wait["deadline_at"] -= 10
 
     original_mark_failed = manager._mark_failed_on_disk
 
@@ -2286,9 +2272,8 @@ def test_task_manager_queued_placeholder_run_slot_is_trimmed_before_next_assignm
     (tmp_path / DEFAULT_ROOT_NAME / "_pyruns_settings.yaml").write_text(
         "\n".join([
             "gpu_scheduler_enabled: true",
-            "gpu_scheduler_memory_used_pct: 99",
             "gpu_scheduler_min_free_memory_gb: 0.5",
-            "gpu_scheduler_compute_used_pct: 30",
+            "gpu_scheduler_min_idle_pct: 70",
             "gpu_scheduler_stable_seconds: 1",
         ])
         + "\n",
@@ -4756,7 +4741,7 @@ def test_task_manager_gpu_queue_sync_conflict_skips_wait_log_and_clears_transien
     assert not (Path(task["dir"]) / RUN_LOGS_DIR / "queue.log").exists()
     with manager._lock:
         current = manager._tasks_by_name["gpu-race"]
-        assert "_gpu_wait_started_at" not in current
+        assert "gpu_wait" not in current
         assert "_queued_independent" not in current
     assert "gpu-race" not in manager._running_ids
 

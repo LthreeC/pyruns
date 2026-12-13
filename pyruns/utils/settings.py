@@ -168,6 +168,9 @@ def _parse_settings_mapping(
         return {}
     if not isinstance(data, dict):
         raise ValueError(f"Settings file root must be a mapping: {path}")
+    # Normalize persisted GPU limits once so old workspaces keep their device mask and idle threshold.
+    if str(data.get("gpu_scheduler_selection_mode", "")).strip().lower() in {"fixed", "manual"}:
+        data["gpu_scheduler_selection_mode"] = "specified"
     if "gpu_scheduler_min_idle_pct" not in data and "gpu_scheduler_compute_used_pct" in data:
         try:
             used = float(data["gpu_scheduler_compute_used_pct"])

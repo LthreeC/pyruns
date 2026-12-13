@@ -109,169 +109,6 @@ class _ArgumentParser(argparse.ArgumentParser):
             self.error(message)
         super()._check_value(action, value)
 
-    def parse_args(self, args=None, namespace=None):
-        """Parse argv while keeping ``exec -c`` options ergonomic.
-
-        ``exec`` retains a hidden ``REMAINDER`` positional for compatibility with
-        unquoted ``-c`` commands.  Argparse consequently treats every token after
-        the command value as that remainder, including normal Pyruns options.  Move
-        an immediately following, recognised exec-option segment before ``-c``;
-        command text already inside one argv token remains untouched.
-        """
-
-        values = list(sys.argv[1:] if args is None else args)
-        return super().parse_args(_normalize_exec_option_order(values), namespace)
-
-
-_EXEC_FLAG_OPTIONS = frozenset({"-h", "--help", "-d", "--detach", "--dry-run", "--json"})
-_EXEC_VALUE_OPTIONS = frozenset(
-    {
-        "-n",
-        "--name",
-        "-nt",
-        "--name-timestamp",
-        "--gpu-queue",
-        "--gpu-wait",
-        "--env-file",
-    }
-)
-
-
-def _exec_option_token_length(argv: Sequence[str], index: int) -> int | None:
-    """Return the length of one trailing exec option, or ``None`` if unknown.
-
-    The command parser accepts ``-e/--env`` with one or more values, so that
-    option is handled separately and consumes the contiguous value tokens.  A
-    value that starts with ``-`` is left for argparse to report as invalid,
-    matching normal option parsing.
-    """
-
-    token = str(argv[index])
-    if token in _EXEC_FLAG_OPTIONS:
-        return 1
-    if token in _EXEC_VALUE_OPTIONS:
-        if index + 1 >= len(argv) or str(argv[index + 1]).startswith("-"):
-            # A legacy unquoted ``-c`` command may legitimately begin its
-            # shell argument list with an option-looking token, for example
-            # ``pyr exec -c echo -n``.  There is no quote metadata left in
-            # ``argv`` to distinguish that from a Pyruns option placed after
-            # a quoted command, so preserve an incomplete option as command
-            # text.  A complete option is still moved and parsed normally.
-            return None
-        return 2
-    if token == "-e" or token == "--env":
-        value_index = index + 1
-        if value_index >= len(argv) or str(argv[value_index]).startswith("-"):
-            return None
-        value_index += 1
-        while value_index < len(argv) and not str(argv[value_index]).startswith("-"):
-            value_index += 1
-        return value_index - index
-    for option in (*_EXEC_VALUE_OPTIONS, "-e", "--env"):
-        if token.startswith(option + "="):
-            return 1
-    return None
-
-
-def _normalize_exec_option_order(argv: Sequence[str]) -> list[str]:
-    """Allow recognised ``exec`` options immediately after a quoted ``-c``.
-
-    A quoted command arrives from the calling shell as one argv value.  Legacy
-    unquoted ``-c echo hello`` remains supported: because its first tail token
-    (``hello``) is not an exec option, the entire tail is preserved verbatim.
-    This keeps command arguments such as ``-n`` and ``-d`` safe when they are
-    inside the command string itself.
-    """
-
-    values = [str(item) for item in argv]
-    command_index = None
-    index = 0
-    while index < len(values):
-        token = values[index]
-        if token in {"-C", "--directory", "-w", "--workspace"}:
-            index += 2
-            continue
-        if token.startswith(("--directory=", "--workspace=")):
-            index += 1
-            continue
-        if token in {"-h", "--help", "--debug", "--version"}:
-            index += 1
-            continue
-        if token == "exec":
-            command_index = index
-            break
-        index += 1
-    if command_index is None:
-        return values
-
-    command_option_index = None
-    command_value_end = None
-    index = command_index + 1
-    while index < len(values):
-        token = values[index]
-        if token in {"-c", "--command"}:
-            command_option_index = index
-            command_value_end = index + 2
-            break
-        if token.startswith("--command="):
-            command_option_index = index
-            command_value_end = index + 1
-            break
-        if token == "--stdin":
-            return values
-        length = _exec_option_token_length(values, index)
-        index += length if length is not None else 1
-    if command_option_index is None or command_value_end is None:
-        return values
-    if command_value_end > len(values):
-        return values
-
-    tail_index = command_value_end
-    if tail_index >= len(values):
-        return values
-    # ``--`` used to separate an argv command from Pyruns options.  It is no
-    # longer part of the public ``exec`` syntax; leave it for the normal
-    # parser/command validation instead of folding it into a legacy ``-c``
-    # shell expression.
-    if values[tail_index] == "--":
-        return values
-    tail_length = _exec_option_token_length(values, tail_index)
-    if tail_length is None:
-        # With legacy unquoted ``-c`` syntax, the shell command can start with
-        # an option-looking argument (``-c echo -n`` or ``-c printf --``).
-        # Argparse would otherwise try to parse that token as a Pyruns option
-        # before it reaches the hidden REMAINDER positional. Preserve the
-        # complete tail as command text when the first token is not a known,
-        # complete Pyruns option. Complete options remain movable below.
-        if tail_index < len(values) and str(values[tail_index]).startswith("-"):
-            # Keep the original command value when folding an option-looking
-            # legacy tail back into ``-c``.  Dropping it turns
-            # ``-c echo -n`` into a bare ``-c -n`` and argparse rejects it.
-            command_text = " ".join(values[command_option_index + 1 :])
-            command_token = values[command_option_index]
-            if command_token.startswith("--command="):
-                command_text = command_token.split("=", 1)[1] + " " + command_text
-                return values[:command_option_index] + ["--command=" + command_text]
-            return values[:command_option_index] + [command_token, command_text]
-        return values
-
-    moved: list[str] = []
-    index = tail_index
-    while index < len(values):
-        length = _exec_option_token_length(values, index)
-        if length is None:
-            break
-        moved.extend(values[index : index + length])
-        index += length
-    if not moved:
-        return values
-    return (
-        values[:command_option_index]
-        + moved
-        + values[command_option_index:command_value_end]
-        + values[index:]
-    )
-
 
 @dataclass(frozen=True)
 class CliContext:
@@ -319,7 +156,7 @@ def _example_block(
     return "\n\n".join(sections)
 
 
-def _gpu_wait_argument(value: str) -> str:
+def _gpu_queue_argument(value: str) -> str:
     from pyruns.utils.gpu_wait import parse_gpu_wait_rule
 
     try:
@@ -331,14 +168,14 @@ def _gpu_wait_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def _add_gpu_wait_option(parser: argparse.ArgumentParser) -> None:
+def _add_gpu_queue_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--gpu-queue", "--gpu-wait", dest="gpu_wait", type=_gpu_wait_argument, metavar="RULE",
+        "--gpu-queue", type=_gpu_queue_argument, metavar="RULE",
         help="GPU Queue rule for this run: COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS (all required)",
     )
 
 
-def _gpu_wait_help(program: str) -> str:
+def _gpu_queue_help(program: str) -> str:
     return (
         "GPU Queue:\n"
         "  --gpu-queue COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS\n"
@@ -356,9 +193,8 @@ def _gpu_wait_help(program: str) -> str:
         "  Execution never falls back to CPU while waiting.\n"
         "  Each GPU is reserved for one task in this workspace; live metrics detect other work.\n"
         "  This rule applies only to this invocation; it does not become a task default.\n"
-        "  Pass it again on reruns. Existing scripts can also use --gpu-wait.\n"
+        "  Pass it again on reruns.\n"
         "  The GPU Queue switch in the sidebar applies to future tasks submitted from the UI.\n"
-        "  Legacy rules stored with tasks are not automatically reused.\n"
         "  CUDA_VISIBLE_DEVICES is respected; unavailable devices remain queued until timeout.\n"
         "  GPU timeout limits queueing only, not the running command's duration.\n"
         "  Waiting output compares current values with requirements: ready/required GPU count,\n"
@@ -400,8 +236,7 @@ def _exec_help_epilog(program: str) -> str:
         f"    {program} exec -n pipeline -c \"python prep.py && python train.py\"\n"
         f"    {program} exec -c \"python train.py --epochs 10\" -n train -d\n"
         "    -c accepts one quoted command string; Pyruns options can come before or after it.\n"
-        "    Keep program options inside the quotes. Legacy unquoted -c joins the remaining\n"
-        "    tokens; put Pyruns options first for that form.\n"
+        "    Keep program options inside the quotes. Use --stdin for multiline scripts.\n"
         "    Single and double quotes follow the calling shell's rules. In Bash, single quotes\n"
         "    preserve $variables; double quotes can expand them before Pyruns receives the text.\n"
         "    Backticks substitute commands in Bash; use --stdin for scripts.\n\n"
@@ -454,7 +289,7 @@ def _exec_help_epilog(program: str) -> str:
         "  Task results follow the launched command; scripts must wait/join their background jobs.\n"
         "  Ctrl+C during foreground exec requests cancellation of the task submitted by this call.\n"
         "  --dry-run and -d/--detach are mutually exclusive.\n\n"
-        + _gpu_wait_help(program)
+        + _gpu_queue_help(program)
     )
 
 
@@ -638,9 +473,9 @@ def build_parser(
             '  score = 0.93\n'
             '  pyr.record("Validation accuracy:", score, accuracy=score)\n'
             "  # Text appends to editable Notes with [Run #N]. Fields update this run's summary.\n"
-            "  pyr.track(step=1, loss=0.4)     # append one observation\n"
-            '  pyr.track_many([{"step": 2, "loss": 0.2}])   # submit a batch\n\n'
+            "  pyr.track(step=1, loss=0.4)     # append one observation\n\n"
             f"  {program} help record    see a complete write-and-read example\n"
+            f"  {program} help track     log metrics and plot them in Monitor\n"
             f"  {program} show TASK@1    read Notes and the selected run's summary\n"
             f"  {program} show TASK@1 --json    read metric series in selected_run.track"
         ),
@@ -775,7 +610,7 @@ def build_parser(
         help="preview the task and command without creating or running anything",
     )
     execute_source = execute.add_mutually_exclusive_group()
-    _add_gpu_wait_option(execute)
+    _add_gpu_queue_option(execute)
     execute_source.add_argument(
         "-c",
         "--command",
@@ -805,11 +640,6 @@ def build_parser(
         default=[],
         metavar="PATH",
         help="persist KEY=VALUE lines from UTF-8 files; later files then -e take precedence",
-    )
-    execute.add_argument(
-        "_command_tail",
-        nargs=argparse.REMAINDER,
-        help=argparse.SUPPRESS,
     )
 
     add = command(
@@ -900,8 +730,8 @@ def build_parser(
         help="maximum number of tasks to run concurrently",
     )
     run.add_argument("-d", "--detach", action="store_true", help="return after the runner accepts all tasks")
-    _add_gpu_wait_option(run)
-    run.epilog = str(run.epilog or "") + "\n\n" + _gpu_wait_help(program)
+    _add_gpu_queue_option(run)
+    run.epilog = str(run.epilog or "") + "\n\n" + _gpu_queue_help(program)
     run.add_argument(
         "--dry-run",
         action="store_true",
@@ -1423,9 +1253,9 @@ def build_parser(
 
     help_parser = command(
         "help",
-        help_text="show help for commands or the Python record() API",
+        help_text="show help for commands or the Python record() and track() APIs",
         description=(
-            "Show every command and its purpose, help for one command, or the Python record() guide.\n"
+            "Show every command, help for one command, or the Python record() and track() guides.\n"
             "Help is read-only and never creates a workspace or starts the Web UI."
         ),
         json_help=None,
@@ -1435,6 +1265,7 @@ def build_parser(
             "help -a",
             "help exec",
             "help record",
+            "help track",
             "exec --help",
             notes=(
                 "'help COMMAND' and 'COMMAND --help' print the same command-specific guide.",
@@ -1446,8 +1277,8 @@ def build_parser(
         "topic",
         nargs="?",
         metavar="TOPIC",
-        choices=(*command_parsers, *_RECORD_HELP_TOPICS),
-        help="command name or record (Python SDK)",
+        choices=(*command_parsers, *_RECORD_HELP_TOPICS, "track"),
+        help="command name, record or track (Python SDK)",
     )
     help_parser.add_argument(
         "-a", "--all", action="store_true", dest="all_commands",
@@ -1502,10 +1333,17 @@ def _main(
     parser, command_parsers = build_parser(program)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     _validate_leading_option_scope(raw_argv, parser, set(command_parsers))
-    args = parser.parse_args(raw_argv)
-    args._from_process_argv = argv is None
+    args, extra = parser.parse_known_args(raw_argv)
 
     try:
+        if extra:
+            if args.command == "exec" and extra == ["help"] and args.shell_command is None and not args.stdin:
+                command_parsers["exec"].print_help()
+                return 0
+            message = f"unrecognized arguments: {' '.join(extra)}"
+            if args.command == "exec":
+                raise CliUsageError(f'{message}\nPass a single quoted command to -c or use --stdin.')
+            command_parsers.get(args.command, parser).error(message)
         if args.command == "stop" and args.timeout and not _stop_worker:
             return _run_timed_stop(raw_argv, program, args.timeout)
         directory = os.path.abspath(os.path.expanduser(os.path.expandvars(args.directory)))
@@ -1519,21 +1357,29 @@ def _main(
             parser.print_help()
             return 0
 
-        if (
-            args.command == "exec"
-            and args._command_tail == ["help"]
-            and args.shell_command is None
-            and not args.stdin
-        ):
-            command_parsers["exec"].print_help()
-            return 0
-
         if args.command == "help":
             if args.workspace:
                 command_parsers["help"].error("help does not use -w/--workspace")
             if args.all_commands and args.topic:
                 command_parsers["help"].error("--all cannot be combined with COMMAND")
-            if args.topic in _RECORD_HELP_TOPICS:
+            if args.topic == "track":
+                formatter = _HelpFormatter(program)
+                formatter.add_text(
+                    "Python code in a Pyruns task (train.py):\n"
+                    "  import pyruns as pyr\n"
+                    "  for step in range(1000):\n"
+                    "      pyr.track(step=step, loss=1 / (step + 1))\n"
+                    "      if step % 100 == 0:\n"
+                    "          pyr.track(val_step=step, val_loss=2 / (step + 1))\n"
+                    '  pyr.record("Training finished", steps=1000)\n\n'
+                    "track() batches points automatically in the background. Normal Python exit "
+                    "drains pending points. A hard kill can lose unsaved points.\n\n"
+                    f'  {program} exec -n training -c "python train.py"\n'
+                    f"  {program} ui shell    open Monitor > Charts to plot and save PNGs\n"
+                    f"  {program} -w shell show training@1 --json    read selected_run.track"
+                )
+                print(formatter.format_help(), end="")
+            elif args.topic in _RECORD_HELP_TOPICS:
                 from inspect import getdoc
 
                 from pyruns import record

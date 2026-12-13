@@ -104,11 +104,6 @@ from pyruns.utils.settings import (
 from pyruns.utils.shell_runtime import get_shell_runtime_for_workspace
 from pyruns.utils.task_files import MAX_TASK_PAYLOAD_BYTES, resolve_task_config_file
 from pyruns.utils.time_utils import get_now_str
-from pyruns.update_coordination import (
-    EnvironmentActivityLease,
-    UpdateCoordinationError,
-    UpdateInProgressError,
-)
 
 
 _ACTIVE_STATUSES = {"queued", "running"}
@@ -117,25 +112,6 @@ _VALID_STATUSES = {"pending", "queued", "running", "completed", "failed", "cance
 _INTERRUPT_CANCEL_TIMEOUT_SEC = 15.0
 _CMD_META_CHARS = frozenset("&|<>^()%!")
 CLI_JSON_SCHEMA_VERSION = 1
-
-
-@contextmanager
-def _task_submission_guard() -> Iterator[None]:
-    """Prevent task creation and runner handoff while an update gate is active."""
-
-    lease = EnvironmentActivityLease("cli-submission")
-    try:
-        lease.start()
-    except UpdateInProgressError as exc:
-        raise CliError(str(exc)) from exc
-    except (OSError, UpdateCoordinationError, ValueError) as exc:
-        raise CliError(
-            "Could not coordinate task submission with the shared Pyruns installation."
-        ) from exc
-    try:
-        yield
-    finally:
-        lease.close()
 
 
 @dataclass(frozen=True)
@@ -836,35 +812,6 @@ def _render_argument_command(parts: list[str], workspace: str) -> str:
     if kind == "cmd":
         return " ".join(_cmd_quote(part) for part in parts)
     return shlex.join(parts)
-
-
-def _extract_windows_shell_command_from_raw(raw_command_line: str) -> str | None:
-    """Recover a final ``-c`` expression from PowerShell's Legacy argv transport."""
-
-    match = re.search(
-        r"(?<!\S)(?:-c|--command)(?:\s+|=)(?P<command>.*)\Z",
-        str(raw_command_line or ""),
-    )
-    if match is None:
-        return None
-    command = match.group("command").strip()
-    if len(command) >= 2 and command.startswith('"') and command.endswith('"'):
-        command = command[1:-1]
-    return command
-
-
-def _recover_windows_shell_command() -> str | None:
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-
-        get_command_line = ctypes.windll.kernel32.GetCommandLineW
-        get_command_line.restype = ctypes.c_wchar_p
-        raw_command_line = get_command_line()
-    except (AttributeError, OSError, TypeError, ValueError):
-        return None
-    return _extract_windows_shell_command_from_raw(raw_command_line or "")
 
 
 def _render_recovery_command(
@@ -1695,29 +1642,8 @@ def _read_exec_stdin() -> str:
 
 
 def cmd_exec(context: Any, args: Any) -> int:
-    # Keep a hidden tail for the help alias and legacy unquoted -c transport;
-    # positional program/argv input is no longer a command source.
-    parts = list(args._command_tail or [])
-    shell_command = args.shell_command
-    from_stdin = bool(getattr(args, "stdin", False))
-    if from_stdin:
-        if shell_command is not None or parts:
-            raise CliUsageError("--stdin accepts only script input; do not add -c/--command or positional arguments")
-        shell_command = _read_exec_stdin()
-    if parts and parts[0] == "--":
-        raise CliUsageError(
-            "exec no longer accepts '-- PROGRAM ARG ...'; "
-            "use -c \"COMMAND\" or --stdin with a file, pipe, or heredoc"
-        )
-    if shell_command is not None and parts:
-        recovered = (
-            _recover_windows_shell_command()
-            if bool(getattr(args, "_from_process_argv", False))
-            else None
-        )
-        shell_command = recovered if recovered is not None else " ".join(
-            [str(shell_command), *(str(part) for part in parts)]
-        )
+    from_stdin = args.stdin
+    shell_command = _read_exec_stdin() if from_stdin else args.shell_command
     if shell_command is None:
         raise CliUsageError(
             "exec requires a command via -c/--command or --stdin; "
@@ -1781,8 +1707,8 @@ def cmd_exec(context: Any, args: Any) -> int:
             "env": env,
             "detach": bool(args.detach),
         }
-        if getattr(args, "gpu_wait", None) is not None:
-            payload["gpu_wait_rule"] = args.gpu_wait
+        if args.gpu_queue is not None:
+            payload["gpu_wait_rule"] = args.gpu_queue
         if context.json_output:
             _json_dump(payload)
         else:
@@ -1802,49 +1728,47 @@ def cmd_exec(context: Any, args: Any) -> int:
             print("Result:     nothing was created or run")
         return 0
 
-    with _task_submission_guard():
-        with _task_manager(workspace, lazy_scan=None) as manager:
-            if exact_name:
-                name_error = validate_task_name(requested_name, manager.tasks_dir)
-                if name_error:
-                    raise CliError(name_error)
-            generator = TaskGenerator(root_dir=new_task_root(manager.tasks_dir, load_settings(workspace)["task_storage"]))
-            try:
-                task = generator.create_shell_task(
-                    requested_name,
-                    command_text if from_stdin else command_text.rstrip() + "\n",
-                    exact_name=exact_name,
-                    command_mode="shell",
-                    workdir=context.directory,
-                    shell_executable=shell_executable,
-                    shell_kind=shell_kind,
-                    env=env,
-                )
-            except ValueError as exc:
-                raise CliError(str(exc)) from exc
-            manager.add_task(task)
-            _eprint(f"{_program(context)}: created {task['name']}")
-            return _submit_and_wait(
-                context,
-                manager,
-                [task],
-                workers=1,
-                detach=bool(args.detach),
-                gpu_wait_rule=getattr(args, "gpu_wait", None),
-                created=True,
+    with _task_manager(workspace, lazy_scan=None) as manager:
+        if exact_name:
+            name_error = validate_task_name(requested_name, manager.tasks_dir)
+            if name_error:
+                raise CliError(name_error)
+        generator = TaskGenerator(root_dir=new_task_root(manager.tasks_dir, load_settings(workspace)["task_storage"]))
+        try:
+            task = generator.create_shell_task(
+                requested_name,
+                command_text if from_stdin else command_text.rstrip() + "\n",
+                exact_name=exact_name,
+                command_mode="shell",
+                workdir=context.directory,
+                shell_executable=shell_executable,
+                shell_kind=shell_kind,
+                env=env,
             )
+        except ValueError as exc:
+            raise CliError(str(exc)) from exc
+        manager.add_task(task)
+        _eprint(f"{_program(context)}: created {task['name']}")
+        return _submit_and_wait(
+            context,
+            manager,
+            [task],
+            workers=1,
+            detach=bool(args.detach),
+            gpu_wait_rule=args.gpu_queue,
+            created=True,
+        )
 
 
 def cmd_add(context: Any, args: Any, manager: TaskManager, workspace: str) -> int:
-    with _task_submission_guard():
-        tasks = _create_tasks(manager, workspace, args.config, args.name)
-        records = [_task_record(task) for task in tasks]
-        if context.json_output:
-            _json_dump({"created": records})
-        else:
-            for task in tasks:
-                print(task["name"])
-        return 0
+    tasks = _create_tasks(manager, workspace, args.config, args.name)
+    records = [_task_record(task) for task in tasks]
+    if context.json_output:
+        _json_dump({"created": records})
+    else:
+        for task in tasks:
+            print(task["name"])
+    return 0
 
 
 def cmd_run(context: Any, args: Any, manager: TaskManager, workspace: str) -> int:
@@ -1852,23 +1776,22 @@ def cmd_run(context: Any, args: Any, manager: TaskManager, workspace: str) -> in
         raise CliUsageError("run accepts either exact TASK names or --config CONFIG, not both")
     if args.name and not args.config:
         raise CliUsageError("--name is only valid together with --config")
-    with _task_submission_guard():
-        if args.config:
-            tasks = _create_tasks(manager, workspace, args.config, args.name)
-            _eprint(f"{_program(context)}: created {len(tasks)} task(s)")
-        else:
-            if not args.tasks:
-                raise CliUsageError("run requires at least one TASK or --config CONFIG")
-            tasks = _resolve_exact_tasks(manager, list(args.tasks))
-        return _submit_and_wait(
-            context,
-            manager,
-            tasks,
-            workers=args.jobs,
-            detach=bool(args.detach),
-            gpu_wait_rule=getattr(args, "gpu_wait", None),
-            created=bool(args.config),
-        )
+    if args.config:
+        tasks = _create_tasks(manager, workspace, args.config, args.name)
+        _eprint(f"{_program(context)}: created {len(tasks)} task(s)")
+    else:
+        if not args.tasks:
+            raise CliUsageError("run requires at least one TASK or --config CONFIG")
+        tasks = _resolve_exact_tasks(manager, list(args.tasks))
+    return _submit_and_wait(
+        context,
+        manager,
+        tasks,
+        workers=args.jobs,
+        detach=bool(args.detach),
+        gpu_wait_rule=args.gpu_queue,
+        created=bool(args.config),
+    )
 
 
 def cmd_run_dry_run(context: Any, args: Any, workspace: str) -> int:
@@ -1900,8 +1823,8 @@ def cmd_run_dry_run(context: Any, args: Any, workspace: str) -> int:
         "jobs": min(args.jobs, len(configs)),
         "detach": bool(args.detach),
     }
-    if getattr(args, "gpu_wait", None) is not None:
-        payload["gpu_wait_rule"] = args.gpu_wait
+    if args.gpu_queue is not None:
+        payload["gpu_wait_rule"] = args.gpu_queue
     if context.json_output:
         _json_dump(payload)
     else:
