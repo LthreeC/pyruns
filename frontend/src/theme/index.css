@@ -540,7 +540,7 @@ summary::-webkit-details-marker {
 }
 
 .gpu-wait-details, .gpu-wait-device-list { border-color: var(--gpu-wait-border); }
-.gpu-wait-panel ~ .monitor-log-output { min-height: 3rem; }
+.gpu-wait-panel ~ .monitor-split { min-height: 3rem; }
 
 @media (max-width: 1100px) {
   .monitor-log-name {

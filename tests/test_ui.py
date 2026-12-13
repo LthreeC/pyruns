@@ -914,7 +914,12 @@ def test_react_monitor_supports_configurable_terminal_line_height():
     assert "const monitorLineHeight = resolveMonitorLineHeight(workspace?.settings)" in source
     assert "lineHeight: DEFAULT_MONITOR_LINE_HEIGHT" in source
     assert "term.options.lineHeight = monitorLineHeight" in source
-    assert "fitAddon.fit()" in source
+    assert "fitTerminal()" in source.split("term.options.lineHeight = monitorLineHeight", 1)[1].split("const observer", 1)[0]
+    assert "new ResizeObserver(fitTerminal)" in source
+    fit = source.split("const fitTerminal = useCallback", 1)[1].split("const onChartResize", 1)[0]
+    assert "if (resizingCharts.current) return" in fit
+    assert "fitAddonRef.current?.fit()" in fit
+    assert "if (!active) fitTerminal()" in source
 
 
 def test_react_code_editor_focuses_from_blank_editor_area():

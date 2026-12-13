@@ -347,7 +347,7 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
   }, [runtime, condaEnv])
   const requestedGpuCount = numberInputValue(gpuCount, 1, 1)
   const selectedGpuIds = useMemo(() => parseDeviceIds(gpuDeviceIds), [gpuDeviceIds])
-  const hasLegacyGpuPolicy = gpuSelectionMode === 'specified' || !gpuRespectCudaVisibleDevices
+  const hasCustomGpuPolicy = gpuSelectionMode === 'specified' || !gpuRespectCudaVisibleDevices
   const candidateGpus = useMemo(() => {
     const allGpus = gpuMetrics?.gpus || []
     if (gpuSelectionMode !== 'specified') {
@@ -513,14 +513,12 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
 
   const applyGpuWorkspaceSettings = (settings?: Record<string, any>) => {
     setGpuSchedulerEnabled(settingBool(settings?.gpu_scheduler_enabled, false))
-    setGpuSelectionMode(['specified', 'fixed', 'manual'].includes(cleanSettingText(settings?.gpu_scheduler_selection_mode).toLowerCase()) ? 'specified' : 'auto')
+    setGpuSelectionMode(cleanSettingText(settings?.gpu_scheduler_selection_mode).toLowerCase() === 'specified' ? 'specified' : 'auto')
     setGpuCount(String(cleanSettingText(settings?.gpu_scheduler_task_mode).toLowerCase() === 'multi'
       ? settingNumber(settings?.gpu_scheduler_gpus_per_task, 1, 1) : 1))
     setGpuDeviceIds(formatDeviceIdsSetting(settings?.gpu_scheduler_device_ids))
     setGpuMinFreeMemoryGb(String(settingNumber(settings?.gpu_scheduler_min_free_memory_gb, 8, 0)))
-    setGpuMinIdlePct(String(Object.prototype.hasOwnProperty.call(settings || {}, 'gpu_scheduler_min_idle_pct')
-      ? settingNumber(settings?.gpu_scheduler_min_idle_pct, 70, 0, 100)
-      : 100 - settingNumber(settings?.gpu_scheduler_compute_used_pct, 30, 0, 100)))
+    setGpuMinIdlePct(String(settingNumber(settings?.gpu_scheduler_min_idle_pct, 70, 0, 100)))
     setGpuStableSeconds(String(settingNumber(settings?.gpu_scheduler_stable_seconds, 15, 0)))
     setGpuMaxWaitHours(String(settingNumber(settings?.gpu_scheduler_max_wait_seconds, 172800, 0) / 3600))
     setGpuRespectCudaVisibleDevices(settingBool(settings?.gpu_scheduler_respect_cuda_visible_devices, true))
@@ -1207,7 +1205,7 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
               </label>
             </div>
 
-            {hasLegacyGpuPolicy && (
+            {hasCustomGpuPolicy && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
                 <div className="min-w-0 space-y-1 text-xs text-txt-secondary">
                   {gpuSelectionMode === 'specified' && (

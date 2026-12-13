@@ -1,7 +1,7 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import clsx from 'clsx'
 
-type ActionButtonVariant = 'primary' | 'success' | 'danger' | 'secondary' | 'ghost' | 'accentTint'
+type ActionButtonVariant = 'primary' | 'success' | 'danger' | 'secondary' | 'ghost' | 'accentTint' | 'taskTone'
 type ActionButtonSize = 'sm' | 'md'
 
 interface Props extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -13,6 +13,7 @@ interface Props extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_STYLES: Record<ActionButtonVariant, string> = {
   primary: 'bg-accent text-white hover:bg-accent-hover',
+  taskTone: 'bg-[var(--task-status-stripe)] text-white enabled:hover:bg-[var(--task-status-color)] dark:text-slate-950',
   success: 'bg-emerald-700 text-white hover:bg-emerald-800',
   danger: 'bg-rose-700 text-white hover:bg-rose-800',
   secondary: 'border border-border bg-surface-raised text-txt-secondary hover:bg-surface-overlay hover:text-txt-primary',

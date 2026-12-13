@@ -16,6 +16,7 @@ test('generator saves a batch to the selected device and opens it in Manager', a
     await page.goto('/generator')
     const target = page.getByRole('checkbox', { name: 'This device only', exact: true })
     await expect(target).not.toBeChecked()
+    await expect(page.getByRole('button', { name: 'Create & Run' })).toHaveCount(0)
     await page.getByText('This device only', { exact: true }).click()
     await expect(target).toBeChecked()
     await page.getByRole('textbox', { name: 'value parameter value', exact: true }).fill('left | right')
@@ -38,6 +39,50 @@ test('generator saves a batch to the selected device and opens it in Manager', a
   } finally {
     await page.request.post('/api/workspace/run-root', { data: { path: original.run_root } })
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('Create & Run starts only the newly created Shell task, even with the same prefix', async ({ page }, testInfo) => {
+  const root = await mkdtemp(join(tmpdir(), 'pyruns-create-run-'))
+  await page.goto('/?token=pyruns-e2e-access-token')
+  const original = await (await page.request.get('/api/workspace')).json()
+  const starts: unknown[] = []
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.endsWith('/run')) starts.push(request.postDataJSON())
+  })
+  try {
+    await expect(await page.request.post('/api/launcher/open-shell-root', { data: { path: root } })).toBeOK()
+    await page.goto('/generator')
+    const run = page.getByRole('button', { name: 'Create & Run', exact: true })
+    const create = page.getByRole('button', { name: 'Create Shell Task', exact: true })
+    await expect(run).toBeDisabled()
+    await page.getByRole('textbox', { name: 'Task shell editor' }).fill('echo pyruns-shell-check')
+    await page.getByLabel('Append timestamp').uncheck()
+    await page.getByLabel('This device only').check()
+    await page.locator('[data-tour="generator-create"]').screenshot({ path: testInfo.outputPath('shell-actions.png') })
+    await create.click()
+    await expect(page.getByText('Created 1 shell task', { exact: true })).toBeVisible()
+    expect(starts).toEqual([])
+    await run.click()
+    await expect(page.getByRole('alert')).toContainText('already exists')
+    expect(starts).toEqual([])
+    await page.getByLabel('Append timestamp').check()
+    const created = page.waitForResponse('**/api/generator/create')
+    await run.dblclick()
+    const response = await created
+    expect(response.ok(), await response.text()).toBe(true)
+    const [task] = (await response.json()).items
+    expect(task.name).toMatch(/^task_/)
+    expect(task.task_source).toBe('local')
+    await expect(page.getByText(/^(Task submitted|Task queued)$/)).toBeVisible({ timeout: 15_000 })
+    expect(starts).toEqual([{ task_names: [task.name], max_workers: 1, created_task_identities: { [task.name]: task.task_identity } }])
+    const readTask = async (name: string) => (await page.request.get('/api/tasks/' + encodeURIComponent(name))).json()
+    await expect.poll(async () => (await readTask(task.name)).status, { timeout: 10_000 }).toBe('completed')
+    expect((await readTask(task.name)).run_index).toBe(1)
+    expect((await readTask('task')).status).toBe('pending')
+  } finally {
+    await page.request.post('/api/workspace/run-root', { data: { path: original.run_root } })
+    await rm(root, { recursive: true, force: true, maxRetries: 5 })
   }
 })
 

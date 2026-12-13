@@ -1,0 +1,275 @@
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
+import { Download, Maximize2, Minimize2, Pencil, RotateCcw, SlidersHorizontal, X } from 'lucide-react'
+import { useTranslation } from '@/i18n'
+import { useThemeStore } from '@/store'
+import { axisValue, nearest } from './trackSeries'
+import { dashes, drawPlot, formatValue, lineColor, savePlot } from './trackPlot'
+import { buildView, runLabel, type Card, type RunData, type Zoom } from './trackView'
+import { TrackOptions } from './TrackOptions'
+
+export default function TrackChart({ card, index, metrics, runs, revision, caption, resizing, focused, toggleFocus, change, remove }: {
+  card: Card
+  index: number
+  metrics: string[]
+  runs: RunData[]
+  revision: number
+  caption: string
+  resizing: boolean
+  focused: boolean
+  toggleFocus?: () => void
+  change: (card: Card) => void
+  remove: () => void
+}) {
+  const { t } = useTranslation()
+  const dark = useThemeStore(s => s.theme === 'dark')
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const plot = useRef<ReturnType<typeof drawPlot>>()
+  const [options, setOptions] = useState(false)
+  const [zoom, setZoom] = useState<Zoom>()
+  const [hover, setHover] = useState<number | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [box, setBox] = useState<{ x: number; y: number; toX: number; toY: number }>()
+  const title = card.title || card.metric
+  const cache = useMemo(() => ({}), [card, runs, zoom])
+  const [hidden, setHidden] = useState<{ owner: RunData[]; slots: number[] }>()
+  const display = useMemo(() => card.histogram ? { metric: card.metric, title: card.title, histogram: true } : card, [card])
+  const { lines: all, axis: axisName, issues, aggregating } = useMemo(
+    () => buildView(card, runs, zoom, cache), [card, runs, revision, zoom, cache],
+  )
+  const lines = useMemo(() => {
+    if (hidden?.owner !== runs) return all
+    const selected = all.filter(line => !hidden.slots.includes(line.slot))
+    return selected.length ? selected : all
+  }, [hidden, runs, all])
+  function toggleLine(slot: number) {
+    const slots = new Set(all.filter(line => !lines.includes(line)).map(line => line.slot))
+    if (slots.has(slot)) slots.delete(slot)
+    else slots.add(slot)
+    // Clicking the last visible trace restores the complete comparison.
+    setHidden(slots.size === all.length ? undefined : { owner: runs, slots: [...slots] })
+    setHover(null)
+  }
+  const histogram = !!card.histogram
+  const axis = axisName || t('Sample')
+  const palette = runs.length > 1 && !aggregating ? 0 : index
+  const color = lineColor(palette, dark)
+  // Snap to the closest actual sample across the visible curves, not just
+  // the first run. Shorter runs never extend beyond their own last step.
+  let primary = lines[0]
+  if (hover !== null && lines.length > 1) {
+    let distance = Infinity
+    for (const line of lines) {
+      const s = line.series
+      const delta = Math.abs(axisValue(s, s.points[nearest(s, hover)]) - hover)
+      if (delta < distance) { distance = delta; primary = line }
+    }
+  }
+  const series = primary?.series
+  const points = series?.points ?? []
+  const position = series && hover !== null ? nearest(series, hover) :
+    histogram ? points.reduce((best, p, i) => p.y > points[best].y ? i : best, 0) : points.length - 1
+  const focus = points[position]
+  const x = focus ? axisValue(series, focus) : 0
+  const labels = all.map(line => {
+    const p = line.series.points[!histogram && hover === null ? line.series.points.length - 1 : nearest(line.series, x)]
+    const outside = hover !== null && (x < axisValue(line.series, line.series.points[0]) ||
+      x > axisValue(line.series, line.series.points[line.series.points.length - 1]))
+    let value = outside ? '—' : formatValue(p.y) + (p.sd === undefined ? '' : ' ± ' + formatValue(p.sd))
+    if (p.bin) value = formatValue(p.y, 4) + '% · ' + p.bin.count
+    return { ...line, p, outside, hidden: !lines.includes(line), value, at: axisValue(line.series, p) }
+  })
+  const visible = labels.filter(l => !l.hidden)
+  const legend = !aggregating && all.length > 0 && (runs.length > 1 || all.length > 1 || all[0].slot !== 0)
+  const bin = focus?.bin
+  const range = bin ? formatValue(bin.from) + ' – ' + formatValue(bin.to) : ''
+  const sameRunIndex = runs.length > 1 && runs.every(r => r.run === runs[0].run)
+  const separateSteps = !histogram && hover === null && visible.some(l => l.at !== x)
+  const mode = histogram ? t('Histogram') : [card.logX && 'log X', card.logY && 'log Y', !aggregating && card.smoothing && 'EMA ' + card.smoothing,
+    aggregating && 'μ ± σ · n=' + runs.length].filter(Boolean).join(' · ')
+  const issue = issues.has('range') ? t('Range too large for a histogram') : issues.has('limit') ? t('Overview only. Raw cache limit reached.') :
+    issues.has('repeated') ? t('Repeated X values. Choose a unique axis.') :
+    issues.has('axis') ? t('Incompatible X axes. Choose a common axis.') :
+    issues.has('overlap') ? t('No shared steps') :
+    issues.has('missing') && (runs.length > 1 || card.extra?.length) ? t('Metric missing in a run') :
+    issues.has('log') ? t('Log scale excludes non-positive values') : ''
+  function reset(next?: Zoom) { setHover(null); setBox(undefined); setZoom(next) }
+  function apply(next: Card) { reset(); setHidden(undefined); setOptions(false); change(next) }
+  function coordinate(e: PointerEvent<HTMLCanvasElement>) {
+    const bounds = e.currentTarget.getBoundingClientRect()
+    const p = plot.current!
+    return { x: Math.min(p.right, Math.max(p.left, e.clientX - bounds.left)),
+      y: Math.min(p.bottom, Math.max(p.top, e.clientY - bounds.top)) }
+  }
+  function magnify() {
+    const p = plot.current
+    if (!p) return
+    const left = p.valueAt(p.left * .75 + p.right * .25), right = p.valueAt(p.left * .25 + p.right * .75)
+    if (right > left) reset({ left, right })
+  }
+  const guideX = plot.current?.x(x) ?? 0
+  const right = plot.current?.right ?? 0
+  const tooltipX = Math.max(0, Math.min(right - 260, guideX > right / 2 ? guideX - 270 : guideX + 10))
+  const picker = (
+    <select value={card.metric} aria-label={t('Chart metric')} title={card.metric}
+      onChange={event => apply({ ...card, metric: event.target.value, axis: undefined, extra: card.extra?.filter(k => k !== event.target.value) })}>
+      {!metrics.includes(card.metric) && <option value={card.metric}>{card.metric}</option>}
+      {metrics.map(key => <option key={key} value={key}>{key}</option>)}
+    </select>
+  )
+  useLayoutEffect(() => {
+    const el = canvas.current
+    if (resizing || !series || !el) return
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect
+      if (width < 50 || height < 36) return
+      const scale = Math.min(2, window.devicePixelRatio || 1)
+      el.width = Math.round(width * scale)
+      el.height = Math.round(height * scale)
+      const ctx = el.getContext('2d')!
+      ctx.scale(scale, scale)
+      plot.current = drawPlot(ctx, width, height, lines, display, palette, dark, zoom)
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [lines, display, dark, palette, resizing, zoom])
+
+  return (
+    <article className="track-card" aria-label={title}>
+      <div className="track-row">
+        <i className="track-swatch" style={{ background: color }} />
+        {editing ? (
+          <input autoFocus maxLength={80} defaultValue={title} aria-label={t('Chart name')}
+            className="track-name" onFocus={event => event.target.select()}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Enter') event.currentTarget.blur()
+              if (event.key === 'Escape') { event.currentTarget.value = title; event.currentTarget.blur() }
+            }}
+            onBlur={event => {
+              const name = event.currentTarget.value.trim()
+              change({ ...card, title: name === card.metric ? '' : name })
+              setEditing(false)
+            }} />
+        ) : (<>
+          {!card.title && picker}
+          <button className="track-name" title={t('Rename chart')} aria-label={t('Rename chart')} onClick={() => setEditing(true)}>
+            {card.title && <span className="truncate">{title}</span>}<Pencil size={12} />
+          </button>
+        </>)}
+        {zoom && <button className="track-icon active" onClick={() => reset()} title={t('Reset zoom')} aria-label={t('Reset zoom')}>
+          <RotateCcw size={15} />
+        </button>}
+        <button className={'track-icon' + (mode || card.extra?.length ? ' active' : '')} onClick={() => setOptions(true)}
+          title={t('Chart settings')} aria-label={t('Chart settings')}><SlidersHorizontal size={15} /></button>
+        {toggleFocus && (
+          <button className="track-icon" title={focused ? t('Restore chart grid') : t('Maximize chart')}
+            aria-label={focused ? t('Restore chart grid') : t('Maximize chart')} onClick={toggleFocus}>
+            {focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </button>
+        )}
+        <button className="track-icon" title={t('Save PNG')} aria-label={t('Save PNG')} disabled={!series}
+          onClick={() => series && savePlot(lines, display, palette, title,
+            [aggregating ? runs.map(runLabel).join(' / ') : caption, card.metric, histogram ? null : axis, mode].filter(Boolean).join('   ·   '),
+            caption + '-' + title, zoom)}>
+          <Download size={15} />
+        </button>
+        <button className="track-icon" title={t('Remove chart')} aria-label={t('Remove chart')} onClick={remove}>
+          <X size={15} />
+        </button>
+      </div>
+      <div className="track-row track-subhead">
+        {card.title ? picker : <span className="mr-auto truncate" title={mode}>
+          {mode || (series && t('{{count}} samples', { count: series.count }))}
+        </span>}
+        {card.title && mode && <span className="truncate" title={mode}>{mode}</span>}
+        {series && focus && <>
+          {(!histogram || !legend || hover !== null) && <span className="track-position" title={axis}>{histogram ?
+            (hover === null ? t('Peak bin') + ' ' : '') + range :
+            <>{axis} {!separateSteps && formatValue(x, 8)}</>}</span>}
+          {!legend && <strong style={{ color: lineColor(palette + lines[0].slot, dark) }} title={String(focus.y)}>
+            {visible[0].value}
+          </strong>}
+        </>}
+      </div>
+      {legend && <div className="track-legend">
+        {labels.map(({ label, value, at, slot, series, outside, hidden: off }) => <span key={slot}>
+          <button aria-pressed={!off} aria-label={label} title={outside || histogram ? label : label + ' · ' + axis + ' ' + at + ' · ' + value}
+            onClick={() => toggleLine(slot)}>
+            <svg width="17" height="10" aria-hidden="true"><path d="M0 5H17" fill="none" stroke={lineColor(palette + slot, dark)}
+              strokeWidth={histogram ? 6 : 2.5} strokeDasharray={histogram ? undefined : dashes[slot].join(' ')} /></svg>
+            <span className="truncate">{sameRunIndex && slot < runs.length ? runs[slot].task : label}</span>{separateSteps && <span>@{formatValue(at, 7)}</span>}<b>{off ? '—' : histogram ? 'n=' + series.count : value}</b>
+          </button>
+        </span>)}
+      </div>}
+      {series && focus ? (
+        <div className="track-plot">
+          {issue && <span className="track-warning" title={issue}>{issue}</span>}
+          <canvas ref={canvas} tabIndex={0} role="img"
+            data-histogram={histogram}
+            title={histogram ? t('Histogram') : t('Drag to zoom. Double-click to reset.')}
+            aria-label={histogram ? [title, mode, range, ...visible.map(l => l.label + ' ' + l.value)].join(' · ') : t('{{metric}} · {{count}} samples · {{axis}} {{x}} · {{value}}', {
+              metric: card.metric, count: series.count, axis, x, value: focus.y,
+            }) + (legend || aggregating ? ' · ' + visible.map(l => l.label + ' ' + l.value).join(', ') : '')}
+            onPointerDown={e => {
+              if (histogram || e.button !== 0 || !plot.current) return
+              e.currentTarget.setPointerCapture(e.pointerId)
+              const start = coordinate(e)
+              setHover(null)
+              setBox({ ...start, toX: start.x, toY: start.y })
+            }}
+            onPointerMove={e => {
+              if (!plot.current) return
+              const pos = coordinate(e)
+              if (box) setBox({ ...box, toX: pos.x, toY: pos.y })
+              else setHover(plot.current.valueAt(pos.x))
+            }}
+            onPointerUp={e => {
+              const p = plot.current
+              if (!box || !p) return
+              const end = coordinate(e)
+              setBox(undefined)
+              if (Math.abs(end.x - box.x) < 6) return
+              const left = p.valueAt(Math.min(end.x, box.x)), right = p.valueAt(Math.max(end.x, box.x))
+              if (left >= right) return
+              const vertical = Math.abs(end.y - box.y) > 10
+              reset({ left, right, bottom: vertical ? p.yAt(Math.max(end.y, box.y)) : undefined,
+                top: vertical ? p.yAt(Math.min(end.y, box.y)) : undefined })
+            }}
+            onLostPointerCapture={() => setBox(undefined)} onDoubleClick={() => reset()}
+            onPointerLeave={() => setHover(null)} onBlur={() => setHover(null)}
+            onKeyDown={e => {
+              if (!histogram && (e.key === '+' || e.key === '=')) magnify()
+              else if (e.key === '-' || e.key === '0' || (e.key === 'Escape' && (zoom || box))) reset()
+              else if (e.key === 'ArrowLeft') setHover(axisValue(series, points[Math.max(0, position - 1)]))
+              else if (e.key === 'ArrowRight') setHover(axisValue(series, points[Math.min(points.length - 1, position + 1)]))
+              else if (e.key === 'Home') setHover(axisValue(series, points[0]))
+              else if (e.key === 'End') setHover(axisValue(series, points[points.length - 1]))
+              else if (e.key === 'Escape') setHover(null)
+              else return
+              e.preventDefault()
+              e.stopPropagation()
+            }} />
+          {box && <div className="track-brush" style={{ left: Math.min(box.x, box.toX), width: Math.abs(box.toX - box.x),
+            top: Math.abs(box.y - box.toY) > 10 ? Math.min(box.y, box.toY) : plot.current?.top,
+            height: Math.abs(box.y - box.toY) > 10 ? Math.abs(box.y - box.toY) : plot.current && plot.current.bottom - plot.current.top }} />}
+          {!resizing && hover !== null && plot.current && (
+            <div className="track-guide" style={{ left: guideX }}>
+              {visible.map(({ p, slot, at, outside }) => !outside &&
+                (zoom?.top === undefined || p.y <= zoom.top) && (zoom?.bottom === undefined || p.y >= zoom.bottom) &&
+                !histogram && <i key={slot} style={{ background: lineColor(palette + slot, dark),
+                top: plot.current!.y(p.y) - 9, left: plot.current!.x(at) - guideX - 5 }} />)}
+            </div>
+          )}
+          {!resizing && hover !== null && plot.current && legend && (
+            <div className="track-tooltip" style={{ left: tooltipX }}>
+              {histogram && <b>{range}</b>}
+              {visible.map(l => <div key={l.slot}><span>{l.label}</span>
+                <span>{!histogram && !l.outside && axis + ' ' + formatValue(l.at, 7)}</span><b>{l.value}</b></div>)}
+            </div>
+          )}
+        </div>
+      ) : <p className="track-empty">{issue || (zoom ? t('No samples in this range') : t('Waiting for this metric…'))}</p>}
+      {options && <TrackOptions card={card} metrics={metrics} runs={runs} close={() => setOptions(false)} apply={apply} />}
+    </article>
+  )
+}

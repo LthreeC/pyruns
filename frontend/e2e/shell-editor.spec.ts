@@ -25,6 +25,27 @@ async function expectLines(editor: Locator, lines: string[]) {
   await expect.poll(() => editor.locator('.cm-line').allTextContents()).toEqual(lines)
 }
 
+test('Create & Run keeps the created task accessible when launch is unconfirmed', async ({ page }) => {
+  const { editor } = await openShellEditor(page, 'bash', 'Bash')
+  const task = { name: 'trial_2', task_identity: 'new-task', status: 'pending' }
+  let creates = 0, starts = 0
+  await page.route('**/api/generator/create', route => {
+    creates++
+    return route.fulfill({ json: { count: 1, task_kind: 'shell', items: [task] } })
+  })
+  await page.route('**/api/tasks/batch/run?*', route => {
+    starts++
+    return route.fulfill({ status: 503, json: { detail: 'Runner unavailable' } })
+  })
+  await editor.fill('echo trial')
+  await page.getByRole('button', { name: 'Create & Run' }).click()
+  await expect(page.getByRole('alert')).toContainText('Runner unavailable')
+  await expect(page.getByText('Created 1 shell task', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Open in Manager' })).toBeEnabled()
+  await expect(editor).toContainText('echo trial')
+  expect([creates, starts]).toEqual([1, 1])
+})
+
 for (const [kind, name, marker] of [
   ['bash', 'Bash', '#'],
   ['powershell', 'PowerShell', '#'],

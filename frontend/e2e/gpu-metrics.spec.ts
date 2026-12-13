@@ -168,18 +168,17 @@ test('GPU rules preserve old policies until migrated to CUDA_VISIBLE_DEVICES', a
   await expect(await page.request.patch(runtimePath, { data: { global_env: {} } })).toBeOK()
 })
 
-test('GPU workspace fallback preserves legacy utilization limits when runtime loading fails', async ({ page }) => {
+test('GPU workspace fallback preserves fixed devices and idle limits when runtime loading fails', async ({ page }) => {
   await page.route('**/api/workspace', async route => {
     const response = await route.fetch()
     const workspace = await response.json()
-    delete workspace.settings.gpu_scheduler_min_idle_pct
     Object.assign(workspace.settings, {
       gpu_scheduler_enabled: true,
       gpu_scheduler_task_mode: 'MULTI',
       gpu_scheduler_gpus_per_task: 2,
-      gpu_scheduler_selection_mode: 'MANUAL',
+      gpu_scheduler_selection_mode: 'specified',
       gpu_scheduler_device_ids: [0, 1],
-      gpu_scheduler_compute_used_pct: 10,
+      gpu_scheduler_min_idle_pct: 90,
       gpu_scheduler_max_wait_seconds: 900,
     })
     await route.fulfill({ json: workspace })

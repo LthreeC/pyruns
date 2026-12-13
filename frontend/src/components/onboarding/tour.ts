@@ -45,8 +45,8 @@ const steps: TourStep[] = [
   },
   {
     target: 'generator-create', route: '/generator',
-    title: 'Create first, run later',
-    description: 'Set a task name and create the task here. Batch parameters can be previewed before creation. Creating a task does not start it.',
+    title: 'Create a task',
+    description: 'Save tasks to run later in Manager, or choose Create & Run to submit a Shell task immediately. You can preview Python batches before creating them.',
   },
   {
     target: 'manager', route: '/generator', click: 'next', next: 'Open Manager',

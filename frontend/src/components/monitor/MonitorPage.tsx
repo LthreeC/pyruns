@@ -1,6 +1,8 @@
 import { t, useTranslation } from '@/i18n'
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -15,6 +17,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import '@xterm/xterm/css/xterm.css'
 import {
+  ChartLine,
   ChevronDown,
   ChevronUp,
   Cpu,
@@ -89,6 +92,8 @@ import { taskDetailRefreshKey } from '@/utils/taskSnapshots'
 import { summarizeGpuWait } from '@/utils/gpuWait'
 import { formatElapsedDuration } from '@/utils/taskRuntime'
 import { canStopTask, describeTaskStop, taskStopFeedback } from '@/utils/taskStop'
+
+const TrackPanel = lazy(() => import('./TrackPanel'))
 
 type TerminalFrame = {
   key: string
@@ -250,6 +255,8 @@ export default function MonitorPage() {
   const [compactSearchFocused, setCompactSearchFocused] = useState(false)
   const [exportMode, setExportMode] = useState(false)
   const [exportOptionsOpen, setExportOptionsOpen] = useState(false)
+  const [openChartKey, setOpenChartKey] = useState<string | null>(null)
+  const closeCharts = useCallback(() => setOpenChartKey(null), [])
   const [detailTask, setDetailTask] = useState<Task | null>(null)
   const detailTaskRef = useRef(detailTask)
   const detailRequestSeqRef = useRef(0)
@@ -267,6 +274,19 @@ export default function MonitorPage() {
   const xtermRef = useRef<XTerminal | null>(null)
   const terminalWriterRef = useRef<ReturnType<typeof createTerminalLogWriter> | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
+  const resizingCharts = useRef(false)
+  const fitTerminal = useCallback(() => {
+    if (resizingCharts.current) return
+    try {
+      fitAddonRef.current?.fit()
+    } catch {
+      // The current terminal can be detached during a task switch.
+    }
+  }, [])
+  const onChartResize = useCallback((active: boolean) => {
+    resizingCharts.current = active
+    if (!active) fitTerminal()
+  }, [fitTerminal])
   const searchAddonRef = useRef<SearchAddon | null>(null)
   const terminalViews = useRef(new Map<string, MonitorTerminalView>())
   const activeView = useRef<MonitorTerminalView | null>(null)
@@ -322,6 +342,13 @@ export default function MonitorPage() {
   selectedTaskRef.current = selectedTask
   const runLogName = selectedTask ? `run${Math.max(selectedTask.run_index || 1, 1)}.log` : ''
   const liveLogName = selectedTask?.status === 'queued' ? QUEUE_LOG_NAME : runLogName
+  const chartLog = logMatch?.log_file || requestedLog || selectedLog
+  const chartRun = Number(/^run(\d+)\.log$/.exec(chartLog || '')?.[1] ?? selectedTask?.run_index ?? 0)
+  const chartKey = JSON.stringify([workspaceEpoch, workspaceKey, selectedTaskName, selectedTask?.task_identity, chartRun])
+  const chartsOpen = openChartKey === chartKey
+  // Opt in for this selection only. Even the first render after switching
+  // must not mount the next run's charts or start a metrics request.
+  useEffect(closeCharts, [chartKey, closeCharts])
   const isFollowingQueuedTask = queuedLiveLogTaskRef.current.taskName === selectedTask?.name
   const isLive = Boolean(!logMatch && selectedTask && (
     (selectedTask.status === 'queued' && (!selectedLog || selectedLog === QUEUE_LOG_NAME))
@@ -936,19 +963,11 @@ export default function MonitorPage() {
     if (!term || !fitAddon || !container) return
     term.options.lineHeight = monitorLineHeight
 
-    const fitTerminal = () => {
-      try {
-        fitAddon.fit()
-      } catch {
-        // Ignore transient size errors while the panel is mounting.
-      }
-    }
-
     fitTerminal()
     const observer = new ResizeObserver(fitTerminal)
     observer.observe(container)
     return () => observer.disconnect()
-  }, [monitorLineHeight, viewKey, loading])
+  }, [monitorLineHeight, viewKey, loading, fitTerminal])
 
   const renderKey = `${workspaceKey}::${selectedTaskName ?? ''}::${selectedLog || ''}::${logGeneration}`
   const shouldShowNoLogPlaceholder = !loading && availableLogs.length === 0 && !selectedLog
@@ -2056,6 +2075,14 @@ export default function MonitorPage() {
                   </div>
                 )}
 
+                <ActionButton icon={<ChartLine className="h-4 w-4" />}
+                  variant={chartsOpen ? 'accentTint' : 'ghost'}
+                  aria-expanded={chartsOpen} aria-controls={chartsOpen ? 'monitor-charts' : undefined}
+                  title={t('Metric charts')} aria-label={t('Charts')}
+                  className="!rounded-none max-[900px]:px-2 max-[900px]:[&>span]:sr-only"
+                  onClick={() => setOpenChartKey(chartsOpen ? null : chartKey)}>
+                  {t('Charts')}
+                </ActionButton>
                 <ActionButton
                   icon={<PanelRightOpen className="h-3.5 w-3.5" />}
                   variant="ghost"
@@ -2178,99 +2205,108 @@ export default function MonitorPage() {
           </div>
         )}
 
-        <div className="monitor-log-output relative min-h-0 flex-1 overflow-hidden" aria-busy={loading}>
-          {selectedTaskName ? (
-            <>
-              <div
-                ref={termContainerRef}
-                className="monitor-terminal-shell h-full w-full"
-                role="region"
-                tabIndex={-1}
-                aria-label={t('Read-only logs for {{name}}', { name: selectedTask?.display_name ?? selectedTaskName })}
-              />
-              {loading && (
-                <div className={clsx('pointer-events-none absolute z-10 flex text-xs text-[#cbd5e1]', showingPreviousView
-                  ? 'right-2 top-2' : 'monitor-loading-overlay inset-0 items-center justify-center')} role="status">
-                  <span className="inline-flex items-center gap-2 rounded-md border border-[#303136] bg-[#18181b] px-3 py-2">
-                    <LoaderCircle className="h-4 w-4 motion-safe:animate-spin" />
-                    {showingPreviousView ? t("Checking for new output…") : t("Loading log…")}
-                  </span>
-                </div>
-              )}
-              {terminalSearchOpen && (
-                <form
-                  role="search"
-                  className="absolute right-3 top-3 z-20 flex w-[calc(100%-1.5rem)] max-w-[26rem] items-center gap-1 rounded-md border border-[#454545] bg-[#252526] px-1.5 py-1 text-[#cccccc] shadow-[0_2px_10px_rgba(0,0,0,0.45)]"
-                  onSubmit={event => {
-                    event.preventDefault()
-                    runPendingTerminalSearchNow('next')
-                  }}
-                >
-                  <Search className="h-3.5 w-3.5 flex-none text-[#8b949e]" />
-                  <input
-                    ref={terminalSearchInputRef}
-                    defaultValue=""
-                    onChange={event => scheduleTerminalSearch(event.target.value)}
-                    onKeyDown={event => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault()
-                        runPendingTerminalSearchNow(event.shiftKey ? 'previous' : 'next')
-                      }
-                      if (event.key === 'Escape') {
-                        event.preventDefault()
-                        closeTerminalSearch()
-                      }
-                    }}
-                    placeholder={t("Search logs")}
-                    aria-label={t("Search terminal logs")}
-                    className="touch-input min-w-0 flex-1 bg-transparent px-1 py-0.5 text-xs text-[#cccccc] caret-[#cccccc] outline-none selection:bg-[#264f78] selection:text-white placeholder:text-[#6f7787]"
-                  />
-                  <span
-                    role="status"
-                    aria-live="polite"
-                    aria-atomic="true"
-                    className={clsx(
-                      'min-w-[3.25rem] text-right text-2xs',
-                      terminalSearchStatus === 'No match' ? 'text-[#f48771]' : 'text-[#a0a6b1]',
-                    )}
-                  >
-                    {t(terminalSearchStatus)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => runPendingTerminalSearchNow('previous')}
-                    className="touch-target rounded-md p-1 text-[#a0a6b1] transition-colors hover:bg-[#2a2d2e] hover:text-[#f0f0f0] focus:outline-none focus:ring-2 focus:ring-[#007acc]/40"
-                    title={t("Previous match")}
-                    aria-label={t("Previous match")}
-                  >
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => runPendingTerminalSearchNow('next')}
-                    className="touch-target rounded-md p-1 text-[#a0a6b1] transition-colors hover:bg-[#2a2d2e] hover:text-[#f0f0f0] focus:outline-none focus:ring-2 focus:ring-[#007acc]/40"
-                    title={t("Next match")}
-                    aria-label={t("Next match")}
-                  >
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => closeTerminalSearch()}
-                    className="touch-target rounded-md p-1 text-[#a0a6b1] transition-colors hover:bg-[#2a2d2e] hover:text-[#f0f0f0] focus:outline-none focus:ring-2 focus:ring-[#007acc]/40"
-                    title={t("Close search")}
-                    aria-label={t("Close terminal search")}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-              )}
-            </>
-          ) : (
-            <div className="flex h-full min-w-0 items-center justify-center px-4">
-              <EmptyState title={t("No task selected")} description={t("Select a task from the sidebar to inspect logs")} />
-            </div>
+        <div className="monitor-split flex min-h-0 flex-1 flex-col">
+          {chartsOpen && selectedTask && (
+            <Suspense fallback={null}>
+              <TrackPanel key={chartKey} onClose={closeCharts} onResize={onChartResize}
+                workspace={workspaceKey} task={selectedTask.name} run={chartRun} visible={pageVisible}
+                live={chartRun === selectedTask.run_index && ['running', 'unavailable'].includes(selectedTask.status)} />
+            </Suspense>
           )}
+          <div id="monitor-log-output" className="monitor-log-output relative min-h-0 flex-1 overflow-hidden" aria-busy={loading}>
+            {selectedTaskName ? (
+              <>
+                <div
+                  ref={termContainerRef}
+                  className="monitor-terminal-shell h-full w-full"
+                  role="region"
+                  tabIndex={-1}
+                  aria-label={t('Read-only logs for {{name}}', { name: selectedTask?.display_name ?? selectedTaskName })}
+                />
+                {loading && (
+                  <div className={clsx('pointer-events-none absolute z-10 flex text-xs text-[#cbd5e1]', showingPreviousView
+                    ? 'right-2 top-2' : 'monitor-loading-overlay inset-0 items-center justify-center')} role="status">
+                    <span className="inline-flex items-center gap-2 rounded-md border border-[#303136] bg-[#18181b] px-3 py-2">
+                      <LoaderCircle className="h-4 w-4 motion-safe:animate-spin" />
+                      {showingPreviousView ? t("Checking for new output…") : t("Loading log…")}
+                    </span>
+                  </div>
+                )}
+                {terminalSearchOpen && (
+                  <form
+                    role="search"
+                    className="absolute right-3 top-3 z-20 flex w-[calc(100%-1.5rem)] max-w-[26rem] items-center gap-1 rounded-md border border-[#454545] bg-[#252526] px-1.5 py-1 text-[#cccccc] shadow-[0_2px_10px_rgba(0,0,0,0.45)]"
+                    onSubmit={event => {
+                      event.preventDefault()
+                      runPendingTerminalSearchNow('next')
+                    }}
+                  >
+                    <Search className="h-3.5 w-3.5 flex-none text-[#8b949e]" />
+                    <input
+                      ref={terminalSearchInputRef}
+                      defaultValue=""
+                      onChange={event => scheduleTerminalSearch(event.target.value)}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault()
+                          runPendingTerminalSearchNow(event.shiftKey ? 'previous' : 'next')
+                        }
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          closeTerminalSearch()
+                        }
+                      }}
+                      placeholder={t("Search logs")}
+                      aria-label={t("Search terminal logs")}
+                      className="touch-input min-w-0 flex-1 bg-transparent px-1 py-0.5 text-xs text-[#cccccc] caret-[#cccccc] outline-none selection:bg-[#264f78] selection:text-white placeholder:text-[#6f7787]"
+                    />
+                    <span
+                      role="status"
+                      aria-live="polite"
+                      aria-atomic="true"
+                      className={clsx(
+                        'min-w-[3.25rem] text-right text-2xs',
+                        terminalSearchStatus === 'No match' ? 'text-[#f48771]' : 'text-[#a0a6b1]',
+                      )}
+                    >
+                      {t(terminalSearchStatus)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => runPendingTerminalSearchNow('previous')}
+                      className="touch-target rounded-md p-1 text-[#a0a6b1] transition-colors hover:bg-[#2a2d2e] hover:text-[#f0f0f0] focus:outline-none focus:ring-2 focus:ring-[#007acc]/40"
+                      title={t("Previous match")}
+                      aria-label={t("Previous match")}
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runPendingTerminalSearchNow('next')}
+                      className="touch-target rounded-md p-1 text-[#a0a6b1] transition-colors hover:bg-[#2a2d2e] hover:text-[#f0f0f0] focus:outline-none focus:ring-2 focus:ring-[#007acc]/40"
+                      title={t("Next match")}
+                      aria-label={t("Next match")}
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => closeTerminalSearch()}
+                      className="touch-target rounded-md p-1 text-[#a0a6b1] transition-colors hover:bg-[#2a2d2e] hover:text-[#f0f0f0] focus:outline-none focus:ring-2 focus:ring-[#007acc]/40"
+                      title={t("Close search")}
+                      aria-label={t("Close terminal search")}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
+                )}
+              </>
+            ) : (
+              <div className="flex h-full min-w-0 items-center justify-center px-4">
+                <EmptyState title={t("No task selected")} description={t("Select a task from the sidebar to inspect logs")} />
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

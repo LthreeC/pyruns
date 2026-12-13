@@ -13,7 +13,7 @@ import {
   useToastStore,
 } from '@/store'
 import type { SystemInfo, UiScheduledOperation, UiUpdateResponse, UiVersionCheck } from '@/types'
-import { t, translateMessage, useTranslation } from '@/i18n'
+import { t, useTranslation } from '@/i18n'
 import CopyButton from '@/components/shared/CopyButton'
 
 const RESTART_POLL_MS = 500
@@ -31,11 +31,9 @@ interface UpdateFailure {
   title: string
   detail: string
   operation: FullProcessOperation
-  retryable?: boolean
 }
 
 const RESTART_DESCRIPTION = 'This restarts this Web UI using the files on disk. Tasks continue running. Save open drafts before continuing.'
-const LEGACY_RESTART_REFUSAL = 'The running UI already matches the installed Pyruns version.'
 
 function hasUnsavedWork() {
   return useRuntimeStore.getState().dirty || useGeneratorStore.getState().dirty
@@ -190,10 +188,10 @@ export default function UpdateControl({ compact, showVersion, showRestartLabel }
   const reportedResults = useRef(new Set<string>())
   const notify = useToastStore(state => state.notify)
   const updateSupported = systemInfo?.update_supported === true
-  const restartSupported = systemInfo?.restart_supported ?? systemInfo?.update_supported ?? false
+  const restartSupported = systemInfo?.restart_supported === true
 
-  const showFailure = useCallback((title: string, detail: string, operation: FullProcessOperation = 'update', retryable = true) => {
-    setFailure({ title, detail, operation, retryable })
+  const showFailure = useCallback((title: string, detail: string, operation: FullProcessOperation = 'update') => {
+    setFailure({ title, detail, operation })
     setFailureOpen(true)
   }, [])
   useEffect(() => {
@@ -466,12 +464,7 @@ export default function UpdateControl({ compact, showVersion, showRestartLabel }
       await handleOperationResponse(response, 'restart')
     } catch (error) {
       setOperation(null)
-      const legacy = error instanceof api.ApiError
-        && (error.status === 404 || error.status === 405 || error.message === LEGACY_RESTART_REFUSAL)
-      const detail = legacy
-        ? t('This service is running an older Pyruns build. Stop it from its original terminal, then run pyr ui from the environment with the updated build.')
-        : errorMessage(error)
-      showFailure(t('Could not restart Pyruns'), detail, 'restart', !legacy)
+      showFailure(t('Could not restart Pyruns'), errorMessage(error), 'restart')
     }
   }, [checking, handleOperationResponse, operation, restartSupported, showFailure])
 
@@ -521,9 +514,7 @@ export default function UpdateControl({ compact, showVersion, showRestartLabel }
   )
   const interactiveClass = 'enabled:hover:bg-surface-overlay enabled:hover:text-txt-primary disabled:opacity-60'
   const readingStatusLabel = t('Reading Pyruns status…')
-  const unavailableReason = updateUnavailable && systemInfo
-    ? translateMessage(systemInfo.update_unavailable_reason || 'Pyruns updates are unavailable on this server.')
-    : undefined
+  const unavailableReason = updateUnavailable && systemInfo ? t('Pyruns updates are unavailable on this server.') : undefined
   const restartLabel = !systemInfo ? readingStatusLabel
     : !restartSupported ? t('UI restart is unavailable on this server.')
     : restartRequired ? t('Restart Pyruns to load installed version {{installed}}; this interface is running {{current}}', {
@@ -592,10 +583,10 @@ export default function UpdateControl({ compact, showVersion, showRestartLabel }
         <div className="flex flex-wrap justify-end gap-2">
           <CopyButton value={failure?.detail || ''} text={t('Copy failure details')} label={t('Copy failure details')} />
           <button type="button" onClick={closeFailure} className="touch-target min-h-11 rounded-md border border-border px-3 text-sm">{t('Close')}</button>
-          {failure?.retryable !== false && <button type="button" disabled={busy || Boolean(waiting) || reloadReady || !(failure?.operation === 'restart' ? restartSupported : updateSupported)} onClick={() => {
+          <button type="button" disabled={busy || Boolean(waiting) || reloadReady || !(failure?.operation === 'restart' ? restartSupported : updateSupported)} onClick={() => {
             setFailure(null)
             void (failure?.operation === 'restart' ? startRestart() : startUpdate())
-          }} className="touch-target min-h-11 rounded-md bg-accent px-3 text-sm text-white disabled:opacity-50">{t('Retry')}</button>}
+          }} className="touch-target min-h-11 rounded-md bg-accent px-3 text-sm text-white disabled:opacity-50">{t('Retry')}</button>
         </div>
       </dialog>
     </>

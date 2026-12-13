@@ -44,7 +44,7 @@ test('the sidebar keeps its version and controls visible while shared updates ar
   else await page.addInitScript(() => localStorage.setItem('pyruns.sidebarWidth', '336'))
   let finishStatus!: () => void
   const statusReady = new Promise<void>(resolve => { finishStatus = resolve })
-  const reason = 'Shared Pyruns update coordination has not responded yet.'
+  const reason = 'Pyruns updates are unavailable on this server.'
   const runningVersion = '0.3.24.1'
   let installedVersion = runningVersion
   let available = false
@@ -56,7 +56,6 @@ test('the sidebar keeps its version and controls visible while shared updates ar
       version: runningVersion, installed_version: installedVersion, restart_required: restartRequired,
       restart_supported: true, instance_id: 'shared-instance', update_supported: available,
       update_state: restartRequired ? 'restart_required' : available ? 'idle' : 'unavailable',
-      update_unavailable_reason: available ? undefined : reason,
       last_update: null,
     } })
   })
@@ -121,7 +120,7 @@ test('idle UI update confirms, waits for a new instance, and reloads', async ({ 
       installed_version: restarted ? '0.4.0' : '0.3.0',
       restart_required: false,
       instance_id: restarted ? 'new-instance' : 'old-instance',
-      update_supported: true,
+      restart_supported: true, update_supported: true,
       update_state: 'idle',
       last_update: restarted
         ? {
@@ -160,8 +159,8 @@ test('idle UI update confirms, waits for a new instance, and reloads', async ({ 
 
   await page.goto('/?token=pyruns-e2e-access-token')
   const updateButton = page.getByRole('button', { name: /Check for Pyruns updates.*0\.3\.0/ })
-  const legacyRestart = page.locator('[data-sidebar-header]').getByRole('button', { name: 'Restart UI', exact: true })
-  await expect(legacyRestart).toBeEnabled()
+  const restartButton = page.locator('[data-sidebar-header]').getByRole('button', { name: 'Restart UI', exact: true })
+  await expect(restartButton).toBeEnabled()
   const homeLink = page.getByRole('link', { name: 'Home' })
   await expect(updateButton).toBeVisible()
   const updateBox = await updateButton.boundingBox()
@@ -196,7 +195,7 @@ test('busy update is refused without waiting and can be retried after tasks fini
       installed_version: restarted ? '0.4.0' : '0.3.0',
       restart_required: false,
       instance_id: restarted ? 'new-instance' : 'old-instance',
-      update_supported: true, update_state: 'idle', last_update: null,
+      restart_supported: true, update_supported: true, update_state: 'idle', last_update: null,
     },
   }))
   await page.route('**/api/system/update/check', route => route.fulfill({
@@ -248,7 +247,7 @@ test('scheduled restart leaves the UI available and can be cancelled before it s
       installed_version: '0.4.0',
       restart_required: state !== 'idle',
       instance_id: state === 'idle' ? 'new-instance' : 'old-instance',
-      update_supported: true, update_state: state, last_update: null,
+      restart_supported: true, update_supported: true, update_state: state, last_update: null,
       scheduled_operation: state === 'waiting' ? scheduled : null,
     },
   }))
@@ -297,11 +296,11 @@ test('scheduled restart leaves the UI available and can be cancelled before it s
   expect(restartRequests).toBe(2)
 })
 
-test('update wait stops immediately when shared coordination aborts', async ({ page }) => {
+test('update wait stops when the same server returns to idle', async ({ page }) => {
   await page.route('**/api/system/info', route => route.fulfill({
     json: {
       version: '0.3.0', installed_version: '0.3.0', restart_required: false,
-      instance_id: 'same-instance', update_supported: true, update_state: 'idle', last_update: null,
+      instance_id: 'same-instance', restart_supported: true, update_supported: true, update_state: 'idle', last_update: null,
     },
   }))
   await page.route('**/api/system/update/check', route => route.fulfill({
@@ -336,7 +335,7 @@ test('failed update keeps copyable details across closing and reload, then allow
   await page.route('**/api/system/info', route => route.fulfill({
     json: {
       version: '0.3.0', installed_version: '0.3.0', restart_required: false,
-      instance_id: 'failed-instance', update_supported: true, update_state: 'idle',
+      instance_id: 'failed-instance', restart_supported: true, update_supported: true, update_state: 'idle',
       last_update: {
         ok: false, previous_version: '0.3.0', installed_version: '0.3.0', exit_code: 1,
         error: 'No matching distribution found for pyruns>=0.4.0',
@@ -383,7 +382,7 @@ test('update wait exits with a retryable error when the backend never restarts',
         installed_version: '0.3.3',
         restart_required: false,
         instance_id: 'stuck-instance',
-        update_supported: true,
+        restart_supported: true, update_supported: true,
       update_state: updateStarted ? 'restarting' : 'idle',
         last_update: null,
       },
@@ -440,7 +439,7 @@ test('update progress shows acknowledged and disconnected stages with elapsed ti
   let disconnected = false
   await page.route('**/api/system/info', route => disconnected ? route.abort('connectionrefused') : route.fulfill({ json: {
     version: '0.3.0', installed_version: '0.3.0', restart_required: false,
-    instance_id: 'progress-instance', update_supported: true,
+    instance_id: 'progress-instance', restart_supported: true, update_supported: true,
     update_state: started ? 'restarting' : 'idle', last_update: null,
   } }))
   await page.route('**/api/system/update/check', route => route.fulfill({ json: {
@@ -476,7 +475,7 @@ test('update control reports the current PyPI release without restarting', async
       installed_version: '0.3.0',
       restart_required: false,
       instance_id: 'current-instance',
-      update_supported: true,
+      restart_supported: true, update_supported: true,
       update_state: 'idle',
       last_update: null,
     },
@@ -567,14 +566,13 @@ for (const installed of ['0.3.0', '0.4.0']) test(`manual restart loads disk file
   expect(updateRequests).toBe(0)
 })
 
-for (const [status, detail] of [
-  [404, 'Not Found'],
-  [503, 'The running UI already matches the installed Pyruns version.'],
-] as const) test(`legacy restart refusal (${status}) explains how to reload the server`, async ({ page }) => {
+test('restart errors show the server detail and offer the right retry', async ({ page }) => {
+  const status = 503
+  const detail = 'This Pyruns interface is already shutting down.'
   let updateChecks = 0
   await page.route('**/api/system/info', route => route.fulfill({ json: {
     version: '0.3.0', installed_version: '0.3.0', restart_required: false,
-    instance_id: 'legacy-instance', update_supported: true, update_state: 'idle', last_update: null,
+    instance_id: 'unavailable-instance', restart_supported: true, update_supported: true, update_state: 'idle', last_update: null,
   } }))
   await page.route('**/api/system/restart', route => route.fulfill({ status, json: { detail } }))
   await page.route('**/api/system/update/check', route => {
@@ -589,8 +587,8 @@ for (const [status, detail] of [
   await page.getByRole('dialog', { name: 'Restart this Web UI?' })
     .getByRole('button', { name: 'Restart UI', exact: true }).click()
   const failure = page.getByRole('dialog', { name: 'Could not restart Pyruns' })
-  await expect(failure).toContainText('run pyr ui from the environment with the updated build')
-  await expect(failure.getByRole('button', { name: 'Retry' })).toHaveCount(0)
+  await expect(failure).toContainText(detail)
+  await expect(failure.getByRole('button', { name: 'Retry' })).toBeEnabled()
   expect(updateChecks).toBe(0)
   await failure.getByRole('button', { name: 'Close' }).click()
   await expect(restart).toBeFocused()
@@ -643,7 +641,7 @@ test('a shared backend restart reloads a non-initiating interface', async ({ pag
       installed_version: restarted ? '0.4.0' : '0.3.0',
       restart_required: false,
       instance_id: restarted ? 'shared-new-instance' : 'shared-old-instance',
-      update_supported: true,
+      restart_supported: true, update_supported: true,
       update_state: 'idle',
       last_update: null,
     },

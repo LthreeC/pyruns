@@ -346,6 +346,19 @@ async function streamTaskSearch(url: string, onProgress: (page: TaskPage) => voi
 export const getTask = (name: string, refresh = true, summary = false, signal?: AbortSignal) =>
   request<Task>(`/api/tasks/${encodeURIComponent(name)}?refresh=${refresh}&include_tracks=false${summary ? '&summary=true' : ''}`, { signal })
 
+export interface TrackPage {
+  live?: boolean
+  cursor: string
+  reset: boolean
+  more: boolean
+  series: Record<string, (number | null)[]>
+}
+
+export const getRunTracks = (name: string, run: number, cursor: string, signal: AbortSignal) =>
+  request<TrackPage>(
+    `/api/tasks/${encodeURIComponent(name)}/runs/${run}/tracks?cursor=${encodeURIComponent(cursor)}`, { signal },
+  )
+
 export const getRunInput = (name: string, run: number, signal?: AbortSignal) =>
   request<{ schema_version: 1; task_name: string; run_index: number; input: RunInput | null }>(
     `/api/tasks/${encodeURIComponent(name)}/runs/${run}/input`, { signal },

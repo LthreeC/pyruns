@@ -27,6 +27,7 @@ import {
   ListChecks,
   Loader2,
   Pin,
+  Play,
   Search,
   Terminal,
   UnfoldVertical,
@@ -42,7 +43,7 @@ import CodeTextEditor from '@/components/shared/CodeTextEditor'
 import ToggleSwitch from '@/components/shared/ToggleSwitch'
 import { PARAM_TYPE_STYLES } from '@/theme/tokens'
 import * as api from '@/api'
-import type { GeneratorPreview, PreviewItem, ShellRuntimeInfo, TemplateContent } from '@/types'
+import type { GeneratorPreview, GeneratorResult, PreviewItem, ShellRuntimeInfo, TemplateContent } from '@/types'
 import { parseConfigYaml, parseIntegerInput, stringifyConfigYaml } from '@/utils/configYaml'
 import {
   configPathId, configPathFromId, formatConfigPath, getConfigValue,
@@ -60,7 +61,7 @@ const DEFAULT_TREE_OUTLINE_WIDTH = 244
 const MIN_TREE_OUTLINE_WIDTH = 200
 const MAX_TREE_OUTLINE_WIDTH = 380
 const TEMPLATE_PICKER_WINDOW_SIZE = 24
-type GenerationStatus = 'idle' | 'previewing' | 'creating' | 'created' | 'error'
+type GenerationStatus = 'idle' | 'previewing' | 'creating' | 'submitting' | 'created' | 'error'
 type FormLayoutMode = 'grid' | 'tree'
 type GeneratorDisplayMode = FormLayoutMode | 'yaml'
 const GeneratorDraftEditContext = createContext<() => void>(() => undefined)
@@ -70,6 +71,19 @@ interface CreatedTaskResult {
   taskKind: string
   firstTaskName: string
   source: string
+  runMessage?: string
+}
+
+async function submitCreatedShell(result: GeneratorResult) {
+  const [task] = result.items
+  if (result.task_kind !== 'shell' || result.count !== 1 || result.items.length !== 1 || !task?.name || !task.task_identity) {
+    throw new Error('Could not verify the new Shell task.')
+  }
+  // Only the first run of this exact task may be claimed, even if its name is reused.
+  const { items: [submitted] } = await api.batchRunTasks([task.name], 1, { [task.name]: task.task_identity })
+  if (submitted?.name !== task.name) throw new Error('Start was not confirmed.')
+  if (submitted.status === 'queued') return submitted.gpu_wait ? 'Waiting for GPU capacity' : 'Task queued'
+  return 'Task submitted'
 }
 
 type GenerationPayload = Readonly<{
@@ -658,7 +672,6 @@ export default function GeneratorPage() {
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewData, setPreviewData] = useState<GeneratorPreview | null>(null)
   const [previewSnapshot, setPreviewSnapshot] = useState<PreviewSnapshot | null>(null)
-  const [generating, setGenerating] = useState(false)
   const [generationStatus, setGenerationStatus] = useState<GenerationStatus>('idle')
   const [createdSummary, setCreatedSummary] = useState<CreatedTaskResult | null>(null)
   const [error, setError] = useState('')
@@ -985,7 +998,9 @@ export default function GeneratorPage() {
 
   const hasBatchSyntax = editorMode === 'form' && batchParams.length > 0
   const yamlContainsBatchSyntax = editorMode === 'yaml' && hasBatchExpression(yamlText)
-  const generationBusy = generating || generationStatus === 'previewing'
+  const submitting = generationStatus === 'submitting'
+  const generationBusy = submitting || generationStatus === 'creating' || generationStatus === 'previewing'
+  const startError = generationStatus === 'error' && createdSummary ? error : ''
   const defaultStorage = workspace?.settings?.task_storage === 'local' ? 'local' : 'shared'
   const taskStorage = storageOverride ?? defaultStorage
   const deviceHost = workspace?.device_host
@@ -1035,7 +1050,6 @@ export default function GeneratorPage() {
 
   useEffect(() => {
     createRequestSeqRef.current += 1
-    setGenerating(false)
     setGenerationStatus('idle')
     setCreatedSummary(null)
     setError('')
@@ -1063,17 +1077,15 @@ export default function GeneratorPage() {
     }
   }, [loadTemplateWithFeedback])
 
-  const doCreate = useCallback(async (payload: GenerationPayload = currentGenerationPayload) => {
+  const doCreate = useCallback(async (payload: GenerationPayload, action: 'create' | 'createAndRun' = 'create') => {
     const requestId = ++createRequestSeqRef.current
-    const workspaceKey = workspace?.run_root || ''
     const requestInputKey = generationInputKeyRef.current
     const requestDraftRevision = generationDraftRevisionRef.current
     const requestIsCurrent = () => (
       requestId === createRequestSeqRef.current
-      && workspaceKey === (useWorkspaceStore.getState().workspace?.run_root || '')
+      && workspaceEpoch === useWorkspaceStore.getState().workspaceEpoch
     )
-    setGenerating(true)
-    setGenerationStatus('creating')
+    setGenerationStatus(action === 'createAndRun' ? 'submitting' : 'creating')
     setCreatedSummary(null)
     setError('')
     try {
@@ -1091,26 +1103,28 @@ export default function GeneratorPage() {
       setPreviewData(null)
       setPreviewSnapshot(null)
 
-      setCreatedSummary({
+      const summary: CreatedTaskResult = {
         count: result.count,
         taskKind: result.task_kind === 'shell' ? 'shell task' : 'python task',
         firstTaskName: result.items[0]?.name || '',
         source: result.items[0]?.task_source ?? payload.task_storage,
-      })
-      setGenerationStatus('created')
+      }
+      setCreatedSummary(summary)
       invalidateTemplateList()
+      if (action === 'createAndRun') {
+        const runMessage = await submitCreatedShell(result)
+        if (!requestIsCurrent()) return
+        setCreatedSummary({ ...summary, runMessage })
+      }
+      setGenerationStatus('created')
     } catch (err: any) {
       if (!requestIsCurrent()) {
         return
       }
       setGenerationStatus('error')
       setError(err.message)
-    } finally {
-      if (requestIsCurrent()) {
-        setGenerating(false)
-      }
     }
-  }, [currentGenerationPayload, invalidateTemplateList, setDirty, workspace?.run_root])
+  }, [invalidateTemplateList, setDirty, workspaceEpoch])
 
   const handleGenerate = useCallback(async () => {
     setError('')
@@ -1434,7 +1448,7 @@ export default function GeneratorPage() {
               <ShellRuntimePanel runtime={shellRuntime} runRoot={workspace?.run_root} />
             )}
 
-            {error && (
+            {error && !startError && (
               <CompactSection title={t('Status')} bodyClassName="space-y-1.5 p-2">
                 <div role="alert" className="rounded-md border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300" title={translateMessage(error)}>
                   {translateMessage(error)}
@@ -1470,7 +1484,7 @@ export default function GeneratorPage() {
             </label>
             <span id="generator-task-storage-description" className="sr-only">{storageDescription}</span>
             <ActionButton
-              icon={generationBusy ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : undefined}
+              icon={generationBusy && !submitting ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : undefined}
               variant="primary"
               size="md"
               className="w-full"
@@ -1483,9 +1497,31 @@ export default function GeneratorPage() {
                   ? t('Creating...')
                   : editorMode === 'shell' ? t('Create Shell Task') : hasBatchSyntax ? t('Preview Batch Tasks') : t('Generate Tasks')}
             </ActionButton>
+            {isShellWorkspace && (
+              <ActionButton
+                variant="taskTone"
+                data-task-tone="pending"
+                size="md"
+                className="mt-2 w-full"
+                icon={submitting
+                  ? <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+                  : <Play aria-hidden="true" className="size-3.5 fill-current" />}
+                onClick={() => doCreate(currentGenerationPayload, 'createAndRun')}
+                disabled={generationBusy || loading || !shellText.trim()}
+              >
+                {submitting ? t('Submitting...') : t('Create & Run')}
+              </ActionButton>
+            )}
+            {startError && (
+              <div role="alert" className="mt-2 break-words text-xs text-rose-700 dark:text-rose-300">
+                {translateMessage(startError)} {t('Check the task in Manager before retrying.')}
+              </div>
+            )}
             <div role="status" aria-live="polite" aria-atomic="true">
-              {generationBusy && <span className="sr-only">{t(generating ? 'Writing task folders...' : 'Preparing batch preview...')}</span>}
-              {generationStatus === 'created' && createdSummary && (
+              {generationBusy && (
+                <span className="sr-only">{submitting ? t('Submitting...') : t(generationStatus === 'creating' ? 'Writing task folders...' : 'Preparing batch preview...')}</span>
+              )}
+              {!generationBusy && createdSummary && (
                 <CreatedTaskSummary summary={createdSummary} onOpenManager={() => {
                   const { firstTaskName, source } = createdSummary
                   const { selectedSources, setSelectedSources } = useTaskStore.getState()
@@ -1540,7 +1576,9 @@ function CreatedTaskSummary({
       <CheckCircle2 aria-hidden="true" className="mt-0.5 size-4 flex-none text-emerald-700 dark:text-emerald-400" />
       <div className="min-w-0">
         <p className="font-medium" title={summary.firstTaskName || undefined}>
-          <span>{t(summary.count > 1 ? 'Created {{count}} {{kind}}s' : 'Created {{count}} {{kind}}', { count: summary.count, kind: t(summary.taskKind) })}</span>
+          <span>{summary.runMessage
+            ? t(summary.runMessage)
+            : t(summary.count > 1 ? 'Created {{count}} {{kind}}s' : 'Created {{count}} {{kind}}', { count: summary.count, kind: t(summary.taskKind) })}</span>
           <span className="font-normal text-txt-secondary"> · {t(summary.source === 'local' ? 'This device' : 'Common tasks')}</span>
         </p>
         <button
