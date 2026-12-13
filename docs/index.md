@@ -3,60 +3,74 @@ layout: home
 
 hero:
   name: "Pyruns"
-  text: "可复现任务的 Git 式 CLI 与 Web UI"
-  tagline: "用一次性命令运行、记录和控制终端任务与 Python 实验，需要可视化时再显式打开 Web UI。"
+  text: "让 pyr 替你等 GPU"
+  tagline: "在终端提交训练，显存和空闲率达标后自动启动。<br>按任务名查日志、对比参数、重跑实验。"
   image:
-    src: https://img.shields.io/pypi/v/pyruns?style=for-the-badge&logo=python&logoColor=white
-    alt: Pyruns version
+    src: /gpu-queue.svg
+    alt: "pyr show baseline 显示任务仍在排队，GPU 0 还有 15.4 GiB 空闲显存，未达到 20 GiB。"
   actions:
     - theme: brand
+      text: 看一次等卡和调参实测
+      link: /showcase
+    - theme: alt
       text: 快速开始
       link: /getting-started
-    - theme: alt
-      text: 配置指南
-      link: /configuration
     - theme: alt
       text: GitHub
       link: https://github.com/LthreeC/pyruns
 
 features:
-  - title: 零代码侵入
-    details: 自动解析 argparse 定义，直接将 Python 脚本渲染为图形化配置表单，无需修改任何业务代码。
-  - title: 批量生成语法
-    details: 内置 | 笛卡尔积与 (|) 配对语法，分钟级构建大规模参数搜索网格，告别手动改参。
-  - title: 实时监控看板
-    details: 在浏览器中实时查看 ANSI 彩色日志，内置 CPU/GPU 资源监控，支持实验指标一键导出。
-  - title: GPU 队列
-    details: 用 --gpu-queue 按卡数、每卡空闲显存、GPU 空闲率和持续时间等待后自动运行，也支持任务并行调度。
-  - title: Git 式一次性 CLI
-    details: pyr 与 pyruns 双正式入口、明确子命令、稳定 JSON 与退出码；适合终端、CI 和 AI agent，不需要操控交互提示符。
-  - title: 隔离的存储策略
-    details: 采用 _pyruns_ 目录自动隔离不同脚本的实验记录，有效防止数据覆写与冲突。
+  - title: 让训练在后台等卡
+    details: "指定卡数、每卡空闲显存、最低空闲率和持续时间。用 pyr show 查到是哪一项还没达标。"
+    link: /cli-guide#gpu-queue
+    linkText: 查看 GPU 队列规则
+  - title: 找回每次运行的参数
+    details: "Shell 任务保存命令。Python 配置任务按次保存启动输入，用 pyr diff 对比学习率、随机种子等参数。"
+    link: /showcase#compare-runs
+    linkText: 在 CPU 上试一次对比
+  - title: 把多次实验放进一张表
+    details: "用 pyr.record 记结论，pyr.track 记每一步的指标，再用 pyr export 导出各次运行的摘要。"
+    link: /api-reference#pyruns-record-data-none-values-kwargs
+    linkText: 查看记录示例
 ---
 
-### 快速安装
+## 已经有训练脚本
+
+在训练环境安装 Pyruns（Python 3.10+），把引号里的内容换成你平时的命令。下面使用 Bash。
 
 ```bash
-pip install pyruns
-pyr exec -n smoke -c "python -V"
+python -m pip install -U pyruns
+pyr exec -n baseline -d --gpu-queue 1-20GiB-70%-15s-2h \
+  -c "python train.py --lr 0.0003 --seed 42"
+pyr show baseline
 ```
 
-### GPU 队列
+等 1 张卡空出至少 20 GiB 显存，空闲率达到 70%，连续满足 15 秒后启动。最多排队 2 小时。已有多卡训练命令时，把第一项改成所需卡数，队列会等这些卡同时达标。
+
+## 只想先试试命令行
+
+装好后，在空目录里跑两次同一个任务，再回看第一次的输出。这个例子只需要 Python。
 
 ```bash
-pyr exec -nt train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
+pyr exec -n demo -c "python -V"
+pyr run demo
+pyr log demo@1
 ```
 
-两张卡同时各自空闲至少 20 GiB、GPU 空闲率至少 70%，连续满足 15 秒后自动启动，
-最多排队 2 小时；`-d` 在后台等待和运行。参数依次为卡数、空闲 GiB、最低空闲率 %、
-持续秒数、等待小时数，五项必须完整填写。CLI 规则仅本次运行生效；不传 `--gpu-queue`
-就不进行 GPU 等待。网页侧栏的 GPU 队列开关只影响之后从 UI 提交的任务。
-详见 [GPU 队列规则](/cli-guide#gpu-wait)。
+任务记录保存在项目的 `_pyruns_` 目录。想同时查看多项任务时，用 `pyr ui shell` 打开可选的 Web 界面。
 
-需要持续的 Web UI 调度时，运行 `pyr ui` 或 `pyr ui shell`，在侧栏的 `GPU 队列` 中
-开启队列并保存。UI 支持 `GPUs required`、最低空闲显存（GiB）、最低 GPU
-空闲率（%）、稳定时间（秒）和最长等待（小时），也支持自动选卡、指定 GPU 编号、
-`CUDA_VISIBLE_DEVICES` 约束和多卡同型号检查；Monitor 会显示 `ready` / `blocked` 与逐卡阻塞原因。
-CLI 的 `--gpu-queue` 只对当前一次 `exec` / `run` 生效，不会继承 UI 设置。
+[命令行指南](/cli-guide) · [批量调参](/batch-syntax) · [配置指南](/configuration) · [Web 界面](/ui-guide)
 
-从 [安装与快速开始](/getting-started) 进入完整使用流程，或直接查看 [Web 界面操作](/ui-guide) 和 [命令行 CLI 控制](/cli-guide)。
+<style>
+.VPHomeHero .image-container .image-src {
+  width: 100%;
+  max-width: 520px;
+  max-height: none;
+}
+@media (min-width: 960px) {
+  .VPHomeHero.has-image .container .main { flex: 0 0 52%; }
+  .VPHomeHero .heading .text { font-size: clamp(42px, 4.2vw, 56px); }
+  .VPHomeHero .image .image-container { transform: none; }
+  .VPHomeHero .main .tagline { font-size: clamp(18px, 1.85vw, 24px); }
+}
+</style>

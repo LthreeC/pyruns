@@ -196,10 +196,9 @@ pyr exec --name pipeline -c "python preprocess.py && python train.py | tee train
 pyr exec -c "python train.py --epochs 10" -n train -d
 ```
 
-命令被完整引用为一个字符串时，Pyruns 选项可以放在 `-c "命令"` 前面或后面；目标程序
-的选项放在引号内。`-c` 是 `exec` 的选项，因此仍需写在 `exec` 后面。
-为兼容旧用法，`-c echo hello` 会将后续文本合并成 `echo hello`，此时所有 Pyruns 选项
-应放在 `-c` 前。推荐始终引用完整命令。表达式含 `;`、`|`、重定向或变量时，要按调用端 Shell
+`-c` 只接收一个命令字符串。目标程序的选项放在引号内，Pyruns 选项放在
+`-c "命令"` 前面或后面。引号外多余的参数会触发用法错误，任务不会启动。
+表达式含 `;`、`|`、重定向或变量时，要按调用端 Shell
 的规则引用整段，否则调用端会在 Pyruns 启动前先拆分它。表达式由工作区解析到的 Shell
 执行，引用规则和可用命令可能因 Bash、PowerShell 与 cmd.exe 而不同。单引号和双引号由
 调用端解析；反引号在 Bash 中执行命令替换，在 PowerShell 中用于转义，不是跨平台的
@@ -346,9 +345,9 @@ pyr exec --name train --detach -c "python train.py --epochs 100"
 pyr -w shell wait train
 ```
 
-### GPU 队列 `--gpu-queue` {#gpu-wait}
+### GPU 队列 `--gpu-queue` {#gpu-queue}
 
-旧参数 `--gpu-wait` 仍可使用。`--gpu-queue` 是本次运行的队列规则，它让 `pyr exec` 或 `pyr run` 在满足显存、GPU 空闲率、稳定时间和多卡数量后再启动。要记录完整的多行 Shell 命令，使用 `--stdin`；普通单行命令使用 `-c`。不传 `--gpu-queue` 就直接运行。
+给 `pyr exec` 或 `pyr run` 加上 `--gpu-queue`，等指定数量的 GPU 同时满足显存、空闲率和持续时间要求后再启动。规则只对本次提交生效。
 
 `exec` 和 `run` 使用同一条规则，必须完整填写五项；裸数字的单位与 Web UI 一致：
 
@@ -500,7 +499,9 @@ pyr -w train show baseline@2
 pyr -w train show baseline --run 2
 ```
 
-`pyr show TASK@RUN` 显示所选运行的状态、耗时、退出码和非空 Record，以及任务的可编辑 Notes。`TASK --run RUN` 同样可以选择运行。需要结构化输出和完整曲线时使用 `show TASK@RUN --json`。在训练脚本里用 `pyruns.record("epoch", epoch, "score", score, accuracy=score)` 将字符串和变量拼成一条笔记，同时更新本轮摘要的 `accuracy`。连续数值用 `track()` 或批量 `track_many()`。运行 `pyr help record` 可查看完整脚本和读取结果的命令。
+`pyr show TASK@RUN` 显示所选运行的状态、耗时、退出码和非空 Record，以及任务的可编辑 Notes。`TASK --run RUN` 同样可以选择运行。需要结构化输出和完整曲线时使用 `show TASK@RUN --json`。在训练脚本里用 `pyruns.record("epoch", epoch, "score", score, accuracy=score)` 将字符串和变量拼成一条笔记，同时更新本轮摘要的 `accuracy`。运行 `pyr help record` 可查看完整脚本和读取结果的命令。
+
+在循环里直接写 `pyruns.track(step=step, loss=loss)`，Pyruns 会在后台自动分批写入。运行 `pyr help track` 查看示例。在 `pyr ui shell` 的日志监控页点击「图表」，即可同时查看多条曲线、改名和保存 PNG。
 
 Python 任务使用启动时捕获的配置，并保存该次配置、工作目录、环境覆盖值与启动参数。Bash 任务直接执行当前的 `config.sh`。
 `show TASK@RUN --json` 的 `selected_run.input` 返回该次快照，也支持旧 Shell 运行保存的快照。Shell 新运行及其他缺少快照的记录返回 `null`。

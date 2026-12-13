@@ -1,6 +1,6 @@
 # pyruns
 
-![logo](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/pyruns_logo2.png)
+<img src="https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/pyruns_logo2.png" alt="Pyruns" width="180" align="right">
 
 [English](README-en.md) | 简体中文
 
@@ -9,9 +9,14 @@
 [![License](https://img.shields.io/pypi/l/pyruns.svg)](https://github.com/LthreeC/pyruns/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-2563eb.svg)](https://lthreec.github.io/pyruns/)
 
-Pyruns 用 CLI 和可选的 Web 界面管理终端任务与 Python 实验。命令、配置、日志、运行环境和指标保存在项目的 `_pyruns_` 目录。需要等卡时，用 GPU 队列按显存和空闲率安排启动。
+**GPU 空出来就自动开跑，跑完能查到当时的参数。** 用 `pyr exec` 提交已有的训练命令，在后台等卡，按任务名查日志、重跑。Python 配置任务还会保留每次启动的输入快照，方便用 `pyr diff` 对比两次实验。
 
-![Generator](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_generator.png)
+```bash
+pyr exec -n baseline -d --gpu-queue 1-20GiB-70%-15s-2h \
+  -c "python train.py --lr 0.0003 --seed 42"
+```
+
+等 1 张 GPU 空出至少 20 GiB 显存、空闲率达到 70%，连续满足 15 秒后启动。最多排队 2 小时。用 `pyr show baseline` 就能看到还在等什么。[查看实测输出和可在 CPU 上跑的参数对比示例](https://lthreec.github.io/pyruns/showcase)
 
 ## 30 秒开始
 
@@ -80,11 +85,9 @@ pyr ui shell
 - detached runner 独立于调用终端；Windows 上的任务进程和后台探测也不会弹出额外控制台窗口。
 - Web UI 与 CLI 共享磁盘状态，不存在两套数据源。
 
-![Home](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_home.png)
-
 ## GPU 队列
 
-GPU 队列会在所需的卡同时满足显存和空闲率条件后启动任务。CLI 的 `exec` 和 `run` 都支持 `--gpu-queue`。已有脚本中的 `--gpu-wait` 仍然有效。
+用 `pyr exec` 提交新任务或用 `pyr run` 重跑时，传入 `--gpu-queue`，就能等所需的卡同时达标后再启动。规则只对本次提交生效。
 
 ```bash
 pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
@@ -94,7 +97,7 @@ pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
 
 五个数依次是 **卡数、每卡最低空闲显存（GiB）、最低空闲率（%）、连续达标秒数、最长排队小时数**。上例需要两张卡，每张至少空闲 20 GiB、空闲率至少 70%，连续满足 15 秒后启动。2 小时只限制启动前的等待。`-d` 表示后台提交，重跑时可另选规则。
 
-网页侧栏的 **GPU 队列** 使用相同的五项条件。启用并保存后，对之后从网页提交的任务生效。用 `CUDA_VISIBLE_DEVICES` 限定候选卡，也可要求多张卡型号相同。排队时在 Monitor 或 `pyr show gpu-train` 查看当前阻塞原因。[完整参数与指定卡示例](https://lthreec.github.io/pyruns/cli-guide#gpu-wait)
+网页侧栏的 **GPU 队列** 使用相同的五项条件。启用并保存后，对之后从网页提交的任务生效。用 `CUDA_VISIBLE_DEVICES` 限定候选卡，也可要求多张卡型号相同。排队时在 Monitor 或 `pyr show gpu-train` 查看当前阻塞原因。[完整参数与指定卡示例](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
 
 ## Git 式 CLI
 
@@ -187,10 +190,8 @@ pyr exec -n report -c "python eval.py > metrics.txt"
 pyr exec -n pipeline -c "python preprocess.py && python train.py | tee train.log"
 ```
 
-将完整命令引用为一个字符串时，Pyruns 选项可以放在 `-c "命令"` 前面或后面，例如
-`pyr exec -c "python train.py --epochs 10" -n train -d`；目标程序的参数放在引号内。
-旧写法 `-c echo hello` 会将后续文本合并成 `echo hello`，此时所有 Pyruns 选项应放在 `-c` 前。
-推荐始终引用完整命令，并遵循调用端 Shell 的引用规则，避免表达式被提前拆分或展开。
+`-c` 只接收一个完整的命令字符串。目标程序的参数放在引号内，Pyruns 选项可以放在
+`-c "命令"` 前面或后面，例如 `pyr exec -c "python train.py --epochs 10" -n train -d`。
 
 需要完整记录已有长脚本时，在 Bash 中运行：
 
@@ -370,7 +371,6 @@ pyr -w train run baseline
 | `pyruns.read(path=None)` | 显式读取 YAML / JSON 配置 |
 | `pyruns.record(*values, **kwargs)` | 像 `print` 一样传入字符串和变量，按空格拼成一条 Notes；命名字段更新本轮摘要 |
 | `pyruns.track(**kwargs)` | 追加时间序列指标 |
-| `pyruns.track_many(points)` | 一次写入一批观测，适合高频指标，每批最多 1,024 条 |
 | `pyruns.get_task_dir()` | 返回当前任务目录 |
 | `pyruns.get_run_index()` | 返回当前 run 编号 |
 | `pyruns.artifact_dir()` | 创建并返回 `artifacts/runN` |
@@ -389,7 +389,13 @@ model.save(os.path.join(pyruns.artifact_dir(), "model.pt"))
 pyruns.record("训练完成，最终损失", loss, final_loss=loss, seed=cfg.training.seed)
 ```
 
-`record`、`track` 和 `track_many` 都可以在 Pyruns 启动的 Shell 任务的 Python 子进程中使用。上例会在可编辑的 Notes 中追加一条带 `[Run #N]` 的消息，并更新本轮摘要里的 `final_loss` 和 `seed`。连续调用会留下多条消息。编辑笔记期间，脚本追加的内容会在保存时保留。两个人同时修改笔记时，页面保留双方版本。分别修改不同位置时，可预览合并结果，确认后再保存。改到同一行时，可对照已保存版本修改草稿。
+`record` 和 `track` 都可以在 Pyruns 启动的 Shell 任务的 Python 子进程中使用。上例会在可编辑的 Notes 中追加一条带 `[Run #N]` 的消息，并更新本轮摘要里的 `final_loss` 和 `seed`。连续调用会留下多条消息。编辑笔记期间，脚本追加的内容会在保存时保留。两个人同时修改笔记时，页面保留双方版本。分别修改不同位置时，可预览合并结果，确认后再保存。改到同一行时，可对照已保存版本修改草稿。
+
+在 **日志监控 → 图表** 中按需加载 `track()` 曲线。可以叠加训练和验证指标、调节平滑系数、切换对数轴或直方图。拖动分隔线调整布局，点击图例显隐曲线，框选放大后可导出 PNG。
+
+用 **比较运行** 对照多个任务或历史轮次，查看不同 seed 在共同训练步的均值与标准差。每次运行用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，还能筛选差异、绘制散点图或平行坐标图并导出 SVG。参见 [图表指南](docs/ui-guide.md#实时图表) 和 [CPU 示例](examples/README.md#8_live_metrics)，或运行 `pyr help track`。
+
+训练循环直接调用 `track()` 即可。Pyruns 在后台自动合并写入，Python 正常退出时会提交剩余数据。强制结束进程可能丢失尚未写入的点。
 
 ```bash
 pyr help record
@@ -464,6 +470,10 @@ pyr -w train export -s completed -o results.csv
 ```
 
 ## Web UI
+
+![Home](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_home.png)
+
+![Generator](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_generator.png)
 
 ![Manager](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_manager.png)
 

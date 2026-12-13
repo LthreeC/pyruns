@@ -80,3 +80,61 @@ launcher flow:
 cd examples/7_multi_script_project
 pyr ui
 ```
+
+## 8_live_metrics
+
+Train a small classifier on synthetic data using only the CPU. Choose one way to
+start it. Python and Shell keep separate task lists.
+
+- **Python UI** — Select [train.py](8_live_metrics/train.py), then choose
+  [demo.yaml](8_live_metrics/demo.yaml) or **Open without config**. Both start
+  with the same defaults. Pyruns can read them from the script's `argparse`
+  arguments. In **Generator**, click **Generate Tasks**, then **Run** in **Manager**.
+- **Shell UI** — Open the `examples/8_live_metrics` folder, enter
+  `python -u train.py` in **Generator** and click **Create & Run**.
+  To save it for later, choose **Create Shell Task** instead. No YAML is needed.
+- **Terminal** — Start a background Shell task from the repository root with
+  the commands below.
+
+```bash
+cd examples/8_live_metrics
+pyr exec -d -n classifier -c "python -u train.py"
+pyr ui shell
+```
+
+The training loop calls `pyr.track()` directly. Pyruns batches writes automatically.
+Use `pyr.record()` for notes and the final summary.
+
+In **Monitor**, select the task and open **Charts**. Try `loss`, `val_accuracy`,
+`val_loss` and `learning_rate`. Task details show messages in **Notes** and
+summary fields under **Info → Run History**. For the terminal example, run
+`pyr -w shell show classifier@1 --json` from the example folder to inspect the data.
+
+To compare three seeds, run these commands from `examples/8_live_metrics`.
+
+```bash
+pyr exec -n seed-42 -c "python -u train.py --seed 42 --delay 0"
+pyr exec -n seed-21 -c "python -u train.py --seed 21 --delay 0"
+pyr exec -n seed-07 -c "python -u train.py --seed 7 --delay 0"
+pyr ui shell
+```
+
+Open **Monitor → seed-42 → Charts**. In **Compare runs**, add the other two
+seeds by clicking their rows. Try the following views.
+
+- In **Parameters & results**, select **Show differences only** to hide the
+  shared step count. In **Scatter plot**, plot `best_accuracy` against `seed`.
+  In **Parallel coordinates**, add `final_loss` if needed and click a run name
+  to inspect its values. Both plots use `record()` fields and export as SVG.
+- Click **Apply**. Open **Chart settings** on `loss` and adjust smoothing.
+  Click a legend entry to hide a run. Drag to zoom in and double-click to reset.
+  Switch to **Histogram** to compare the share of loss samples in each bin.
+- On the second chart select `val_accuracy` and enable **Mean ± SD at shared
+  steps**. Both charts use the same three runs of `track()` data. Save either
+  chart as a PNG with its download button.
+
+For a local throughput comparison, install TensorBoard 2.20.0 in a test
+environment with Pyruns and run `python benchmark.py --steps 10000 --repeats 3`.
+It compares per-call commits, automatic `track()` batching, prepared batches and
+TensorBoard. Each step writes three scalars, using one TensorBoard event per step. Timings include the final flush and close. Every value is read
+back and checked outside the timed section.

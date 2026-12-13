@@ -2,16 +2,22 @@ import { defineConfig } from "vitepress";
 
 export default defineConfig({
   base: "/pyruns/",
+  lang: "zh-CN",
   title: "Pyruns",
-  description: "Python 调参、批量实验、Shell 任务、GPU 队列、显存与 GPU 空闲率阈值、多 GPU 排队、CLI 与 Web UI 运行管理",
+  description: "用 pyr 在后台等待 GPU，按显存和空闲率自动启动训练。按运行编号查日志、对比 Python 配置快照，导出实验结果。",
   useWebFonts: false,
   themeConfig: {
+    outline: { label: "本页内容" },
+    nav: [
+      { text: "快速开始", link: "/getting-started" },
+      { text: "命令行指南", link: "/cli-guide" },
+    ],
     sidebar: [
       {
         text: "快速开始",
         items: [
           { text: "安装与快速开始", link: "/getting-started" },
-          { text: "页面展示", link: "/showcase" },
+          { text: "实战 · 自动等卡与参数对比", link: "/showcase" },
         ],
       },
       {
@@ -21,7 +27,7 @@ export default defineConfig({
           { text: "批量生成语法", link: "/batch-syntax" },
           { text: "Web 界面操作", link: "/ui-guide" },
           { text: "命令行 CLI 控制", link: "/cli-guide" },
-          { text: "GPU 队列", link: "/cli-guide#gpu-wait" },
+          { text: "GPU 队列", link: "/cli-guide#gpu-queue" },
         ],
       },
       {

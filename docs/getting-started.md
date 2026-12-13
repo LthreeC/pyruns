@@ -129,7 +129,7 @@ pyr exec -nt gpu-pipeline -d --gpu-queue 1-8-70-15-2 --stdin < pipeline.sh
 CLI 规则仅本次运行生效，再次 `run` 时需要重新传入；不传 `--gpu-queue` 就不进行 GPU 等待。
 网页侧栏的 GPU 队列开关只影响之后从网页提交的任务。
 用 `pyr show gpu-train` 查看本次规则和等待状态，`pyr metrics` 查看当前 GPU 指标。
-指定卡、单位和其他细节见 [GPU 队列规则](cli-guide.md#gpu-wait) 或 `pyr exec --help`。
+指定卡、单位和其他细节见 [GPU 队列规则](cli-guide.md#gpu-queue) 或 `pyr exec --help`。
 
 如果要让后续从 Web UI 提交的任务使用 GPU 队列，运行 `pyr ui` 或 `pyr ui shell`，
 在侧栏打开 `GPU 队列`，启用并保存。UI 的 `GPUs required`、空闲显存、GPU 空闲率、

@@ -83,17 +83,25 @@ pyr.record(split="validation", acc=92.0)
 
 ### `pyruns.track(key=None, value=None, **kwargs)`
 
-向当前运行的指标序列追加数据，每次调用在成功持久化后返回；失败时的行为见下文说明。
+向当前运行追加一次观测。直接在训练循环里调用即可，Pyruns 会自动合并写入。
 
-可以把一次调用当作一次观测，如 `pyruns.track(step=10, loss=0.4)`。每个键独立追加，缺失的键不会自动补空值。例如训练时每步记录 `step` 和 `loss`，每 100 步验证时另用 `pyruns.track(val_step=step, val_loss=val_loss)`，绘图时就能将每个验证值对应到实际训练步。高频观测可用下文的 `track_many()` 分批提交。
+每个键独立追加，缺失的键不会自动补空值。例如训练时每步记录 `step` 和 `loss`，每 100 步验证时另用 `pyruns.track(val_step=step, val_loss=val_loss)`，绘图时就能将每个验证值对应到实际训练步。
 
 示例：
 
 ```python
-pyruns.track(loss=0.8)
-pyruns.track(loss=0.6)
-pyruns.track("acc", 0.91)
+import pyruns as pyr
+
+for step in range(1000):
+    pyr.track(step=step, loss=1 / (step + 1))
+    if step % 100 == 0:
+        pyr.track(val_step=step, val_loss=2 / (step + 1))
+pyr.record("训练完成", steps=1000)
 ```
+
+在带运行标识的任务中，`track()` 会当场复制传入的值，后台线程按调用顺序写入。每批最多 256 次观测、合计最多 16 MiB。若未满一批，从首个点起约 0.5 秒后也会发起写入，即使训练暂时没有新输出。实际可见时间还取决于存储和图表刷新。运行 `pyr help track` 查看示例。在日志监控页打开 [图表](./ui-guide.md#实时图表)，在 `loss` 的图表设置里勾选 `val_loss` 就能按训练步叠加两条线。平滑、框选放大、直方图和多次运行的均值与标准差都在浏览器中计算。直方图统计已加载的原始标量序列。跨运行的散点图和平行坐标图使用每次运行的 `pyr.record(lr=lr, score=score)` 等共同数值字段，详见 [比较实验和多次运行](./ui-guide.md#比较实验和多次运行)。
+
+`record()` 保存笔记和摘要前、Python 正常退出或因未捕获的异常退出时，Pyruns 都会尝试提交剩余点。进程被强杀、断电或存储故障可能导致未提交的数据丢失。队列最多容纳一批待写数据，另有一批正在写入。存储持续阻塞时，队列满后最多等待约 3 秒，随后警告并跳过放不下的新点，写入恢复后继续接收。旧启动器未提供运行标识时仍逐次写入。
 
 少量数据保存在 `task_info.json["tracks"]`。累计达到 1,024 个指标值或约 256 KiB
 曲线 JSON 时，自动迁移到任务目录的 `tracks.sqlite3`，后续调用只追加新数据。
@@ -110,9 +118,9 @@ NaN 和 Infinity 不受支持。完整详情仍需读取全部历史，耗时和
 
 任务元数据通过文件系统原子发布，旧版的 `.task_info.json.lock.guard` 可原样保留。
 大曲线迁移到 `tracks.sqlite3` 后，追加和读取由 SQLite 事务保证一致性。
-本地工作区沿用同步写入。如果运行目录位于 Linux NFS 挂载或系统可见的本机 NFS 导出目录，
+本地工作区直接向任务目录提交各批数据。如果运行目录位于 Linux NFS 挂载或系统可见的本机 NFS 导出目录，
 Pyruns 运行器为新任务启用本地暂存时，当前 SDK 会把 `record()`、`track()` 和 `track_many()` 先写入节点本地日志，
-再后台发布到任务目录。共享视图在发布后更新。已经启动的任务继续使用启动时的 SDK。
+再后台发布到任务目录。共享视图在发布后更新。只有已写入节点日志的内容可以重放。已经启动的任务继续使用启动时的 SDK。
 
 设置 `nfs_log_spool: workspace` 或节点没有可用暂存目录时，SDK 直接写工作区。
 共享盘迟迟未恢复或进程被杀后，本机暂存文件可能保留在所选暂存目录中，
@@ -136,8 +144,7 @@ python -m pyruns.utils.metric_spool /var/tmp/pyruns-metrics-example/pyruns-metri
 ### `pyruns.track_many(points)`
 
 按输入顺序追加一批指标点，成功时整批持久化后返回。每项是指标名到数值的字典，
-指标名必须是字符串，不同点可以包含不同指标。批量写入减少取得写入锁和提交到磁盘的次数，
-适合高频指标或已经收集好的数据。逐次调用 `track()` 仍会逐次提交。
+指标名必须是字符串，不同点可以包含不同指标。适合导入已经收集好的数据。训练循环直接用 `track()` 即可。
 
 ```python
 pyruns.track_many([

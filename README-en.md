@@ -1,6 +1,6 @@
 # pyruns
 
-![logo](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/pyruns_logo2.png)
+<img src="https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/pyruns_logo2.png" alt="Pyruns" width="180" align="right">
 
 English | [简体中文](README.md)
 
@@ -9,9 +9,14 @@ English | [简体中文](README.md)
 [![License](https://img.shields.io/pypi/l/pyruns.svg)](https://github.com/LthreeC/pyruns/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-2563eb.svg)](https://lthreec.github.io/pyruns/)
 
-Pyruns runs terminal tasks and Python experiments through a CLI and an optional web interface. Commands, configurations, logs, environments, and metrics stay in the project's `_pyruns_` directory. GPU Queue can hold a task until the GPUs it needs have enough free memory and idle capacity.
+**Queue a training command now. Check the parameters later.** Submit your existing command with `pyr exec` to wait for a GPU in the background. Follow logs and rerun tasks by name. For Python configuration tasks, `pyr diff` compares the inputs captured when each run started.
 
-![Generator](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_generator.png)
+```bash
+pyr exec -n baseline -d --gpu-queue 1-20GiB-70%-15s-2h \
+  -c "python train.py --lr 0.0003 --seed 42"
+```
+
+This waits up to two hours for one GPU with at least 20 GiB free and at most 30% utilization for 15 consecutive seconds. Run `pyr show baseline` to see what is holding it up. [See the queue output and a CPU-only experiment comparison (in Chinese)](https://lthreec.github.io/pyruns/showcase)
 
 ## Start in 30 seconds
 
@@ -82,11 +87,9 @@ pyr ui shell
 - Detached runners outlive the invoking terminal and do not open extra console windows on Windows.
 - The CLI and Web UI share the same disk state.
 
-![Home](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_home.png)
-
 ## GPU Queue
 
-GPU Queue starts a task once all requested GPUs meet its memory and idle thresholds. Both `exec` and `run` accept `--gpu-queue`. Existing scripts can keep using `--gpu-wait`.
+Pass `--gpu-queue` to `pyr exec` or `pyr run` to wait until all requested GPUs meet the memory and idle thresholds. The rule applies to this submission only.
 
 ```bash
 pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
@@ -96,7 +99,7 @@ pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
 
 The five fields are **GPU count, minimum free GiB per GPU, minimum idle percentage, consecutive eligible seconds, and maximum hours in the queue**. This example requests two GPUs, each with at least 20 GiB free and 70% idle for 15 seconds. The two-hour timeout applies while waiting to start. Use `-d` to submit in the background and pass the desired rule again on a rerun.
 
-In the web sidebar, open **GPU Queue** to set the same five conditions. Enable it and save to apply the rule to future web submissions. Set `CUDA_VISIBLE_DEVICES` to restrict the candidate GPUs, or require matching models for a multi-GPU task. Monitor and `pyr show gpu-train` show what is holding the task in the queue. [Rule syntax and device selection](https://lthreec.github.io/pyruns/cli-guide#gpu-wait)
+In the web sidebar, open **GPU Queue** to set the same five conditions. Enable it and save to apply the rule to future web submissions. Set `CUDA_VISIBLE_DEVICES` to restrict the candidate GPUs, or require matching models for a multi-GPU task. Monitor and `pyr show gpu-train` show what is holding the task in the queue. [Rule syntax and device selection](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
 
 ## Git-style CLI
 
@@ -183,7 +186,6 @@ pyr exec -n report -c "python eval.py > metrics.txt"
 
 `-c` accepts one quoted command string. Pyruns options may appear before or after it, for example
 `pyr exec -c "python train.py --epochs 10" -n train -d`; keep the program's options inside the quotes.
-For the legacy unquoted form `-c echo hello`, place Pyruns options before `-c`.
 Follow the calling shell's quoting rules to preserve variables and shell syntax. Use `--stdin`
 for complex or multiline scripts.
 
@@ -319,7 +321,6 @@ pyr -w train run baseline
 | `pyruns.read(path=None)` | explicitly read YAML or JSON |
 | `pyruns.record(*values, **kwargs)` | join strings and variables with spaces like `print` and append one run note. Named fields update the run summary |
 | `pyruns.track(**kwargs)` | append time-series metrics |
-| `pyruns.track_many(points)` | write a batch of up to 1,024 observations for frequent metrics |
 | `pyruns.get_task_dir()` | return the current task directory |
 | `pyruns.get_run_index()` | return the current run number |
 | `pyruns.artifact_dir()` | create and return `artifacts/runN` |
@@ -338,7 +339,13 @@ model.save(os.path.join(pyruns.artifact_dir(), "model.pt"))
 pyruns.record("Training finished. Final loss:", loss, final_loss=loss, seed=cfg.training.seed)
 ```
 
-`record`, `track`, and `track_many` also work in Python scripts launched by a Pyruns shell task. The example appends a message headed `[Run #N]` to editable Notes and updates `final_loss` and `seed` in the run summary. Each call with a message adds a new entry. Saving a draft preserves messages appended while you were typing. If two people edit the notes, both versions remain available. For edits to separate passages, you can preview the combined text before saving. For edits to the same line, compare the saved version and revise your draft.
+`record` and `track` also work in Python scripts launched by a Pyruns shell task. The example appends a message headed `[Run #N]` to editable Notes and updates `final_loss` and `seed` in the run summary. Each call with a message adds a new entry. Saving a draft preserves messages appended while you were typing. If two people edit the notes, both versions remain available. For edits to separate passages, you can preview the combined text before saving. For edits to the same line, compare the saved version and revise your draft.
+
+Open **Monitor → Charts** to load `track()` data on demand. Overlay training and validation curves, adjust smoothing, use log scales, or switch to a histogram. Drag dividers to resize the layout, click a legend entry to hide a curve, and drag to zoom. Save the current view as a PNG.
+
+Use **Compare runs** to compare tasks and past runs or plot the mean and standard deviation across seeds at shared steps. Record parameters and results with `pyruns.record(lr=lr, score=score)` in each run to filter differences, explore scatter plots and parallel coordinates, and export SVGs. Try the [CPU example](examples/README.md#8_live_metrics) or run `pyr help track`.
+
+Call `track()` directly in the training loop. Pyruns batches writes in the background and drains pending points on normal Python exit. A hard kill can lose unsaved points.
 
 ```bash
 pyr help record
@@ -409,6 +416,10 @@ Exit status:
 ```
 
 ## Web UI
+
+![Home](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_home.png)
+
+![Generator](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_generator.png)
 
 ![Manager](https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/tab_manager.png)
 

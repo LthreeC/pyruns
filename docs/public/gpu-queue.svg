@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="272" viewBox="0 0 540 272" role="img" aria-labelledby="title">
+  <title id="title">pyr show baseline · 还差 4.6 GiB 空闲显存</title>
+  <rect width="540" height="272" rx="10" fill="#0c1829"/>
+  <g font-family="Consolas, 'Liberation Mono', monospace" font-size="18" fill="#c5d4e8">
+    <text x="28" y="46" font-size="21" fill="#f1f6ff"><tspan fill="#69efcf">$</tspan> pyr show baseline</text>
+    <path d="M28 69H512" stroke="#304664"/>
+    <text x="28" y="106">Status:<tspan x="162" fill="#ffca72">queued</tspan></text>
+    <text x="28" y="140">GPU Queue:<tspan x="162">1-20-70-15-2</tspan></text>
+    <text x="28" y="174">Waiting:<tspan x="162">GPU 0 free </tspan><tspan fill="#ffca72">15.4 GiB &lt; 20 GiB</tspan></text>
+    <rect x="28" y="206" width="484" height="8" fill="#374b62"/>
+    <rect x="28" y="206" width="373" height="8" fill="#56d6ba"/>
+    <path d="M511 202V218" stroke="#ffca72" stroke-width="2"/>
+    <text x="28" y="244" fill="#69efcf" font-size="16">15.4 GiB free</text>
+    <text x="512" y="244" text-anchor="end" fill="#ffca72" font-size="16">20 GiB required</text>
+  </g>
+</svg>
