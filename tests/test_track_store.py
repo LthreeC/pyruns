@@ -35,6 +35,230 @@ def task(tmp_path, monkeypatch):
     return directory
 
 
+@pytest.fixture
+def managed(task, monkeypatch):
+    update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"]))
+    monkeypatch.setenv(ENV_KEY_RUN_ATTEMPT_ID, "attempt")
+    return task
+
+
+def test_track_snapshots_and_writes_even_if_training_pauses(managed, monkeypatch):
+    import pyruns.utils.track_writer as writer
+
+    saved = threading.Event()
+    save = writer._save_track_batch
+
+    def observe(run, payloads):
+        save(run, payloads)
+        saved.set()
+
+    monkeypatch.setattr(writer, "_save_track_batch", observe)
+    tags = [1]
+    pyruns.track(loss=1, tags=tags)
+    tags.append(2)
+    assert saved.wait(3), "a single point must become visible without another track call"
+    assert load_task_info(str(managed))["tracks"] == [{"tags": [[1]], "loss": [1]}]
+
+
+def test_track_batches_high_frequency_points_and_keeps_summary_order(managed, monkeypatch):
+    from pyruns.utils import track_writer
+
+    monkeypatch.setattr(track_writer, "_FLUSH_SECONDS", 60)
+    batches = []
+    save = track_writer._save_track_batch
+
+    def observe(run, payloads):
+        batches.append(len(payloads))
+        save(run, payloads)
+
+    monkeypatch.setattr(track_writer, "_save_track_batch", observe)
+    for step in range(600):
+        pyruns.track(step=step)
+    pyruns.track_many([{"step": 600}])
+    pyruns.track(step=601)
+    pyruns.record("Finished", 602, steps=602)
+    info = load_task_info(str(managed), raise_error=True)
+    assert batches == [256, 256, 88, 1]
+    assert info["tracks"] == [{"step": list(range(602))}]
+    assert info["notes"] == "[Run #1]\nFinished 602" and info["records"] == [{"steps": 602}]
+
+
+def test_track_concurrent_writers_respect_byte_limit_and_producer_order(managed, monkeypatch):
+    from pyruns.utils import track_writer
+
+    monkeypatch.setattr(track_writer, "MAX_TRACK_EVENT_BYTES", 200)
+    batches = []
+    save = track_writer._save_track_batch
+
+    def observe(run, payloads):
+        batches.append(sum(len(point.encode("utf-8")) for point in payloads))
+        save(run, payloads)
+
+    def produce(worker):
+        for step in range(40):
+            pyruns.track(**{f"指标{worker}": step})
+
+    monkeypatch.setattr(track_writer, "_save_track_batch", observe)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(produce, range(4)))
+    pyruns.record(done=True)
+    assert max(batches) <= 200
+    assert load_task_info(str(managed))["tracks"] == [{f"指标{i}": list(range(40)) for i in range(4)}]
+
+
+def test_track_keeps_original_run_and_rejects_replaced_attempt(managed, monkeypatch, capsys):
+    from pyruns.utils import track_writer
+
+    monkeypatch.setattr(track_writer, "_FLUSH_SECONDS", 60)
+    monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
+    pyruns.track(loss=1)
+    update_task_metadata(str(managed), lambda info: info.update(run_attempt_ids=["attempt", "second"]))
+    monkeypatch.setenv(ENV_KEY_RUN_INDEX, "2")
+    monkeypatch.setenv(ENV_KEY_RUN_ATTEMPT_ID, "second")
+    pyruns.track(loss=2)
+    assert track_writer.flush_pending()
+    pyruns.track(loss=3)
+    update_task_metadata(str(managed), lambda info: info.update(run_attempt_ids=["attempt", "reused"]))
+    assert track_writer.flush_pending()
+    assert "task run identity changed" in capsys.readouterr().err
+    assert load_task_info(str(managed))["tracks"] == [{"loss": [1]}, {"loss": [2]}]
+
+
+@pytest.mark.parametrize("exception", [False, True])
+@pytest.mark.parametrize("spooled", [False, True])
+def test_track_process_exit_drains_without_record(managed, monkeypatch, exception, spooled):
+    if spooled:
+        from pyruns._config import ENV_KEY_METRIC_SPOOL
+
+        monkeypatch.setenv(ENV_KEY_METRIC_SPOOL, json.dumps([str(managed.parent), str(managed), 1, "attempt"]))
+    code = "import pyruns as pyr\nfor step in range(1050): pyr.track(step=step)\n"
+    if exception:
+        code += "raise RuntimeError('experiment failed')"
+    process = _child(code)
+    _, error = process.communicate(timeout=15)
+    assert process.returncode == int(exception), error
+    assert (b"experiment failed" in error) is exception
+    assert b"warning:" not in error, error
+    assert load_task_info(str(managed), raise_error=True)["tracks"] == [{"step": list(range(1050))}]
+    assert not list(managed.parent.glob("pyruns-metrics-*.jsonl"))
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_forked_worker_does_not_duplicate_parent_or_lose_own_tail(managed):
+    process = _child("""
+import multiprocessing as mp
+import pyruns as pyr
+from pyruns.utils import track_writer
+track_writer._FLUSH_SECONDS = 60
+pyr.track(parent=1)
+worker = mp.get_context("fork").Process(target=pyr.track, kwargs={"child": 2})
+worker.start()
+worker.join(5)
+assert worker.exitcode == 0
+pyr.track(parent=3)
+""")
+    _, error = process.communicate(timeout=12)
+    assert process.returncode == 0, error
+    assert load_task_info(str(managed))["tracks"] == [{"parent": [1, 3], "child": [2]}]
+
+
+def test_track_full_queue_warns_once_and_recovers_after_stalled_io(managed, monkeypatch, capsys):
+    from pyruns.utils import track_writer
+
+    entered, resume = threading.Event(), threading.Event()
+    save = track_writer._save_track_batch
+
+    def pause(run, payloads):
+        entered.set()
+        resume.wait(5)
+        save(run, payloads)
+
+    monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
+    monkeypatch.setattr(track_writer, "_save_track_batch", pause)
+    monkeypatch.setattr(track_writer, "_BATCH_POINTS", 1)
+    monkeypatch.setattr(track_writer, "_WAIT_SECONDS", 0.05)
+    try:
+        pyruns.track(step=1)
+        assert entered.wait(2)
+        pyruns.track(step=2)
+        for skipped in range(100):
+            pyruns.track(step=skipped)
+        assert capsys.readouterr().err.count("track queue full") == 1
+        pyruns.track_many([{"step": 777}])
+        assert "skipping batch" in capsys.readouterr().err
+        pyruns.record("still training", phase="training")
+        assert load_task_info(str(managed))["records"] == [{"phase": "training"}]
+    finally:
+        resume.set()
+    monkeypatch.setattr(track_writer, "_WAIT_SECONDS", 3)
+    deadline = time.monotonic() + 3
+    while not track_writer.flush_pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    pyruns.track(step=3)
+    pyruns.record(steps=3)
+    assert load_task_info(str(managed))["tracks"] == [{"step": [1, 2, 3]}]
+
+
+def test_track_spool_replays_mixed_records_and_valid_samples_once(managed, monkeypatch, capsys):
+    from pyruns._config import ENV_KEY_METRIC_SPOOL
+    from pyruns.utils import metric_spool
+
+    directory = str(managed.parent.parent)
+    spool = MetricSpool.create(directory, str(managed), 1, "attempt")
+    monkeypatch.setenv(ENV_KEY_METRIC_SPOOL, json.dumps([directory, str(managed), 1, "attempt"]))
+    monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
+    # Simulate a node whose shared storage stays offline throughout training.
+    monkeypatch.setattr(metric_spool, "stage_metric_event", lambda *_, **kw: append_metric_event(spool.path, **kw))
+    for i in range(99):
+        pyruns.track(step=i, loss=1 / (i + 1))
+    pyruns.track(loss=float("nan"))
+    pyruns.record("Last step", 98, steps=99)
+    assert "warning: track()" in capsys.readouterr().err
+    assert not any(load_task_info(str(managed)).get("tracks", []))
+    replay_metric_journal(spool.path)
+    replay_metric_journal(spool.path)
+    info = load_task_info(str(managed), raise_error=True)
+    assert info["tracks"][0]["step"] == list(range(99))
+    assert info["records"] == [{"steps": 99}]
+    assert info["notes"].count("Last step 98") == 1
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_chart_cursor_migration_paging_reset_and_run_isolation(task, monkeypatch, indexed):
+    def read(cursor="", run=1):
+        return track_store.read_chart_page(str(task), load_task_metadata(str(task)), run, cursor)
+
+    pyruns.track(step=1, loss=2)
+    first = read()
+    assert first["reset"] and first["series"] == {"step": [1], "loss": [2]}
+    assert read(first["cursor"])["series"] == {}
+    pyruns.track(step=2, loss=1)
+    second = read(first["cursor"])
+    assert second["reset"] and second["series"] == {"step": [1, 2], "loss": [2, 1]}
+    if not indexed:
+        with track_store._connect(str(task)) as connection:
+            connection.execute("DROP INDEX points_run")
+    monkeypatch.setattr(track_store, "_READ_BATCH_POINTS", 1)
+    pyruns.track_many({"loss": n} for n in range(3, 8))
+    monkeypatch.setenv(ENV_KEY_RUN_INDEX, "2")
+    pyruns.track(loss=8, note="ignore", flag=True)
+    with monkeypatch.context() as no_snapshot:
+        no_snapshot.setattr(track_store, "_read_snapshot", lambda *_: pytest.fail("reread snapshot"))
+        page = read(second["cursor"])
+        assert not page["reset"] and page["more"] and page["series"] == {"loss": [3, 4, 5, 6]}
+        tail = read(page["cursor"])
+        assert not tail["more"] and tail["series"] == {"loss": [7]}
+        assert read(tail["cursor"])["series"] == {}
+    newer = read(tail["cursor"], 2)
+    assert newer["reset"] and newer["more"] is not indexed
+    if not indexed:
+        newer = read(newer["cursor"], 2)
+    assert newer["series"] == {"loss": [8], "note": [None], "flag": [None]}
+    update_task_info(str(task), lambda info: info.update(tracks=[{"loss": [100, 101, 102, 103]}, {}]))
+    replaced = read(tail["cursor"])
+    assert replaced["reset"] and replaced["series"]["loss"] == [100, 101, 102, 103]
+
+
 def externalize(task):
     for index in range(4):
         append_task_track(str(task), {"loss": index}, run_index=1)

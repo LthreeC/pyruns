@@ -1,0 +1,3 @@
+steps: 480
+delay: 0.05  # Seconds per step. Set to 0 to run without pauses.
+seed: 42

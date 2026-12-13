@@ -6,7 +6,9 @@ new generation and retires its predecessor only after metadata commits.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -149,6 +151,7 @@ def _connect(task_dir: str, *, create: bool = False, readonly: bool = False):
                         payload TEXT NOT NULL
                     )""")
                     connection.execute("CREATE INDEX points_generation ON points(generation, sequence)")
+                    connection.execute("CREATE INDEX points_run ON points(run_index, sequence)")
                     connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
                 elif version != _SCHEMA_VERSION:
                     raise ValueError(f"Unsupported track database version: {version}")
@@ -223,14 +226,18 @@ def _read_snapshot(connection: sqlite3.Connection, generation: str) -> tuple[str
     return row[0], maximum
 
 
-def _read_point_batch(connection: sqlite3.Connection, generation: str, after: int, maximum: int) -> list:
+def _read_point_batch(
+    connection: sqlite3.Connection, generation: str, after: int, maximum: int, *, indexed_run: int | None = None,
+) -> list:
     """Copy a bounded batch inside the caller's short read transaction."""
     if connection.execute("SELECT 1 FROM generations WHERE generation=?", (generation,)).fetchone() is None:
         raise MissingTrackGeneration("Referenced track generation is missing")
+    source = "points" if indexed_run is None else "points INDEXED BY points_run"
+    condition = "" if indexed_run is None else " AND run_index=:run"
     cursor = connection.execute(
-        "SELECT sequence, run_index, payload FROM points "
-        "WHERE generation=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
-        (generation, after, maximum, _READ_BATCH_POINTS),
+        f"SELECT sequence, run_index, payload FROM {source} "
+        f"WHERE generation=:gen AND sequence>:after AND sequence<=:end{condition} ORDER BY sequence LIMIT :limit",
+        {"gen": generation, "after": after, "end": maximum, "run": indexed_run, "limit": _READ_BATCH_POINTS},
     )
     rows = []
     characters = 0
@@ -276,6 +283,80 @@ def read_tracks(task_dir: str, descriptor: dict[str, Any], *, slots: int) -> lis
                 for key, value in values.items():
                     target.setdefault(key, []).append(value)
         return tracks
+
+
+def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> dict:
+    """Read one run as numeric columns. A new snapshot replaces the browser's series."""
+    def slot(tracks: list) -> dict:
+        return tracks[run - 1] if run <= len(tracks) else {}
+
+    columns: dict[str, list] = {}
+    descriptor = info.get(TRACK_STORE_KEY)
+    more = False
+    if descriptor is None:
+        values = slot(info.get("tracks") or [])
+        digest = hashlib.blake2s(json.dumps(values).encode(), digest_size=16).hexdigest()
+        token = f"inline-{run}-{digest}"
+        reset = cursor != token
+        if reset:
+            columns = values
+    else:
+        generation = _generation(descriptor)
+        prefix = f"{generation}-{run}-"
+        suffix = cursor.removeprefix(prefix)
+        valid = cursor.startswith(prefix) and suffix.isascii() and suffix.isdecimal() and len(suffix) <= 19
+        after = int(suffix) if valid else 0
+        with _connect(task_dir, readonly=True) as connection:
+            maximum = 0
+            if valid:
+                maximum = connection.execute(
+                    "SELECT max(sequence) FROM points WHERE generation=?", (generation,),
+                ).fetchone()[0] or 0
+            reset = not valid or after > maximum
+            if reset:
+                snapshot, maximum = _read_transaction(connection, lambda: _read_snapshot(connection, generation))
+                columns = slot(json.loads(snapshot))
+                after = 0
+            # New stores can skip other runs altogether. Never migrate or
+            # build an index while viewing an existing experiment.
+            indexed_run = None
+            if after < maximum and any(row[1] == "points_run" for row in connection.execute("PRAGMA index_list(points)")):
+                indexed_run = run
+            # Keep read transactions brief even when catching up on a long run.
+            # Only copy rows under the transaction. Decode after releasing it.
+            for _ in range(4):
+                if after >= maximum:
+                    break
+                rows = _read_transaction(
+                    connection, lambda start=after: _read_point_batch(
+                        connection, generation, start, maximum, indexed_run=indexed_run,
+                    ),
+                )
+                if not rows:
+                    if indexed_run is not None:
+                        after = maximum
+                        break
+                    raise MissingTrackGeneration("Track events disappeared during read")
+                after = rows[-1][0]
+                for _, index, payload in rows:
+                    if index == run:
+                        for key, value in json.loads(payload).items():
+                            columns.setdefault(key, []).append(value)
+            more = after < maximum
+            token = f"{prefix}{after}"
+
+    def number(value: Any) -> int | float | None:
+        if type(value) is int and value.bit_length() <= 1023:
+            return value
+        if type(value) is float and math.isfinite(value):
+            return value
+        return None
+
+    return {
+        "cursor": token, "reset": reset, "more": more,
+        "series": {key: [number(value) for value in values] for key, values in columns.items()
+                   if key and len(key) <= 512 and isinstance(values, list)},
+    }
 
 
 def append_point(task_dir: str, descriptor: dict[str, Any], run_index: int, payload: str) -> None:
