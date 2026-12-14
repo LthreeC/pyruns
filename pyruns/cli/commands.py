@@ -481,6 +481,7 @@ def _selected_run_record(
     info: dict[str, Any],
 ) -> dict[str, Any]:
     """Read a run summary using its captured metadata."""
+    from pyruns.utils.metric_values import checkpoint_rows
     _validate_selected_run(task, run_index, info)
 
     def value_at(key: str) -> Any:
@@ -507,6 +508,8 @@ def _selected_run_record(
         "record": value_at("records") or {},
         "track": value_at("tracks") or {},
         "track_titles": info.get("track_titles", {}).get(str(run_index), {}),
+        "metric_warnings": info.get("metric_warnings", {}).get(str(run_index), []),
+        "checkpoints": checkpoint_rows(info, run_index),
         "log": (
             _normalized_path(log_reference.path)
             if os.path.isfile(log_reference.path)
@@ -947,6 +950,8 @@ def _bound_task_record(
     if selected is not None:
         record["pid"] = selected.get("pid")
         record["latest_log"] = selected.get("log")
+        if selected.get("metric_warnings"):
+            record["metric_warnings"] = selected["metric_warnings"]
     return record
 
 
@@ -2066,8 +2071,14 @@ def cmd_show(context: Any, args: Any, manager: TaskManager) -> int:
         print(f"Run log:    {run['log'] or '-'}")
         if run["record"]:
             print("Record:     " + json.dumps(run["record"], ensure_ascii=False, sort_keys=True))
+        if run["metric_warnings"]:
+            print("Metric warnings: " + ", ".join(run["metric_warnings"]) + " (see run log)")
+        for checkpoint in run["checkpoints"]:
+            print(f"Checkpoint: {checkpoint['path']} " + json.dumps(checkpoint["metrics"], ensure_ascii=False))
         saved_input = run["input"]
-        if saved_input is None:
+        if saved_input is None and record["kind"] == "shell":
+            print("Shell input: see Payload and Current command. This task shares one script across runs.")
+        elif saved_input is None:
             print("Saved input: unavailable (not captured for this run)")
         else:
             print("Saved input:")
@@ -2177,6 +2188,41 @@ def cmd_log(context: Any, args: Any, manager: TaskManager) -> int:
     return 0 if record["status"] == "completed" else 1
 
 
+def _notify_wait_result(records: list[dict]) -> None:
+    """Send a single minimal status summary only when the waiting shell opts in."""
+    from http.client import HTTPSConnection, InvalidURL
+    from urllib.parse import urlsplit
+
+    url = os.environ.get("PYRUNS_WEBHOOK_URL", "")
+    try:
+        target = urlsplit(url)
+        if target.scheme != "https" or not target.hostname or target.username is not None or target.fragment:
+            raise ValueError
+        connection = HTTPSConnection(target.hostname, port=target.port, timeout=3)
+    except (ValueError, InvalidURL):
+        _eprint("Notification skipped. Set PYRUNS_WEBHOOK_URL to an HTTPS URL without user credentials.")
+        return
+    body = {"runs": [
+        {"task": item["name"], "run": item.get("run_index"), "status": item["status"],
+         "warnings": item.get("metric_warnings", [])}
+        for item in records
+    ]}
+    try:
+        path = (target.path or "/") + ("?" + target.query if target.query else "")
+        connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        status = connection.getresponse().status
+        if not 200 <= status < 300:
+            _eprint(f"Notification failed (HTTP {status}).")
+    except Exception as error:
+        # Never echo the URL or a server response. Either could contain tokens.
+        _eprint(f"Notification failed ({type(error).__name__}).")
+    finally:
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+
 def cmd_wait(context: Any, args: Any, manager: TaskManager) -> int:
     tasks = _resolve_exact_tasks(manager, list(args.tasks))
     pending = [task["name"] for task in tasks if str(task.get("status", "")) == "pending"]
@@ -2193,6 +2239,8 @@ def cmd_wait(context: Any, args: Any, manager: TaskManager) -> int:
         manager=manager,
     )
     _print_task_result(context, records)
+    if getattr(args, "notify", False):
+        _notify_wait_result(records)
     return 0 if all(record["status"] == "completed" for record in records) else 1
 
 
@@ -2474,7 +2522,7 @@ def cmd_pin(context: Any, args: Any, manager: TaskManager) -> int:
     return 0
 
 
-def _atomic_write_export(path: str, content: str) -> None:
+def _atomic_write_export(path: str, content: str | Iterator[str]) -> None:
     parent = os.path.dirname(path)
     temporary = os.path.join(
         parent,
@@ -2482,7 +2530,10 @@ def _atomic_write_export(path: str, content: str) -> None:
     )
     try:
         with open(temporary, "x", encoding="utf-8", newline="") as handle:
-            handle.write(content)
+            if isinstance(content, str):
+                handle.write(content)
+            else:
+                handle.writelines(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -2495,6 +2546,29 @@ def _atomic_write_export(path: str, content: str) -> None:
 
 def cmd_export(args: Any, manager: TaskManager) -> int:
     export_format = args.format or "csv"
+    if getattr(args, "tracks", False):
+        import sqlite3
+
+        from pyruns.core.report import track_csv
+
+        if len(args.tasks) != 1 or export_format != "csv" or args.status:
+            raise CliUsageError("Use export --tracks TASK@RUN [-o curves.csv] without status filters.")
+        task, run = _resolve_task_run_reference(manager, args.tasks[0])
+        if run is None:
+            raise CliUsageError("Select a run explicitly, e.g. export --tracks training@1")
+        try:
+            info = load_task_metadata(task["dir"], raise_error=True)
+            _validate_selected_run(task, run, info)
+            chunks = track_csv(task["dir"], info, run)
+            if args.output == "-":
+                sys.stdout.writelines(chunks)
+            else:
+                output = os.path.abspath(os.path.expanduser(os.path.expandvars(args.output)))
+                _atomic_write_export(output, chunks)
+                print(_normalized_path(output))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise CliError(f"Cannot export raw curves: {exc}") from exc
+        return 0
     if args.tasks:
         tasks = _resolve_exact_tasks(manager, list(args.tasks))
     else:

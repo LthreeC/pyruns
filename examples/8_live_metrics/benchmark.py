@@ -44,9 +44,9 @@ def benchmark(steps, repeats):
                     writer.add_event(Event(step=point["step"], wall_time=time.time(), summary=Summary(value=values)))
             finally:
                 writer.close()
-        elif mode == "track_many":
+        elif mode == "track(batch)":
             for start in range(0, steps, MAX_TRACK_BATCH_POINTS):
-                pyr.track_many(points[start:start + MAX_TRACK_BATCH_POINTS])
+                pyr.track(points[start:start + MAX_TRACK_BATCH_POINTS])
         else:
             for point in points:
                 pyr.track(**point)
@@ -63,19 +63,22 @@ def benchmark(steps, repeats):
         else:
             tracks = load_task_info(str(folder), raise_error=True)["tracks"][0]
             assert all(tracks[k] == [row[k] for row in points] for k in points[0])
-        return wall, cpu
+        stored = sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+        return wall, cpu, stored
 
     with patch.dict(os.environ, {ENV_KEY_RUN_INDEX: "1"}), tempfile.TemporaryDirectory() as root:
         os.environ.pop(ENV_KEY_METRIC_SPOOL, None)
-        modes = ["sync", "track", "track_many", "tb10", f"tb{MAX_TRACK_BATCH_POINTS}"]
+        os.environ.pop("RANK", None)  # Benchmark a single producer, even in a launcher shell.
+        modes = ["sync", "track", "track(batch)", "tb10", f"tb{MAX_TRACK_BATCH_POINTS}"]
         results = {mode: [] for mode in modes}
         for repeat in range(repeats):
             for mode in (modes if repeat % 2 == 0 else reversed(modes)):
                 results[mode].append(trial(mode, Path(root) / f"{mode}-{repeat}"))
         print(f"{steps} steps x 3 scalars, median of {repeats}, including flush and close, all values verified")
         for mode, trials in results.items():
-            wall, cpu = map(statistics.median, zip(*trials))
-            print(f"{mode:12} wall={wall:.4f}s  cpu={cpu:.4f}s  {steps / wall:9,.0f} steps/s")
+            wall, cpu, stored = map(statistics.median, zip(*trials))
+            print(f"{mode:12} wall={wall:.4f}s  cpu={cpu:.4f}s  stored={stored / 1024:8.1f} KiB  "
+                  f"{steps / wall:9,.0f} steps/s")
 
 
 if __name__ == "__main__":

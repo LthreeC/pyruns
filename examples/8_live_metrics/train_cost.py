@@ -8,9 +8,9 @@ from train import training_steps
 
 
 def main(steps: int, delay: float, seed: int) -> None:
-    pyr.record("Sparse training with seed", seed, seed=seed, steps=steps)
+    pyr.record("Sparse training with seed", seed, seed=seed, steps=steps, sampling="sparse")
     best = 0.0
-    for step, cost, lr, validation in training_steps(steps, seed, validate_every=10):
+    for step, cost, lr, validation, _ in training_steps(steps, seed, validate_every=10):
         if step % 2 == 0 or step == steps:
             # Same title as train.py, different key. Map loss to cost in Compare metrics.
             pyr.track(step=step, cost=cost, learning_rate=lr, title="Training loss" if step <= 2 else None)

@@ -1,11 +1,13 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ChevronUp, ChevronsDownUp, ChevronsUpDown, GitCompareArrows, Pause, Play, Plus, RefreshCw } from 'lucide-react'
+import { ChevronUp, ChevronsDownUp, ChevronsUpDown, GitCompareArrows, Pause, Play, Plus, RefreshCw, TriangleAlert } from 'lucide-react'
 import { getRunTracks } from '@/api'
 import { useTranslation } from '@/i18n'
 import { errorMessage } from '@/utils/errors'
-import { appendPage, metricNames, SERIES_LIMIT } from './trackSeries'
-import { MAX_LINES, readCards, runLabel, type Card, type RunData, type RunRef } from './trackView'
+import { metricWarning } from '@/utils/metricWarnings'
+import { appendPage, appendTimes, metricNames, SERIES_LIMIT } from './trackSeries'
+import { ELAPSED, MAX_LINES, readCards, runLabel, type Card, type RunData, type RunRef } from './trackView'
 import TrackChart from './TrackChart'
+import { CurveDownload } from './TrackSummary'
 import { CompareTracks } from './TrackOptions'
 import TrackDivider from './TrackDivider'
 import './trackPanel.css'
@@ -17,7 +19,8 @@ interface Props {
   visible: boolean
   live: boolean
   onClose: () => void
-  onResize: (active: boolean) => void
+  onResize?: (active: boolean) => void
+  initialRuns?: RunRef[]
 }
 
 const MAX_CHARTS = 12
@@ -64,25 +67,31 @@ function newRun({ task, run }: RunRef): RunData {
 
 // One independent cursor per selected run, shared by every visible card.
 // Adding or removing a comparison does not restart the other downloads.
-function TrackReader({ data, enabled, live, refresh, changed }: {
-  data: RunData; enabled: boolean; live?: boolean; refresh: number; changed: () => void
+function TrackReader({ data, enabled, live, refresh, changed, timed }: {
+  data: RunData; enabled: boolean; live?: boolean; refresh: number; changed: () => void; timed: boolean
 }) {
   const lastRefresh = useRef(-1)
   useEffect(() => {
     if (!enabled || !data.run) return
-    if (!live && !data.live && !data.more && !data.error && lastRefresh.current === refresh) return
+    if (!live && !data.live && !data.more && !data.error && lastRefresh.current === refresh && (!timed || data.timeline)) return
     const controller = new AbortController()
     const { signal } = controller
     let timer: number | undefined
     let lastPaint = 0
     async function load() {
       try {
-        const page = await getRunTracks(data.task, data.run, data.cursor, signal)
+        const page = await getRunTracks(data.task, data.run, timed && !data.timeline ? '' : data.cursor, signal, timed)
         if (signal.aborted) return
         lastRefresh.current = refresh
         const follow = live ?? page.live ?? data.live
-        const dirty = page.reset || data.cursor !== page.cursor || !!data.error || data.more !== page.more || data.live !== follow
-        if (page.reset || data.cursor !== page.cursor) appendPage(data.traces, page)
+        const dirty = page.reset || data.cursor !== page.cursor || !!data.error || data.more !== page.more ||
+          data.live !== follow || data.warnings?.join() !== page.warnings?.join()
+        if (page.reset || data.cursor !== page.cursor) {
+          appendPage(data.traces, page)
+          if (timed) appendTimes(data.timeline ??= { axes: new Map() }, page)
+          else data.timeline = undefined
+        }
+        data.warnings = page.warnings
         data.cursor = page.cursor
         data.error = ''
         data.more = page.more
@@ -102,14 +111,14 @@ function TrackReader({ data, enabled, live, refresh, changed }: {
     }
     void load()
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [enabled, data, live, refresh, changed])
+  }, [enabled, data, live, refresh, changed, timed])
   return null
 }
 
-export default memo(function TrackPanel({ workspace, task, run, visible, live, onClose, onResize }: Props) {
+export default memo(function TrackPanel({ workspace, task, run, visible, live, onClose, onResize, initialRuns }: Props) {
   const { t } = useTranslation()
   const storageKey = 'pyruns.charts.v1.' + JSON.stringify([workspace, task, run])
-  const [cards, setCards] = useState(() => readCards(storageKey))
+  const [cards, setCards] = useState<Card[] | null>(() => initialRuns ? null : readCards(storageKey))
   // Keep zoom, editing and focus attached to the surviving cards on removal.
   const keys = useRef(Array.from({ length: MAX_CHARTS }, (_, i) => i))
   const [sizes, setSizes] = useState(readSizes)
@@ -124,15 +133,17 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
   const [resizing, setResizing] = useState(false)
   const resizeHeight = useCallback((active: boolean) => {
     setResizing(active)
-    onResize(active)
+    onResize?.(active)
   }, [onResize])
   const [paused, setPaused] = useState(false)
   const [refresh, setRefresh] = useState(0)
-  const [runs, setRuns] = useState(() => [newRun({ task, run })])
+  const [runs, setRuns] = useState(() => (initialRuns ?? [{ task, run }]).map(newRun))
   const [comparing, setComparing] = useState(false)
   const [revision, setRevision] = useState(0)
   const changed = useCallback(() => setRevision(value => value + 1), [])
-  const following = live || runs.slice(1).some(item => item.live)
+  const following = (!initialRuns && live) || runs.some(item => item.live)
+  const warnings = runs.flatMap(item => item.warnings?.length ? [runLabel(item) + ' · ' +
+    item.warnings.map(metricWarning).join(', ')] : [])
   const failed = runs.find(item => item.error)
   const error = failed ? runLabel(failed) + ' · ' + failed.error : ''
   const catchingUp = runs.some(item => item.more)
@@ -167,7 +178,9 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
   const limit = MAX_LINES - Math.max(0, ...layout.map(c => c.extra?.length ?? 0))
   const save = (next: Card[]) => {
     setCards(next)
-    try { localStorage.setItem(storageKey, JSON.stringify(next.map(({ comparisons, ...card }) => card))) } catch { /* Session only. */ }
+    if (!initialRuns) {
+      try { localStorage.setItem(storageKey, JSON.stringify(next.map(({ comparisons, ...card }) => card))) } catch { /* Session only. */ }
+    }
   }
   const available = metrics.find(metric => !layout.some(card => card.metric === metric))
   const label = run ? t('Run #{{run}}', { run }) : t('Charts')
@@ -181,7 +194,8 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
   const maxHeight = clamp(Math.floor(100 - 100 * 96 / bounds.height), minHeight, 86)
   const defaultHeight = clamp(rowCount > 1 ? 72 : 43, minHeight, maxHeight)
   const preferredHeight = focused ? focus.height ?? maxHeight : expanded ? maxHeight : sizes.height || defaultHeight
-  const splitHeight = clamp(preferredHeight, minHeight, maxHeight)
+  const splitHeight = initialRuns ? 100 : clamp(preferredHeight, minHeight, maxHeight)
+  const timed = layout.some(card => card.axis === ELAPSED && !card.histogram)
   const splitWidth = clamp(sizes.width || 50, minWidth, 100 - minWidth)
   const rows = chartRows(rowCount, bounds.height * splitHeight / 100 - 52, sizes)
   const large = splitHeight === maxHeight
@@ -189,13 +203,15 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
     <section id="monitor-charts" ref={panel} aria-label={t('Metric charts')} className="track-panel"
       style={{ ...rows.style, '--track-height': splitHeight + '%', '--track-width': splitWidth + '%' } as CSSProperties}
       onKeyDown={event => {
-        if ((event.target as HTMLElement).closest('dialog') || event.key !== 'Escape' || resizing || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return
+        if ((event.target as HTMLElement).closest('dialog') !== panel.current?.closest('dialog') || event.key !== 'Escape' || resizing || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return
+        event.preventDefault()
+        event.stopPropagation()
         if (focused) setFocus(null)
         else if (expanded) setExpanded(false)
-        else if (!event.defaultPrevented) onClose()
+        else onClose()
       }}>
       {runs.map((item, i) => <TrackReader key={runLabel(item)} data={item} enabled={visible && !paused}
-        live={i === 0 ? live : undefined} refresh={refresh} changed={changed} />)}
+        live={i === 0 && !initialRuns ? live : undefined} timed={timed} refresh={refresh} changed={changed} />)}
       {comparing && <CompareTracks runs={runs} limit={limit} close={() => setComparing(false)}
         apply={refs => {
           if (refs.length !== runs.length || refs.some((ref, i) => ref.task !== runs[i].task || ref.run !== runs[i].run)) {
@@ -205,6 +221,9 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
         }} />}
       <div className="track-controls">
         <b>{label}</b>
+        {!!warnings.length && <span className="track-alert" role="status" title={warnings.join('\n')}>
+          <TriangleAlert size={14} />{t('Metric warning')}
+        </span>}
         <span className="truncate">
           {error || (paused ? t('Paused') : catchingUp ? t('Loading history…') :
             runs[0].traces.size >= SERIES_LIMIT ? t('Showing the first {{limit}} series', { limit: SERIES_LIMIT }) :
@@ -226,7 +245,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
           }}>
           <Plus size={15} /><span>{t('Add chart')}</span>
         </button>
-        <button className="track-icon" aria-label={large ? t('Show more log') : t('Expand charts')}
+        {!initialRuns && <button className="track-icon" aria-label={large ? t('Show more log') : t('Expand charts')}
           title={large ? t('Show more log') : t('Expand charts')} onClick={() => {
             if (focused) setFocus({ ...focus, height: large ? defaultHeight : maxHeight })
             else {
@@ -235,14 +254,18 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
             }
           }}>
           {large ? <ChevronsDownUp size={16} /> : <ChevronsUpDown size={16} />}
-        </button>
-        <button className="track-icon" title={t('Close charts')} aria-label={t('Close charts')} onClick={onClose}>
+        </button>}
+        {!initialRuns && <button className="track-icon" title={t('Close charts')} aria-label={t('Close charts')} onClick={onClose}>
           <ChevronUp size={17} />
-        </button>
+        </button>}
       </div>
       {empty ? <div className="track-empty">
-        {error ? t('Could not load charts') : run && !revision ? t('Loading charts…') :
-          metrics.length ? t('Add a chart to display a metric.') : t('No numeric metrics yet. Try pyr.track(step=1, loss=0.4) in your script.')}
+        <div className="grid justify-items-center gap-2">
+          {error ? t('Could not load charts') : run && !revision ? t('Loading charts…') :
+            metrics.length ? t('Add a chart to display a metric.') : t('No numeric metrics yet. Try pyr.track(step=1, loss=0.4) in your script.')}
+          {!!revision && !error && !metrics.length && runs.map(item =>
+            <CurveDownload key={runLabel(item)} run={item} label={t('Raw curves · CSV') + ' · ' + runLabel(item)} />)}
+        </div>
       </div> : (
         <div className="track-scroll">
           <div id="monitor-chart-grid" className="track-grid" ref={grid} data-columns={columns}
@@ -256,7 +279,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
                   <TrackChart card={card} metrics={metrics} index={index} resizing={resizing} focused={focused}
                     toggleFocus={layout.length > 1 ? () => toggleFocus(index) : undefined}
                     runs={runs} revision={revision} caption={task + ' · ' + label}
-                    change={next => save(layout.map((old, i) => i === index ? next : old))}
+                    paused={paused} change={next => save(layout.map((old, i) => i === index ? next : old))}
                     remove={() => {
                       keys.current.push(...keys.current.splice(index, 1))
                       setFocus(null)
@@ -277,7 +300,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
           </div>
         </div>
       )}
-      <TrackDivider axis="height" label={t('Chart and log heights')} value={splitHeight}
+      {!initialRuns && <TrackDivider axis="height" label={t('Chart and log heights')} value={splitHeight}
         min={minHeight} max={maxHeight} reset={defaultHeight} onDrag={resizeHeight}
         onChange={next => {
           if (focused) setFocus({ ...focus, height: next })
@@ -285,7 +308,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
             setExpanded(false)
             saveSize('height', next === defaultHeight ? 0 : next)
           }
-        }} />
+        }} />}
     </section>
   )
 })

@@ -405,6 +405,7 @@ class TaskManager:
         "pid_create_times",
         "_attempt_id",
         "run_statuses",
+        "metric_warnings",
         "durations",
         "exit_codes",
         "source_states",
@@ -428,7 +429,7 @@ class TaskManager:
     # before detaching summaries so polling never copies discarded run history.
     _COMPACT_SUMMARY_OMIT_FIELDS = frozenset({
         "env", "cmd", "start_times", "finish_times", "pids", "pid_create_times",
-        "run_statuses", "durations", "exit_codes", "source_states", "run_environments",
+        "run_statuses", "durations", "exit_codes", "source_states", "run_environments", "metric_warnings",
         "notes", "notes_revision", "record_notes_start", "preview_text", "search_text",
     })
 
@@ -497,6 +498,13 @@ class TaskManager:
                     message for message in (data.get("_load_error"), f"Could not load tracks: {exc}") if message
                 )
         data.pop("track_store", None)
+        data.pop("_track_clocks", None)
+        if data.get("checkpoints"):
+            from pyruns.utils.metric_values import checkpoint_rows
+
+            data["checkpoints"] = {
+                run: links for run in data["checkpoints"] if (links := checkpoint_rows(data, run))
+            }
         data["dir"] = str(data.get("dir", "")).replace("\\", "/")
         data["config"] = to_container(data.get("config", {}) or {}, resolve=False)
         data.pop("_gpu_wait_persisted_signature", None)
@@ -625,6 +633,7 @@ class TaskManager:
                 "exit_codes": list(task.get("exit_codes", []) or []),
                 "source_states": list(task.get("source_states", []) or []),
                 "run_environments": copy.deepcopy(list(task.get("run_environments", []) or [])),
+                "metric_warnings": copy.deepcopy(task.get("metric_warnings", {})),
                 "records": [],
                 "tracks": [],
                 "notes": task.get("notes", ""),
@@ -797,6 +806,25 @@ class TaskManager:
             total,
             status_counts,
         )
+
+    def result_page(
+        self, offset: int, limit: int, *, sources: set[str] | None, brief: bool,
+    ) -> tuple[list[dict], int]:
+        """Copy just the result fields. Never load config, logs, or track points."""
+        fields = ("name", "status", "run_index", "metric_warnings", "_load_error")
+        if not brief:
+            fields += ("start_times", "finish_times", "run_statuses", "durations", "exit_codes",
+                       "records", "checkpoints", "track_store")
+        with self._lock:
+            ordered, _ = self._get_task_page_index_locked(
+                "name_asc", "All", sources=frozenset(sources) if sources is not None else None,
+                include_payload=False,
+            )
+            # Manager updates replace these fields, never mutate nested record values.
+            return [
+                {key: task[key] for key in fields if key in task}
+                for task in ordered[offset:offset + limit]
+            ], len(ordered)
 
     def _invalidate_task_page_cache_locked(self) -> None:
         """Discard only derived list indexes; callers hold the registry lock."""
@@ -1847,6 +1875,8 @@ class TaskManager:
             "source_states": info.get("source_states", []),
             "run_environments": info.get("run_environments", []),
             "records": info.get("records", []),
+            "metric_warnings": info.get("metric_warnings", {}),
+            "checkpoints": info.get("checkpoints", {}),
             "tracks": info.get("tracks", []),
             "notes": info.get("notes", ""),
             "notes_revision": info.get("notes_revision", ""),
@@ -6332,6 +6362,9 @@ class TaskManager:
             tuple(task.get("source_states", [])),
             tuple(repr(item) for item in (task.get("run_environments", []) or [])),
             tuple(repr(item) for item in (task.get("records", []) or [])),
+            # These mappings are replaced on refresh, never edited in place.
+            task.get("metric_warnings"),
+            task.get("checkpoints"),
             tuple(repr(item) for item in (task.get("tracks", []) or [])),
             repr(task.get("track_store")),
             task.get("pinned"),
@@ -6464,6 +6497,8 @@ class TaskManager:
                 "source_states": info.get("source_states", []),
                 "run_environments": info.get("run_environments", []),
                 "records": info.get("records", []),
+                "metric_warnings": info.get("metric_warnings", {}),
+                "checkpoints": info.get("checkpoints", {}),
                 "tracks": info.get("tracks", []),
                 "notes": info.get("notes", ""),
                 "notes_revision": info.get("notes_revision", ""),

@@ -1,6 +1,8 @@
 import { t, useTranslation } from '@/i18n'
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -14,7 +16,7 @@ import {
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle, ArrowDownWideNarrow, ChevronDown,
-  Cpu, GripVertical, ListChecks, Loader2, Pin, Play,
+  Cpu, GripVertical, ListChecks, Loader2, Pin, Play, TableProperties,
   RefreshCw, RotateCcw, Rows3, Search, Square, Terminal, Trash2, X,
 } from 'lucide-react'
 import clsx from 'clsx'
@@ -185,7 +187,10 @@ function hasReorderChanges(tasks: Task[], items: { name: string; pinned: boolean
   ))
 }
 
+const ResultsPanel = lazy(() => import('./ResultsPanel'))
+
 export default function ManagerPage() {
+  const [resultsOpen, setResultsOpen] = useState(false)
   useTranslation()
   const {
     tasks, total, statusCounts, offset, query, statusFilter, sortMode, selectedIds, loading, error,
@@ -876,11 +881,18 @@ export default function ManagerPage() {
 
   return (
     <div className="manager-page flex h-full flex-col overflow-hidden bg-surface-base">
+      {resultsOpen && <Suspense fallback={null}>
+        <ResultsPanel key={workspaceKey} workspace={workspaceKey} sources={selectedSources} close={() => setResultsOpen(false)} />
+      </Suspense>}
       <header data-tour="manager-controls" className="workspace-header flex-none border-b border-border-subtle bg-surface-raised px-3 py-2.5 sm:px-5">
         <div className="manager-heading">
           <div className="manager-title flex min-w-0 items-center gap-2">
             <h1 className="workspace-heading min-w-0 font-semibold tracking-tight text-txt-primary">{t("Task Manager")}</h1>
             <div className="manager-title-actions flex shrink-0 items-center gap-1">
+              <button type="button" className="manager-results inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-accent-ink hover:bg-surface-overlay"
+                aria-label={t('Results')} title={t('Results')} onClick={() => setResultsOpen(true)}>
+                <TableProperties size={16} /><span>{t('Results')}</span>
+              </button>
               <TaskSourceFilter />
               <button
                 type="button"

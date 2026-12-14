@@ -1,7 +1,9 @@
 """Train a tiny binary classifier on synthetic data. No GPU or ML packages needed."""
 
 import argparse
+import json
 import math
+from pathlib import Path
 import random
 import time
 
@@ -38,13 +40,13 @@ def training_steps(steps: int, seed: int, validate_every: int = 5):
         for j in range(3):
             weights[j] -= lr * gradient[j]
         metrics = observe(validation)[:2] if step % validate_every == 0 or step == steps else None
-        yield step, loss, lr, metrics
+        yield step, loss, lr, metrics, tuple(weights)
 
 
 def main(steps: int, delay: float, seed: int) -> None:
-    pyr.record("Training started with seed", seed, "and", steps, "steps.", seed=seed, steps=steps)
-    best = 0.0
-    for step, loss, lr, validation in training_steps(steps, seed):
+    pyr.record("Training started with seed", seed, "and", steps, "steps.", seed=seed, steps=steps, sampling="dense")
+    best = -1.0
+    for step, loss, lr, validation, weights in training_steps(steps, seed):
         pyr.track(
             step=step, loss=loss, learning_rate=lr,
             title={"loss": "Training loss", "learning_rate": "Learning rate"} if step == 1 else None,
@@ -55,7 +57,12 @@ def main(steps: int, delay: float, seed: int) -> None:
                 val_step=step, val_loss=val_loss, val_accuracy=accuracy,
                 title={"val_loss": "Validation loss", "val_accuracy": "Validation accuracy"} if step <= 5 else None,
             )
-            best = max(best, accuracy)
+            if accuracy > best:
+                best = accuracy
+                if pyr.get_task_dir():
+                    path = Path(pyr.artifact_dir()) / "best.json"
+                    path.write_text(json.dumps({"weights": weights, "step": step}), encoding="utf-8")
+                    pyr.record(checkpoint=path, step=step, best_accuracy=best)
             print(f"step {step:4d}/{steps}   loss {loss:.4f}   val_loss {val_loss:.4f}   "
                   f"accuracy {accuracy:6.2%}   lr {lr:.5f}", flush=True)
         if delay:

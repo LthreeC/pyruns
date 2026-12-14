@@ -42,6 +42,168 @@ def managed(task, monkeypatch):
     return task
 
 
+def test_track_and_record_keep_valid_scalars_and_report_only_damaged_values(managed, monkeypatch, capsys):
+    monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
+
+    class Tensor:
+        def item(self):
+            pytest.fail("must not synchronize a device")
+
+    pyruns.track(step=1, bad=float("nan"), valid=2)
+    pyruns.track([{"step": 2, "bad": float("inf"), "valid": 3}, {"step": 3, "bad": 1, "valid": 4}])
+    pyruns.record("done", bad=float("-inf"), metric=0.8, tensor=Tensor())
+    info = load_task_info(str(managed), raise_error=True)
+    assert info["tracks"] == [{"step": [1, 2, 3], "bad": [None, None, 1], "valid": [2, 3, 4]}]
+    assert info["records"] == [{"metric": 0.8, "bad": None, "tensor": None}]
+    assert "done" in info["notes"]
+    from pyruns.utils.metric_values import MetricDiagnostics
+
+    diagnostics = MetricDiagnostics()
+    err = capsys.readouterr().err
+    assert err.count("track() non-finite") == 1
+    for i in range(0, len(err), 7):
+        diagnostics.feed(err[i:i+7])
+    diagnostics.feed("[pyruns] warning: track() could not save metrics")
+    broken = {"metric_warnings": 5}
+    diagnostics.save(broken, 3)
+    assert broken["metric_warnings"] == {"3": ["non-finite", "storage", "unsupported"]}
+
+
+def test_numpy_scalars_are_serialized_without_syncing_arrays(managed):
+    np = pytest.importorskip("numpy")
+    pyruns.track(step=np.int64(1), loss=np.float32(0.75))
+    pyruns.track([{"step": np.uint32(2), "loss": np.float16(0.5)}])
+    pyruns.record(score=np.float64(0.5), flags=[np.bool_(True), np.str_("ok")])
+    info = load_task_info(str(managed), raise_error=True)
+    assert info["tracks"] == [{"step": [1, 2], "loss": [0.75, 0.5]}]
+    assert info["records"] == [{"score": 0.5, "flags": [True, "ok"]}]
+
+
+def test_explicit_groups_and_global_rank_policy(managed, monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.delenv("PYRUNS_METRIC_RANKS", raising=False)
+    pyruns.record("ignored", score=0)
+    pyruns.track(step=10, loss=0)
+    monkeypatch.setenv("RANK", "0")
+    for group in ("A", "B"):
+        pyruns.track({group + "/step": 1, group + "/loss": 0.5})
+        pyruns.record({group + "_score": 0.5})
+    monkeypatch.setenv("PYRUNS_METRIC_RANKS", "all")
+    for rank in (0, 2):
+        monkeypatch.setenv("RANK", str(rank))
+        pyruns.track([{"step": 1, "loss": rank}], title={"loss": "Loss"})
+        pyruns.track(step=2, loss=rank + 1)
+        pyruns.record("rank", rank, score=rank, checkpoint=managed / "model.pt")
+    info = load_task_info(str(managed), raise_error=True)
+    assert info["records"][0]["A_score"] == info["records"][0]["B_score"] == 0.5
+    assert "ignored" not in info["notes"] and "score" not in info["records"][0]
+    assert set(info["tracks"][0]) == {
+        f"{p}/{k}" for p in ("A", "B", "rank0", "rank2") for k in ("step", "loss")
+    }
+    for rank in (0, 2):
+        assert f"[rank{rank}] rank {rank}" in info["notes"]
+        assert info["track_titles"]["1"][f"rank{rank}/loss"] == "Loss"
+        assert info["tracks"][0][f"rank{rank}/loss"] == [rank, rank + 1]
+    assert [c["metrics"] for c in info["checkpoints"]["1"]] == [{"score": 0}, {"score": 2}]
+    assert not (managed / "model.pt").exists()
+
+
+def test_checkpoint_keeps_snapshot_when_summary_changes_and_deduplicates_replay(task, tmp_path):
+    from pyruns.utils.metric_values import checkpoint_rows
+
+    update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"]))
+    spool = MetricSpool.create(str(tmp_path), str(task), 1, "attempt")
+    append_metric_event(spool.path, record={"checkpoint": "best.pt", "step": 5, "score": 0.8})
+    append_metric_event(spool.path, record={"checkpoint": "best.pt", "step": 8, "score": 0.9})
+    append_metric_event(spool.path, record={"step": 10, "score": 0.7})
+    replay_metric_journal(spool.path)
+    replay_metric_journal(spool.path)
+    info = load_task_metadata(str(task))
+    assert info["records"][0]["score"] == 0.7
+    assert checkpoint_rows(info, 1) == [{"key": "checkpoint", "path": "best.pt", "metrics": {"step": 8, "score": 0.9}}]
+
+
+def test_observation_times_survive_externalization_and_full_edits_without_becoming_metrics(managed):
+    def page():
+        info = load_task_metadata(str(managed), raise_error=True)
+        return track_store.read_chart_page(str(managed), info, 1, include_times=True)
+
+    pyruns.track(step=1, loss=1)
+    assert pyruns._drain_tracks()
+    first = page()["times"]["loss"][0]
+    assert first > 0
+    pyruns.track(step=2, loss=0.5, sparse=10)
+    assert pyruns._drain_tracks()
+    pyruns.track([{"step": 3, "loss": 0.25}])
+    pyruns.record(done=True)
+    info = load_task_metadata(str(managed), raise_error=True)
+    assert "track_store" in info and "_track_clocks" not in info
+    assert "times" not in track_store.read_chart_page(str(managed), info, 1)
+    data = page()
+    assert data["times"]["loss"] == [first, data["times"]["sparse"][0], None]
+    assert data["times"]["step"] == data["times"]["loss"]
+    assert load_task_info(str(managed))["tracks"] == [data["series"]]
+    update_task_info(str(managed), lambda current: current["tracks"][0].update(sparse=[1, 2]))
+    assert page()["times"]["loss"] == data["times"]["loss"]
+    assert "sparse" not in page()["times"]
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_observation_times_are_preserved_on_full_save_and_cleared_on_curve_replacement(managed, external, monkeypatch):
+    monkeypatch.setattr(track_store, "INLINE_TRACK_POINTS", 2 if external else 1000)
+    directory = str(managed)
+    pyruns.track(step=1, loss=1)
+    pyruns.track(step=2, loss=0.5)
+    assert pyruns._drain_tracks()
+
+    def times():
+        meta = load_task_metadata(directory, raise_error=True)
+        assert ("track_store" in meta) is external
+        assert not external or "_track_clocks" not in meta
+        return track_store.read_chart_page(directory, meta, 1, include_times=True)["times"]
+
+    original = times()
+    full = load_task_info(directory, raise_error=True)
+    full["notes"] = "retain timelines"
+    save_task_info(directory, full)
+    assert times() == original
+    full["tracks"][0]["loss"] = [0.8, 0.3]
+    save_task_info(directory, full)
+    assert times() == {"step": original["step"]}
+    assert load_task_info(directory)["tracks"][0]["loss"] == [0.8, 0.3]
+
+
+def test_broken_timeline_does_not_change_raw_series():
+    for invalid in ("invalid", {"loss": "bad"}, {"loss": [5]}, {"loss": [5, "bad"]}):
+        info = {"tracks": [{"loss": [10, 5]}], "_track_clocks": {"1": invalid}}
+        data = track_store.read_chart_page("", info, 1, include_times=True)
+        assert data["series"] == {"loss": [10, 5]} and "times" not in data
+
+
+def test_raw_csv_pins_boundary_between_pages_and_preserves_gaps(managed, monkeypatch):
+    import csv
+    from pyruns.core.report import track_csv
+
+    pyruns.track(step=0, score=0, **{"=bad": 1})
+    assert pyruns._drain_tracks()
+    pyruns.track(step=1, score=None)
+    assert pyruns._drain_tracks()
+    pyruns.track([{"step": i, "score": i} for i in range(2, 30)])
+    monkeypatch.setattr(track_store, "_READ_BATCH_POINTS", 1)
+    pages = track_csv(str(managed), load_task_metadata(str(managed)), 1)
+    first = next(pages)
+    pyruns.track(step=30, score=30)
+    assert pyruns._drain_tracks()
+    rows = list(csv.DictReader((first + "".join(pages)).splitlines()))
+    assert "'=bad" in {row["metric"] for row in rows}
+    scores = [row for row in rows if row["metric"] == "score"]
+    assert [r["value"] for r in scores] == ["0", ""] + [str(i) for i in range(2, 30)]
+    assert float(scores[0]["elapsed_seconds"]) == 0 and scores[2]["elapsed_seconds"] == ""
+    assert scores[-1]["sample"] == "30"
+
+
 def test_track_snapshots_and_writes_even_if_training_pauses(managed, monkeypatch):
     import pyruns.utils.track_writer as writer
 
@@ -78,6 +240,31 @@ def test_track_accepts_metric_dicts_and_ignores_invalid_calls_without_losing_oth
     assert info["track_titles"] == {"1": {"train/loss": "Training"}}
 
 
+def test_track_imports_sparse_rows_with_titles_in_order(managed):
+    pyruns.track(step=1, loss=0.8, title="Training")
+    rows = [{"step": 2, "loss": 0.5}, {"step": 3, "loss": 0.3, "acc": 0.9}]
+    pyruns.track(iter(rows), title={"loss": "Ignored", "acc": "Accuracy", "absent": "Skip"})
+    rows[0]["step"] = 100
+    saved = load_task_info(str(managed), raise_error=True)
+    assert saved["tracks"] == [{"step": [1, 2, 3], "loss": [0.8, 0.5, 0.3], "acc": [0.9]}]
+    assert saved["track_titles"] == {"1": {"loss": "Training", "acc": "Accuracy"}}
+
+    pyruns.track([{}, {"val_step": 3}, {"val_loss": 0.1}, {"other": 1}], title="Validation")
+    info = load_task_info(str(managed), raise_error=True)
+    assert info["track_titles"]["1"] == {"loss": "Training", "acc": "Accuracy", "val_loss": "Validation"}
+
+
+@pytest.mark.parametrize("extra", [{"step": 9}, {"value": 0}, {"title": 123}])
+def test_track_batch_rejects_mixed_forms_before_consuming_rows(managed, monkeypatch, capsys, extra):
+    monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
+    rows = iter([{"loss": 0.5}])
+    before = load_task_info(str(managed), raise_error=True)
+    pyruns.track(rows, **extra)
+    assert list(rows) == [{"loss": 0.5}]
+    assert load_task_info(str(managed), raise_error=True) == before
+    assert "Pass a batch on its own" in capsys.readouterr().err
+
+
 def test_track_batches_high_frequency_points_and_keeps_summary_order(managed, monkeypatch):
     from pyruns.utils import track_writer
 
@@ -94,7 +281,7 @@ def test_track_batches_high_frequency_points_and_keeps_summary_order(managed, mo
     count = 2 * limit + 88
     for step in range(count):
         pyruns.track(step=step)
-    pyruns.track_many([{"step": count}])
+    pyruns.track([{"step": count}])
     pyruns.track(step=count + 1)
     pyruns.record("Finished", count + 2, steps=count + 2)
     info = load_task_info(str(managed), raise_error=True)
@@ -204,7 +391,7 @@ def test_track_full_queue_warns_once_and_recovers_after_stalled_io(managed, monk
         for skipped in range(100):
             pyruns.track(step=skipped)
         assert capsys.readouterr().err.count("track queue full") == 1
-        pyruns.track_many([{"step": 777}])
+        pyruns.track([{"step": 777}])
         assert "skipping batch" in capsys.readouterr().err
         pyruns.record("still training", phase="training")
         assert load_task_info(str(managed))["records"] == [{"phase": "training"}]
@@ -291,7 +478,7 @@ def test_chart_cursor_migration_paging_reset_and_run_isolation(task, monkeypatch
         with track_store._connect(str(task)) as connection:
             connection.execute("DROP INDEX points_run")
     monkeypatch.setattr(track_store, "_READ_BATCH_POINTS", 1)
-    pyruns.track_many({"loss": n} for n in range(3, 20))
+    pyruns.track({"loss": n} for n in range(3, 20))
     monkeypatch.setenv(ENV_KEY_RUN_INDEX, "2")
     pyruns.track(loss=20, note="ignore", flag=True)
     first_page = read()
@@ -320,7 +507,7 @@ def test_chart_large_pages_and_stale_empty_cursor(task, monkeypatch):
     assert not first["more"]
     monkeypatch.setattr(track_store, "_READ_BATCH_POINTS", 1)
     monkeypatch.setattr(track_store, "_CHART_PAGE_CHARS", 1)
-    pyruns.track_many([{"loss": 4}, {"loss": 5}])
+    pyruns.track([{"loss": 4}, {"loss": 5}])
     page = track_store.read_chart_page(str(task), info, 1, first["cursor"])
     assert page["series"] == {"loss": [4]} and page["more"]
     assert track_store.read_chart_page(str(task), info, 1, page["cursor"])["series"] == {"loss": [5]}
@@ -336,22 +523,22 @@ def externalize(task):
 
 
 def test_inline_migration_and_append_preserve_exact_history(task, monkeypatch):
-    pyruns.track_many({"loss": value} for value in (0, 1))
+    pyruns.track({"loss": value} for value in (0, 1))
     pyruns.track(loss=2)
     raw = json.loads((task / "task_info.json").read_text())
     assert raw["tracks"] == [{"loss": [0, 1, 2]}]
     assert "track_store" not in raw
 
-    pyruns.track_many([{"loss": 3}, {"loss": 4}])
+    pyruns.track([{"loss": 3}, {"loss": 4}])
     raw = json.loads((task / "task_info.json").read_text())
     assert raw["tracks"] == [{}]
     before = (task / "task_info.json").read_bytes()
-    pyruns.track_many([{"loss": 5}, {"loss": 6}])
+    pyruns.track([{"loss": 5}, {"loss": 6}])
     pyruns.track(loss=7)
     assert (task / "task_info.json").read_bytes() == before
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": list(range(8))}]
     monkeypatch.setenv(ENV_KEY_RUN_INDEX, "2")
-    pyruns.track_many([{"key": 0, "value": 1}, {"key": 1, "loss": 9}])
+    pyruns.track([{"key": 0, "value": 1}, {"key": 1, "loss": 9}])
     assert load_task_info(str(task), raise_error=True)["tracks"] == [
         {"loss": list(range(8))}, {"key": [0, 1], "value": [1], "loss": [9]},
     ]
@@ -359,7 +546,7 @@ def test_inline_migration_and_append_preserve_exact_history(task, monkeypatch):
 
 @pytest.mark.parametrize("initial", [0, 2, 4], ids=["inline", "migration", "sqlite"])
 def test_local_sdk_retry_after_publication_appends_batch_only_once(task, monkeypatch, initial):
-    pyruns.track_many({"step": index} for index in range(initial))
+    pyruns.track({"step": index} for index in range(initial))
     original = info_io.append_task_track_payloads
     calls = 0
 
@@ -373,12 +560,12 @@ def test_local_sdk_retry_after_publication_appends_batch_only_once(task, monkeyp
             raise OSError("publication confirmation lost")
 
     monkeypatch.setattr(info_io, "append_task_track_payloads", lose_first_confirmation)
-    pyruns.track_many([{"step": 10}, {"step": 11}])
+    pyruns.track([{"step": 10}, {"step": 11}])
     assert calls == 2
     assert load_task_info(str(task))["tracks"] == [{"step": [*range(initial), 10, 11, 99]}]
 
 
-def test_track_many_snapshots_input_before_retrying(task, monkeypatch):
+def test_track_batch_snapshots_input_before_retrying(task, monkeypatch):
     original = info_io.append_task_track_payloads
     point = {"loss": [0]}
     consumed, attempts = [], []
@@ -397,7 +584,7 @@ def test_track_many_snapshots_input_before_retrying(task, monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(info_io, "append_task_track_payloads", busy_once)
-    pyruns.track_many(points())
+    pyruns.track(points())
     assert consumed == [0, 1] and len(attempts) == 2
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": [[0], [1]]}]
 
@@ -431,11 +618,11 @@ def test_local_metric_journal_replays_after_reopen_without_reordering_records(ta
     update_task_metadata(str(task), lambda info: info.update(run_attempt_ids=["attempt"]))
     spool = MetricSpool.create(str(tmp_path), str(task), 1, "attempt")
     append_metric_event(spool.path, record={"phase": "start", "seed": 7})
-    append_metric_event(spool.path, tracks=track_store.encode_batch([{"loss": 1}, {"loss": 2}]))
+    append_metric_event(spool.path, tracks=track_store.encode_batch([{"loss": 1}, {"loss": 2}])[0])
     with open(spool.path, "rb") as source:
         midpoint = spool.publish(source, spool.start)
     append_metric_event(spool.path, record={"phase": "end"})
-    append_metric_event(spool.path, tracks=track_store.encode_batch([{"loss": 3}]))
+    append_metric_event(spool.path, tracks=track_store.encode_batch([{"loss": 3}])[0])
     reopened = MetricSpool.reopen(spool.path)
     with open(spool.path, "rb") as source:
         end = reopened.publish(source, reopened.start)
@@ -474,8 +661,8 @@ def test_replayed_notes_preserve_edits_and_later_fields_when_full(task, tmp_path
     assert info["records"] == [{"score": 3}]
 
 
-@pytest.mark.parametrize("invalid", ["item", "key", "nan", "bytes", "count", "iterator"])
-def test_track_many_rejects_the_entire_invalid_batch(task, monkeypatch, capsys, invalid):
+@pytest.mark.parametrize("invalid", ["item", "key", "bytes", "count", "iterator"])
+def test_track_batch_rejects_the_entire_invalid_batch(task, monkeypatch, capsys, invalid):
     externalize(task)
     monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
     monkeypatch.setattr(track_store, "MAX_TRACK_EVENT_BYTES", 40)
@@ -486,22 +673,22 @@ def test_track_many_rejects_the_entire_invalid_batch(task, monkeypatch, capsys, 
         yield {"loss": "x" * 15 if invalid == "bytes" else 4}
         if invalid == "iterator":
             raise OSError("failed while reading input")
-        value = float("nan") if invalid == "nan" else ("x" * 15 if invalid == "bytes" else 5)
+        value = "x" * 15 if invalid == "bytes" else 5
         key = 0 if invalid == "key" else "loss"
         yield None if invalid == "item" else {key: value}
         if invalid == "count":
             yield {"loss": 6}
 
-    pyruns.track_many(points())
+    pyruns.track(points())
     assert load_task_info(str(task), raise_error=True) == before
-    assert capsys.readouterr().err.count("track_many() could not save metrics") == 1
+    assert capsys.readouterr().err.count("track() could not save metrics") == 1
 
 
-def test_track_many_skips_empty_batches_and_untracked_iterators(task, monkeypatch):
+def test_track_batch_skips_empty_batches_and_untracked_iterators(task, monkeypatch):
     before = (task / "task_info.json").read_bytes()
     monkeypatch.setattr(info_io.RevisionFile, "edit", lambda *a, **kw: pytest.fail("empty batch acquired a write lock"))
-    pyruns.track_many(iter(()))
-    pyruns.track_many([{}, {}])
+    pyruns.track(iter(()))
+    pyruns.track([{}, {}])
     assert (task / "task_info.json").read_bytes() == before
     monkeypatch.delenv(ENV_KEY_CONFIG)
 
@@ -509,7 +696,7 @@ def test_track_many_skips_empty_batches_and_untracked_iterators(task, monkeypatc
         pytest.fail("untracked iterator was consumed")
         yield {}
 
-    pyruns.track_many(unused())
+    pyruns.track(unused())
 
 
 def test_record_repeated_summary_does_not_publish_and_preserves_json_types(task, monkeypatch):
@@ -556,14 +743,14 @@ def test_sdk_attempt_mismatch_rejects_writes_before_slots_or_storage(task, monke
         patch.setattr(track_store, "append_points", lambda *a: pytest.fail("stale attempt opened SQLite"))
         pyruns.record(score=0.5)
         pyruns.track(loss=4)
-        pyruns.track_many([{"loss": 5}, {"loss": 6}])
+        pyruns.track([{"loss": 5}, {"loss": 6}])
     with pytest.raises(RuntimeError, match="task run identity changed"):
         pyruns.artifact_dir()
     assert not (task / "artifacts").exists()
     assert (task / "task_info.json").read_bytes() == before
     assert load_task_info(str(task), raise_error=True) == expected
     warnings = capsys.readouterr().err
-    assert warnings.count("task run identity changed") == 3
+    assert warnings.count("task run identity changed") == 2
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -580,7 +767,7 @@ def test_sdk_completed_run_keeps_its_metrics_identity_during_later_run(task, mon
         monkeypatch.setenv(ENV_KEY_RUN_ATTEMPT_ID, "old-attempt")
     pyruns.record(score=0.5)
     pyruns.track(loss=4)
-    pyruns.track_many([{"loss": 5}, {"loss": 6}])
+    pyruns.track([{"loss": 5}, {"loss": 6}])
     artifact = pyruns.artifact_dir()
     assert artifact == str(task / "artifacts" / "run1")
     actual = load_task_info(str(task), raise_error=True)
@@ -613,20 +800,20 @@ def test_sdk_move_marker_blocks_all_metric_writes_before_slots_or_storage(task, 
         patch.setattr(track_store, "append_points", lambda *a: pytest.fail("move opened SQLite"))
         pyruns.record(score=0.5)
         pyruns.track(loss=4)
-        pyruns.track_many([{"loss": 5}, {"loss": 6}])
+        pyruns.track([{"loss": 5}, {"loss": 6}])
     assert (task / "task_info.json").read_bytes() == before
     assert load_task_info(str(task), raise_error=True) == expected
     warnings = capsys.readouterr().err
-    for operation in ("record", "track", "track_many"):
+    for operation in ("record", "track"):
         assert f"{operation}() could not save metrics" in warnings
-    assert warnings.count("task directory is being prepared for rename") == 3
+    assert warnings.count("task directory is being prepared for rename") == 2
 
     # SDK calls still work for an inactive task once the marker is stale.
     marker["pid"] = 0
     update_task_metadata(str(task), lambda info: info.update(_namespace_operation=marker))
     pyruns.record(score=0.5)
     pyruns.track(loss=4)
-    pyruns.track_many([{"loss": 5}, {"loss": 6}])
+    pyruns.track([{"loss": 5}, {"loss": 6}])
     actual = load_task_info(str(task), raise_error=True)
     assert actual["tracks"][0] == expected["tracks"][0]
     assert actual["tracks"][1] == {"loss": [4, 5, 6]}
@@ -818,7 +1005,7 @@ def test_retry_after_committed_append_does_not_duplicate_points(task, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(track_store, "_connect", flaky_connect)
-        pyruns.track_many([{"loss": 4}, {"loss": 5}])
+        pyruns.track([{"loss": 4}, {"loss": 5}])
     assert fail_once is False
     append_task_track(str(task), {"loss": 6})
     assert load_task_info(str(task), raise_error=True)["tracks"] == [{"loss": list(range(7))}]
@@ -991,7 +1178,8 @@ info_io.RevisionFile._publish = slow_write
 for start in range(0, 20, 4):
     points = [{'worker': worker, 'value': worker * 100 + value} for value in range(start, start + 4)]
     if worker % 2 == 0:
-        append_task_track_payloads(directory, track_store.encode_batch(points))
+        payloads, _ = track_store.encode_batch(points)
+        append_task_track_payloads(directory, payloads)
     else:
         for point in points:
             append_task_track(directory, point)
@@ -1035,7 +1223,7 @@ if phase == 'uncommitted':
             self.execute(sql, next(iter(rows)))
             os._exit(23)
     sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=InterruptedBatch, **kwargs)
-    payloads = track_store.encode_batch([{'loss': 'x' * 100000}, {'loss': 4}])
+    payloads, _ = track_store.encode_batch([{'loss': 'x' * 100000}, {'loss': 4}])
     info_io.append_task_track_payloads(directory, payloads, run_index=1)
 module, name = (track_store, 'prepare_generation') if phase == 'prepared' else (info_io.RevisionFile, '_publish')
 original = getattr(module, name)
@@ -1266,7 +1454,8 @@ def test_detail_read_bounds_retries_when_generations_keep_changing(task, monkeyp
         if calls <= replacements:
             info = load_task_metadata(task_dir, raise_error=True)
             info["tracks"] = [{"loss": [calls]}]
-            # A real replacement prunes the generation held by this reader.
+            # Replace from scratch, without carrying a pointer to the old history.
+            info.pop("track_store")
             save_task_info(task_dir, info)
         return original_read(task_dir, descriptor, **kwargs)
 

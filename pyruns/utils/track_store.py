@@ -33,6 +33,51 @@ _READ_BATCH_POINTS = 1024
 _READ_BATCH_CHARS = 256 * 1024
 _CHART_PAGE_CHARS = 1024 * 1024
 _ReadResult = TypeVar("_ReadResult")
+# Private to encoded events and SQLite snapshots. Never a public metric.
+_CLOCK = "\0pyruns:us"
+_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def timed_point(values: dict) -> str:
+    """Timestamp at observation time, before queuing or NFS staging."""
+    return encode_values({**values, _CLOCK: time.time_ns() // 1000})
+
+
+def valid_times(columns: dict, times: Any) -> dict:
+    """A damaged or outdated timeline must never prevent reading the observations."""
+    if not isinstance(times, dict):
+        return {}
+    return {
+        key: seq for key, seq in times.items()
+        if isinstance(seq, list) and isinstance(columns.get(key), list) and len(seq) == len(columns[key])
+        and all(t is None or (type(t) is int and 0 < t < 2**53) for t in seq)
+    }
+
+
+def append_columns(columns: dict, point: dict, times: dict | None = None) -> None:
+    """Append only present keys, including their matching observation times."""
+    timestamp = point.pop(_CLOCK, None)
+    if times is not None and (type(timestamp) is not int or not 0 < timestamp < 2**53):
+        timestamp = None
+    for key, value in point.items():
+        series = columns.setdefault(key, [])
+        if times is not None and (timestamp is not None or key in times):
+            if key not in times:
+                times[key] = [None] * len(series)
+            times[key].append(timestamp)
+        series.append(value)
+
+
+def snapshot_with_times(tracks: list, stored: dict) -> list:
+    """Move the small inline timeline into the same immutable snapshot as the series."""
+    clocks = stored.pop("_track_clocks", {})
+    if not clocks:
+        return tracks
+    result = []
+    for i, run in enumerate(tracks, 1):
+        axis = valid_times(run, clocks.get(str(i)))
+        result.append({**run, _CLOCK: axis} if axis else run)
+    return result
 
 
 class MissingTrackGeneration(ValueError):
@@ -67,31 +112,44 @@ def chart_titles(data: dict[str, Any], title: str | dict[str, str]) -> dict[str,
 
 def encode_values(data: Any) -> str:
     """Snapshot one append before touching either storage file."""
-    text = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    if len(text.encode("utf-8")) > MAX_TRACK_EVENT_BYTES:
+    text = _ENCODER.encode(data)
+    if (len(text) if text.isascii() else len(text.encode("utf-8"))) > MAX_TRACK_EVENT_BYTES:
         raise ValueError(f"Track update exceeds {MAX_TRACK_EVENT_BYTES} bytes")
     return text
 
 
-def encode_batch(points: Iterable[dict[str, Any]]) -> tuple[str, ...]:
+def encode_batch(
+    points: Iterable[dict[str, Any]], *, title: str | dict[str, str] | None = None, prefix: str = "",
+) -> tuple[tuple[str, ...], dict[str, str]]:
     """Bound and snapshot every input point before a batch can touch storage."""
+    from .metric_values import metric_fields
+
     payloads = []
+    titles: dict[str, str] = {}
     size = 0
     for count, point in enumerate(points, 1):
         if count > MAX_TRACK_BATCH_POINTS:
             raise ValueError(f"Track batch exceeds {MAX_TRACK_BATCH_POINTS} points")
         if not isinstance(point, dict):
-            raise TypeError("track_many expects an iterable of dictionaries")
-        if any(not isinstance(key, str) for key in point):
-            raise TypeError("track_many metric names must be strings")
+            raise TypeError("track expects a batch of dictionaries")
         if not point:
             continue
+        point = metric_fields(point, "track", prefix)
         payload = encode_values(point)
         size += len(payload.encode("utf-8"))
         if size > MAX_TRACK_EVENT_BYTES:
             raise ValueError(f"Track batch exceeds {MAX_TRACK_EVENT_BYTES} bytes")
         payloads.append(payload)
-    return tuple(payloads)
+        # Resolve titles in the same pass, even when a metric first appears late.
+        if isinstance(title, str) and not titles:
+            titles = chart_titles(point, title)
+        elif isinstance(title, dict) and len(titles) < MAX_TRACK_TITLES:
+            for key in point:
+                if key in title and key not in titles:
+                    titles.update(chart_titles(point, {key: title[key]}))
+                    if len(titles) == MAX_TRACK_TITLES:
+                        break
+    return tuple(payloads), titles
 
 
 def should_externalize(tracks: list) -> bool:
@@ -272,7 +330,7 @@ def _read_point_batch(
     return rows
 
 
-def read_tracks(task_dir: str, descriptor: dict[str, Any], *, slots: int) -> list:
+def read_tracks(task_dir: str, descriptor: dict[str, Any], *, slots: int, clocks: dict | None = None) -> list:
     """Read a fixed history using short transactions, then decode without locks."""
     generation = _generation(descriptor)
     with _connect(task_dir, readonly=True) as connection:
@@ -283,6 +341,10 @@ def read_tracks(task_dir: str, descriptor: dict[str, Any], *, slots: int) -> lis
         if len(tracks) > slots:
             tracks = tracks[:slots]
         tracks.extend({} for _ in range(slots - len(tracks)))
+        for i, item in enumerate(tracks, 1):
+            axis = item.pop(_CLOCK, None)
+            if clocks is not None:
+                clocks[str(i)] = valid_times(item, axis)
         previous = 0
         while previous < maximum:
             rows = _read_transaction(
@@ -298,27 +360,35 @@ def read_tracks(task_dir: str, descriptor: dict[str, Any], *, slots: int) -> lis
                 values = json.loads(payload)
                 if not isinstance(values, dict):
                     raise ValueError("Invalid track point")
-                target = tracks[run_index - 1]
-                for key, value in values.items():
-                    target.setdefault(key, []).append(value)
+                append_columns(tracks[run_index - 1], values,
+                               clocks[str(run_index)] if clocks is not None else None)
         return tracks
 
 
-def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> dict:
+def read_chart_page(
+    task_dir: str, info: dict, run: int, cursor: str = "", *, include_times: bool = False,
+    export: bool = False, stop_at: int | None = None,
+) -> dict:
     """Read one run as numeric columns. A new snapshot replaces the browser's series."""
     def slot(tracks: list) -> dict:
         return tracks[run - 1] if run <= len(tracks) else {}
 
     columns: dict[str, list] = {}
+    times: dict[str, list] = {}
+    maximum = 0
     descriptor = info.get(TRACK_STORE_KEY)
     more = False
     if descriptor is None:
         values = slot(info.get("tracks") or [])
-        digest = hashlib.blake2s(json.dumps(values).encode(), digest_size=16).hexdigest()
+        if include_times:
+            times = valid_times(values, info.get("_track_clocks", {}).get(str(run)))
+        digest = hashlib.blake2s(json.dumps((values, times) if times else values).encode(), digest_size=16).hexdigest()
         token = f"inline-{run}-{digest}"
         reset = cursor != token
         if reset:
             columns = values
+        else:
+            times = {}
     else:
         generation = _generation(descriptor)
         prefix = f"{generation}-{run}-"
@@ -339,7 +409,14 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
             if reset:
                 snapshot, maximum = _read_transaction(connection, lambda: _read_snapshot(connection, generation))
                 columns = slot(json.loads(snapshot))
+                initial_times = columns.pop(_CLOCK, {})
+                if include_times:
+                    times = valid_times(columns, initial_times)
                 after = 0
+            if stop_at is not None:
+                if reset or maximum < stop_at:
+                    raise MissingTrackGeneration("Track history changed during export")
+                maximum = stop_at
             # New stores can skip other runs altogether. Never migrate or
             # build an index while viewing an existing experiment.
             indexed_run = None
@@ -371,8 +448,7 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
                     if len(points) != len(payloads) or not all(isinstance(p, dict) for p in points):
                         raise ValueError("Invalid track point")
                     for point in points:
-                        for key, value in point.items():
-                            columns.setdefault(key, []).append(value)
+                        append_columns(columns, point, times if include_times else None)
             more = after < maximum
             token = f"{prefix}{after}"
 
@@ -383,9 +459,12 @@ def read_chart_page(task_dir: str, info: dict, run: int, cursor: str = "") -> di
             return value
         return None
 
+    if export:
+        return {"series": columns, "times": times, "cursor": token, "more": more, "end": maximum}
     titles = info.get("track_titles", {}).get(str(run), {}) if columns else {}
     return {
         "cursor": token, "reset": reset, "more": more,
+        **({"times": times} if times else {}),
         **({"titles": {key: titles[key] for key in columns if key in titles}} if titles else {}),
         "series": {key: [number(value) for value in values] for key, values in columns.items()
                    if key and len(key) <= 512 and isinstance(values, list)},

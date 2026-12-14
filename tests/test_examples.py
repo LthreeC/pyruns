@@ -398,7 +398,7 @@ def test_multi_script_example_is_discoverable_by_launcher(tmp_path):
 
 
 @pytest.mark.parametrize("script, config", [
-    ("train", "demo"), ("train_cost", "cost"), ("notes", "notes"), ("history", "history"),
+    ("train", "demo"), ("train_cost", "cost"), ("notes", "notes"), ("history", "history"), ("groups", "groups"),
 ])
 def test_live_metrics_python_examples(tmp_path, script, config):
     example = _copy_example(tmp_path, "8_live_metrics")
@@ -422,6 +422,16 @@ def test_live_metrics_python_examples(tmp_path, script, config):
         assert record["last_accuracy"] == 0.88 and record["best_accuracy"] == 0.92
         return
     data = info["tracks"][0]
+    if script == "groups":
+        assert data["A/step"] == data["B/step"] == list(range(1, 101))
+        assert data["A/loss"] != data["B/loss"]
+        assert record["A_seed"] == 42 and record["B_seed"] == 43
+        assert record["A_score"] > 0 and record["B_score"] > 0
+        return
+    if script == "train":
+        checkpoint, = info["checkpoints"]["1"]
+        assert Path(checkpoint["path"]).resolve() == (Path(task["dir"]) / "artifacts/run1/best.json").resolve()
+        assert checkpoint["metrics"]["best_accuracy"] == record["best_accuracy"]
     if script == "history":
         assert data["step"] == list(range(1, 20001))
         assert data["loss"][12344] == 4.0

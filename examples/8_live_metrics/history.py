@@ -14,10 +14,9 @@ def point(step: int) -> dict:
 
 
 def main(steps: int) -> None:
-    # Name the series with the first point, then import the remaining rows in batches.
-    pyr.track(**point(1), title="Loss history")
-    for start in range(2, steps + 1, 512):
-        pyr.track_many(point(i) for i in range(start, min(start + 512, steps + 1)))
+    for start in range(1, steps + 1, 1024):
+        rows = [point(i) for i in range(start, min(start + 1024, steps + 1))]
+        pyr.track(rows, title="Loss history")
     pyr.record("Imported", steps, "samples.", steps=steps, final_loss=point(steps)["loss"])
     print(f"Imported {steps} samples.")
     if steps >= 12345:

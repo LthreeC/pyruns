@@ -2568,7 +2568,7 @@ def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, o
     (tmp_path / "train.py").write_text(
         "import os, signal, subprocess, sys, time\n"
         "from pathlib import Path\n"
-        "from pyruns import record, track, track_many\n"
+        "from pyruns import record, track\n"
         "outcome = sys.argv[1]\n"
         "if outcome == 'late-child':\n"
         "    subprocess.Popen([sys.executable, __file__, 'descendant'], start_new_session=True,\n"
@@ -2581,7 +2581,7 @@ def test_shared_metric_lease_cannot_block_the_real_task(tmp_path, monkeypatch, o
         "    else: raise SystemExit(3)\n"
         "record('starting', seed=7, phase='start')\n"
         "track('loss', 1)\n"
-        "track_many([{'loss': 2}, {'loss': 3}])\n"
+        "track([{'loss': 2}, {'loss': 3}])\n"
         "record('finished', phase='end')\n"
         "Path('posted-metrics').touch()\n"
         "for _ in range(800):\n"

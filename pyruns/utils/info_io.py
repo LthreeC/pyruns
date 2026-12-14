@@ -503,6 +503,15 @@ def _normalize_task_metadata(info: Dict[str, Any]) -> Dict[str, Any]:
     if info.get("env") is not None and not isinstance(info["env"], dict):
         raise ValueError("Invalid task environment: expected an object")
     info.pop("id", None)
+    for key in ("metric_warnings", "checkpoints", "_track_clocks"):
+        if key in info and not isinstance(info[key], dict):
+            info.pop(key)
+    if info.get("metric_warnings"):
+        from pyruns.utils.metric_values import warning_kinds
+
+        info["metric_warnings"] = {
+            run: warnings for run, raw in info["metric_warnings"].items() if (warnings := warning_kinds(raw))
+        }
     if "status" in info:
         info["status"] = normalize_task_status(info["status"])
     normalize_run_history(info)
@@ -589,7 +598,7 @@ def load_task_info(task_dir: str, raise_error: bool = False) -> Dict[str, Any]:
 def _save_full_task_info_unlocked(info_path: str, task_dir: str, payload: Dict[str, Any]) -> None:
     """Commit a prepared curve generation before switching the atomic pointer."""
     from pyruns.utils.track_store import (
-        TRACK_STORE_KEY, new_descriptor, prepare_generation, prune_generations, should_externalize,
+        TRACK_STORE_KEY, new_descriptor, prepare_generation, prune_generations, should_externalize, snapshot_with_times,
     )
 
     if TRACK_STORE_KEY not in payload and not should_externalize(payload.get("tracks", [])):
@@ -597,8 +606,9 @@ def _save_full_task_info_unlocked(info_path: str, task_dir: str, payload: Dict[s
         return
     descriptor = new_descriptor(payload["tracks"])
     stored = {**payload, "tracks": [{} for _ in payload["tracks"]], TRACK_STORE_KEY: descriptor}
+    snapshot = snapshot_with_times(payload["tracks"], stored)
     _serialize_task_info(info_path, stored)
-    prepare_generation(task_dir, payload["tracks"], descriptor)
+    prepare_generation(task_dir, snapshot, descriptor)
     _write_task_info_unlocked(info_path, task_dir, stored)
     payload[TRACK_STORE_KEY] = descriptor
     try:
@@ -733,6 +743,7 @@ def update_task_info(
     """Commit only if the input revision is current, reapplying on conflict."""
     from pyruns.utils.track_store import (
         TRACK_STORE_KEY, discard_generation, new_descriptor, prepare_generation, read_tracks, should_externalize,
+        snapshot_with_times, valid_times,
     )
 
     validate_task_directory(task_dir)
@@ -760,12 +771,31 @@ def update_task_info(
             _normalize_task_metadata(info)
         old_descriptor = copy.deepcopy(info.get(TRACK_STORE_KEY))
         original_tracks = None
+        clocks = {}
         if include_tracks and old_descriptor is not None and not _allow_create:
-            info["tracks"] = read_tracks(task_dir, old_descriptor, slots=run_slot_count(info))
+            info["tracks"] = read_tracks(task_dir, old_descriptor, slots=run_slot_count(info), clocks=clocks)
             original_tracks = copy.deepcopy(info["tracks"])
+        elif include_tracks and old_descriptor is None and info.get("_track_clocks"):
+            original_tracks = copy.deepcopy(info.get("tracks", []))
+            clocks = info["_track_clocks"]
         updater(info)
         info.pop("id", None)
         normalize_run_history(info)
+        if include_tracks and _allow_create and old_descriptor is not None and info.get(TRACK_STORE_KEY) == old_descriptor:
+            # A complete load/save round trip carries the generation pointer, not
+            # the (potentially large) external timeline. Read it only on full saves.
+            original_tracks = read_tracks(task_dir, old_descriptor, slots=run_slot_count(info), clocks=clocks)
+        if clocks and original_tracks is not None:
+            # Replacing even a same-length series invalidates its observation times.
+            kept = {}
+            for i, (before, after) in enumerate(zip(original_tracks, info["tracks"], strict=False), 1):
+                times = {k: v for k, v in valid_times(before, clocks.get(str(i))).items() if after.get(k) == before[k]}
+                if times:
+                    kept[str(i)] = times
+            if kept:
+                info["_track_clocks"] = kept
+            else:
+                info.pop("_track_clocks", None)
         result = info
         retired = None
         stored = info
@@ -773,14 +803,17 @@ def update_task_info(
             if any(info["tracks"]):
                 raise ValueError("Use a full task update when replacing externally stored tracks")
         elif old_descriptor is not None and info["tracks"] == original_tracks:
+            info.pop("_track_clocks", None)
             stored = {**info, "tracks": [{} for _ in info["tracks"]]}
         elif old_descriptor is not None or _external_track_run is not None or should_externalize(info["tracks"]):
             descriptor = new_descriptor(info["tracks"])
             if _external_track_run is not None:
                 descriptor["max_run_index"] = max(descriptor["max_run_index"], _external_track_run)
             stored = {**info, "tracks": [{} for _ in info["tracks"]], TRACK_STORE_KEY: descriptor}
+            snapshot = snapshot_with_times(info["tracks"], stored)
+            info.pop("_track_clocks", None)
             _serialize_task_info(info_path, stored)
-            prepare_generation(task_dir, info["tracks"], descriptor)
+            prepare_generation(task_dir, snapshot, descriptor)
             prepared.append(descriptor)
             result[TRACK_STORE_KEY] = descriptor
             if not include_tracks:
@@ -836,7 +869,9 @@ def append_task_track_payloads(
     titles: dict[str, str] | None = None,
 ) -> None:
     """Append to the current history, allowing the initial migration to race safely."""
-    from pyruns.utils.track_store import MAX_TRACK_TITLES, TRACK_STORE_KEY, MissingTrackGeneration, append_points
+    from pyruns.utils.track_store import (
+        MAX_TRACK_TITLES, TRACK_STORE_KEY, MissingTrackGeneration, append_columns, append_points,
+    )
 
     if not payloads:
         return
@@ -877,9 +912,16 @@ def append_task_track_payloads(
                     # Keep imported point IDs in the track database from the
                     # first append, so replay after a crash cannot duplicate them.
                     return
+                from pyruns.utils.track_store import valid_times
+
+                clocks = current.setdefault("_track_clocks", {})
+                times = clocks[str(target)] = valid_times(current["tracks"][slot], clocks.get(str(target)))
                 for payload in payloads:
-                    for key, value in json.loads(payload).items():
-                        current["tracks"][slot].setdefault(key, []).append(value)
+                    append_columns(current["tracks"][slot], json.loads(payload), times)
+                if not times:
+                    clocks.pop(str(target))
+                if not clocks:
+                    current.pop("_track_clocks")
                 if receipt is not None:
                     remember_metric_position(current, receipt)
 

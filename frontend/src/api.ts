@@ -346,8 +346,42 @@ async function streamTaskSearch(url: string, onProgress: (page: TaskPage) => voi
 export const getTask = (name: string, refresh = true, summary = false, signal?: AbortSignal) =>
   request<Task>(`/api/tasks/${encodeURIComponent(name)}?refresh=${refresh}&include_tracks=false${summary ? '&summary=true' : ''}`, { signal })
 
+export interface RunStatus {
+  task: string
+  run: number
+  status: string
+  warnings: string[]
+}
+
+export interface RunResult extends RunStatus {
+  start_time?: string
+  duration_seconds?: number
+  record: Record<string, unknown>
+  checkpoints: { key: string; path: string; metrics: Record<string, number> }[]
+}
+
+export async function fetchRunResults<B extends boolean>(
+  brief: B, sources: string[] | null, signal: AbortSignal,
+) {
+  type Item = B extends true ? RunStatus : RunResult
+  const rows = new Map<string, Item>()
+  const query = new URLSearchParams({ brief: String(brief), limit: brief ? '2000' : '100' })
+  if (sources !== null) query.set('sources', sources.join(','))
+  let offset = 0
+  for (;;) {
+    const page = await request<{ items: Item[]; next: number; total: number }>(
+      `/api/results?${query}&offset=${offset}`, { signal },
+    )
+    for (const row of page.items) rows.set(brief ? row.task : row.task + '@' + row.run, row)
+    if (page.next >= page.total || page.next <= offset) return Array.from(rows.values())
+    offset = page.next
+  }
+}
+
 export interface TrackPage {
   titles?: Record<string, string>
+  times?: Record<string, (number | null)[]>
+  warnings?: string[]
   live?: boolean
   cursor: string
   reset: boolean
@@ -355,10 +389,20 @@ export interface TrackPage {
   series: Record<string, (number | null)[]>
 }
 
-export const getRunTracks = (name: string, run: number, cursor: string, signal: AbortSignal) =>
+export const getRunTracks = (name: string, run: number, cursor: string, signal: AbortSignal, timed = false) =>
   request<TrackPage>(
-    `/api/tasks/${encodeURIComponent(name)}/runs/${run}/tracks?cursor=${encodeURIComponent(cursor)}`, { signal },
+    `/api/tasks/${encodeURIComponent(name)}/runs/${run}/tracks?cursor=${encodeURIComponent(cursor)}${timed ? '&timed=true' : ''}`, { signal },
   )
+
+export async function exportTrackCsv(name: string, run: number, signal: AbortSignal) {
+  const epoch = authorizationEpoch
+  const context = workspaceContext
+  const res = await fetch(`${BASE}/api/tasks/${encodeURIComponent(name)}/runs/${run}/tracks.csv`, {
+    headers: workspaceHeaders(context), signal,
+  })
+  if (!res.ok) throw await responseError(res, epoch, context)
+  return res.blob()
+}
 
 export const getRunInput = (name: string, run: number, signal?: AbortSignal) =>
   request<{ schema_version: 1; task_name: string; run_index: number; input: RunInput | null }>(

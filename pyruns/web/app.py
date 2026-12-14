@@ -1304,11 +1304,52 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Task '{task_name}' not found")
         return task
 
+    @app.get("/api/results")
+    async def get_results(
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=50, ge=1, le=MAX_TASK_PAGE_SIZE),
+        sources: str | None = None, brief: bool = False,
+    ) -> JSONResponse:
+        runtime = get_runtime()
+        selected = None if sources is None else set(filter(None, sources.split(",")))
+        return await read_workspace(lambda: JSONResponse(runtime.result_page(
+            offset=offset, limit=limit, sources=selected, brief=brief,
+        )))
+
+    @app.get("/api/tasks/{task_name}/runs/{run_index}/tracks.csv")
+    async def download_tracks(
+        task_name: str, run_index: Annotated[int, PathParam(ge=1, le=MAX_RUN_HISTORY_SLOTS)],
+    ) -> StreamingResponse:
+        import sqlite3
+
+        runtime = get_runtime()
+        try:
+            chunks = await read_workspace(lambda: runtime.export_tracks(task_name, run_index))
+            first = await read_workspace(lambda: next(chunks))
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(404, "Task or run not found") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, "Track storage is temporarily unavailable") from exc
+
+        async def stream():
+            yield first
+            while (chunk := await read_workspace(lambda: next(chunks, None))) is not None:
+                if chunk:
+                    yield chunk
+
+        return StreamingResponse(stream(), media_type="text/csv", headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="run{run_index}-tracks.csv"',
+        })
+
     @app.get("/api/tasks/{task_name}/runs/{run_index}/tracks")
     async def get_run_tracks(
         task_name: str,
         run_index: Annotated[int, PathParam(ge=1, le=MAX_RUN_HISTORY_SLOTS)],
         cursor: Annotated[str, Query(max_length=96)] = "",
+        timed: bool = False,
     ) -> JSONResponse:
         import sqlite3
 
@@ -1316,7 +1357,7 @@ def create_app(
 
         def read_page() -> JSONResponse:
             # Encoding a page of scalars should not stall the log websocket.
-            return JSONResponse(runtime.get_run_tracks(task_name, run_index, cursor))
+            return JSONResponse(runtime.get_run_tracks(task_name, run_index, cursor, timed=timed))
 
         try:
             return await read_workspace(read_page)

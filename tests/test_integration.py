@@ -689,7 +689,7 @@ class TestAddMonitor:
         pyruns.track(loss=0.3)
         assert track_calls["count"] == 2
 
-    def test_record_nan_failure_warns_once_and_does_not_raise(
+    def test_record_nan_warns_once_and_keeps_other_fields(
         self, tmp_path, monkeypatch, capsys
     ):
         import pyruns
@@ -700,17 +700,15 @@ class TestAddMonitor:
         monkeypatch.setenv(ENV_KEY_CONFIG, config_path)
         monkeypatch.setattr(pyruns, "_metric_warning_keys", set())
 
-        pyruns.record(loss=float("nan"))
+        pyruns.record(loss=float("nan"), ok=1)
         pyruns.record(loss=float("nan"))
 
         captured = capsys.readouterr()
         assert captured.out == ""
         assert captured.err.count("[pyruns] warning:") == 1
-        assert "record() could not save metrics" in captured.err
-        assert "ValueError:" in captured.err
-        assert "experiment will continue" in captured.err
+        assert "record() non-finite" in captured.err
         with open(os.path.join(task_dir, TASK_INFO_FILENAME), encoding="utf-8") as f:
-            assert json.load(f)[RECORDS_KEY][0] == {}
+            assert json.load(f)[RECORDS_KEY][0] == {"loss": None, "ok": 1}
 
     def test_track_exhausted_io_retries_warns_once_and_does_not_raise(
         self, tmp_path, monkeypatch, capsys

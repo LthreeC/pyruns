@@ -10,7 +10,7 @@ import { metricRows } from '@/utils/runComparison'
 import RecordPlot from './RecordPlot'
 import { lineColor } from './trackPlot'
 import { metricNames } from './trackSeries'
-import { MAX_LINES, comparisonMetric, numericFields, runLabel, type Card, type RunData, type RunRef } from './trackView'
+import { ELAPSED, MAX_LINES, comparisonMetric, numericFields, runLabel, type Card, type RunData, type RunRef } from './trackView'
 
 export function TrackOptions({ card, runs, metrics, close, apply }: {
   card: Card; runs: RunData[]; metrics: string[]; close: () => void; apply: (next: Card) => void
@@ -90,6 +90,7 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
               <select aria-label={t('X axis')} value={JSON.stringify(draft.axis) ?? 'auto'}
                 onChange={e => set({ ...draft, axis: e.target.value === 'auto' ? undefined : JSON.parse(e.target.value) })}>
                 <option value="auto">{t('Auto')} · {primary?.axis || t('Sample')}</option>
+                <option value={JSON.stringify(ELAPSED)}>{t('Elapsed time (s)')}</option>
                 <option value="null">{t('Sample')}</option>
                 {axes.map(([name]) => <option key={name} value={JSON.stringify(name)}>{name}</option>)}
               </select>

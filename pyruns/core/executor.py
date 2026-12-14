@@ -58,6 +58,7 @@ from pyruns.utils.info_io import (
     update_task_metadata,
 )
 from pyruns.utils.log_io import RunLogMirror, nfs_log_spool_directories, normalize_log_newlines
+from pyruns.utils.metric_values import MetricDiagnostics
 from pyruns.utils.run_result import compact_run_result, write_run_result
 from pyruns.utils.runner_device import record_runner_device
 from pyruns.utils.process_utils import (
@@ -1652,6 +1653,7 @@ def run_task_worker(
     started_state_applied = True
     mirrored_log: RunLogMirror | None = None
     metric_spool_dir: str | None = None
+    diagnostics = MetricDiagnostics()
 
     def _finish_metrics() -> None:
         nonlocal metric_spool_dir
@@ -1661,8 +1663,10 @@ def run_task_worker(
         try:
             from pyruns.utils.metric_spool import finish_run_metrics
 
-            finish_run_metrics(directory)
-        except (ImportError, OSError) as exc:
+            if not finish_run_metrics(directory):
+                diagnostics.kinds.add("storage")
+        except Exception as exc:
+            diagnostics.kinds.add("storage")
             logger.warning("Could not recover local metrics in %s: %s", directory, exc)
 
     def _owns_current_run(info: Dict[str, Any]) -> bool:
@@ -1715,6 +1719,7 @@ def run_task_worker(
             if not _owns_current_run(info):
                 return
             if info.get("status") == "running":
+                diagnostics.save(info, run_index)
                 if not started_state_applied:
                     _mark_started(info)
                     return
@@ -1801,6 +1806,7 @@ def run_task_worker(
     def _store_process_metrics(info: Dict[str, Any], slot: int) -> None:
         info["durations"][slot] = duration_seconds
         info["exit_codes"][slot] = exit_code
+        diagnostics.save(info, slot + 1)
 
     def _store_process_identity(info: Dict[str, Any], slot: int) -> None:
         if proc is None:
@@ -1824,6 +1830,8 @@ def run_task_worker(
             "pid_create_time": process_create_time,
             "duration_seconds": duration_seconds, "exit_code": exit_code,
         }
+        if diagnostics.kinds:
+            result["metric_warnings"] = sorted(diagnostics.kinds.copy())
         try:
             write_run_result(task_dir, result)
             terminal_recorded = True
@@ -1994,6 +2002,7 @@ def run_task_worker(
                 open(current_log_path, "ab") as handle,
             ):
                 def _append_output(text: str) -> None:
+                    diagnostics.feed(text)
                     encoded = text.encode("utf-8")
                     if encoded:
                         handle.write(encoded)

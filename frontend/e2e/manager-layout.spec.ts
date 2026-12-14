@@ -197,7 +197,10 @@ test('manager groups its toolbar and offers direct delete and keyboard drag', as
   await expect(runningCard).toHaveCSS('box-shadow', /0px 1px 1px/)
   await expect(runningCard).toHaveCSS('border-inline-start-width', '1px')
   await expect(runningCard).toHaveCSS('border-block-start-width', '3px')
-  await expect(runningCard).toHaveCSS('border-radius', '8px')
+  await expect(runningCard).toHaveCSS('border-radius', '0px')
+  await expect(runningCard.locator('.task-status-dot')).toHaveCSS('border-radius', '50%')
+  await expect(page.locator('.manager-toolbar-select').first()).toHaveCSS('border-radius', '0px')
+  await expect(page.locator('.manager-search .task-search-control-row')).toHaveCSS('border-radius', '0px')
   const preview = runningCard.locator('.task-card-preview')
   await expect(preview).toHaveAttribute('title', 'export CUDA_VISIBLE_DEVICES=0\npython train.py --seed 0 --dataset LaMP-5')
   expect((await preview.boundingBox())!.height).toBe(16)
@@ -212,6 +215,7 @@ test('manager groups its toolbar and offers direct delete and keyboard drag', as
   const pin = runningCard.getByRole('button', { name: `Pin ${state.first}`, exact: true })
   const unpin = runningCard.getByRole('button', { name: `Unpin ${state.first}`, exact: true })
   await expect(pin).toBeVisible()
+  await expect(pin).toHaveCSS('border-radius', '0px')
   const pinBox = (await pin.boundingBox())!
   const nameBox = (await runningCard.locator('.task-card-name').boundingBox())!
   expect(pinBox.y + pinBox.height).toBeLessThanOrEqual(nameBox.y)

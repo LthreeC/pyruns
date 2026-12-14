@@ -37,6 +37,7 @@ PY
 SH
 pyr -w shell wait demo
 pyr -w shell show demo@1 --json
+pyr -w shell export --tracks demo@1 -o curves.csv
 ```
 
 | 要做什么 | 用法 | 上例的结果 |
@@ -47,13 +48,13 @@ pyr -w shell show demo@1 --json
 | 保存模型或文件 | 用 `Path(pyr.artifact_dir())` 取得本轮目录 | `<任务目录>/artifacts/run1/score.txt` 的内容为 `0.25` |
 | 核验运行 | 用 `TASK@N` 选择第 N 轮，检查 `selected_run.status`、`exit_code` 和 `log` | 第 1 轮为 `completed`，退出码为 `0` |
 
-自动化时注意这几件事。
+**给自动化脚本和 AI 助手**。先读 `pyr help`，再按需查看 `pyr help exec`、`pyr help record` 和 `pyr help track`。
 
 - **提交**。现成脚本用 `pyr exec -nt train -d --json --stdin < train.sh`。`-nt` 自动加时间戳。确认回执中 `submission_status` 为 `accepted` 后，读 `claimed[0]` 取得任务名，读 `tasks[0].payload` 取得保存的脚本路径。若回执解析失败，先查 `pyr -w shell ls --json`，避免重复提交。
-- **查结果**。`-d` 只确认提交，先用精确任务名执行 `wait`。`show demo@1 --json` 的顶层 `directory`、`payload` 指向当前任务目录和脚本，`selected_run` 是第一轮的结果。省略 `@1` 时没有 `selected_run`。用 `pyr -w shell log demo@1` 看日志，用 `pyr ui shell` 打开「日志监控 → 图表」。
+- **查结果**。`-d` 只确认提交，先用精确任务名执行 `wait`。`show demo@1 --json` 的顶层 `directory`、`payload` 指向当前任务目录和脚本，`command` 是当前保存的 Shell 正文。`selected_run` 是第一轮的结果，省略 `@1` 时没有这个字段。用 `pyr -w shell log demo@1` 看日志，用 `pyr ui shell` 打开「日志监控 → 图表」。
 - **重跑**。`pyr -w shell run demo` 执行任务里当前保存的脚本，结果写入第 2 轮。`--stdin` 保存收到的正文，之后修改原始 `train.sh` 不影响它。若正文调用 `python train.py`，重跑会读取该路径下的最新内容。需要精确复现时，请保留任务脚本和外部依赖的版本，用 `pyr.record(seed=seed, lr=lr)` 留存实际参数。
 
-运行 `pyr help exec` 查看 Shell 和 PowerShell 用法，`pyr help record` 与 `pyr help track` 给出可以直接运行的 Python 示例。另见[文件布局](./configuration.md#layout)和 [Python API](./api-reference.md#python-api)。
+核验实验时，还要检查 `selected_run.metric_warnings`、训练和验证各自的点数、最终成绩与产物路径。一个脚本包含多组实验时，用 `A/step`、`A/loss` 给曲线命名。只记摘要可用 `A_score`。[关联模型与成绩](./api-reference.md#将检查点与成绩关联)时，同一次调用写入 `A/checkpoint`、`A/step` 和 `A/score`。分布式任务默认仅全局 rank 0 记录。见[文件布局](./configuration.md#layout)和 [Python API](./api-reference.md#python-api)。
 
 ## 1. 设计约定
 
@@ -330,6 +331,7 @@ Get-Content -Raw -Encoding UTF8 .\pipeline.ps1 |
   pyr exec -nt pipeline -d --stdin
 ```
 
+PowerShell 管道可能在末尾多加一个换行。用 `pyr -w shell show TASK --json` 的 `command` 核对实际保存的正文。
 Windows PowerShell 5.1 提交前需设置 UTF-8 管道编码：
 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`。
 WSL 使用 Linux 路径和程序，例如 Windows 的 `D:\data` 在默认挂载下通常是 `/mnt/d/data`。
@@ -543,7 +545,7 @@ pyr -w train show baseline --run 2
 
 `pyr show TASK@RUN` 显示所选运行的状态、耗时、退出码和非空 Record，以及任务的手写笔记和按轮次标注的脚本记录。`TASK --run RUN` 同样可以选择运行。需要结构化输出和完整曲线时使用 `show TASK@RUN --json`。在训练脚本里用 `pyruns.record("epoch", epoch, "score", score, accuracy=score)` 将字符串和变量拼成一条笔记，同时更新本轮摘要的 `accuracy`。运行 `pyr help record` 可查看完整脚本和读取结果的命令。
 
-在循环里直接写 `pyruns.track(step=step, loss=loss)`，Pyruns 会在后台自动分批写入。运行 `pyr help track` 查看示例。在 `pyr ui shell` 的日志监控页点击「图表」，即可同时查看多条曲线、改名和保存 PNG。
+在循环里直接写 `pyruns.track(step=step, loss=loss)`，Pyruns 会在后台自动分批写入。运行 `pyr help track` 查看示例，或查阅 [track 接口、横坐标和批量导入](./api-reference.md#track)。在 `pyr ui shell` 的日志监控页点击「图表」，即可同时查看多条曲线、改名和保存 PNG。
 
 Python 任务使用启动时捕获的配置，并保存该次配置、工作目录、环境覆盖值与启动参数。Bash 任务直接执行当前的 `config.sh`。
 `show TASK@RUN --json` 的 `selected_run.input` 返回该次快照，也支持旧 Shell 运行保存的快照。Shell 新运行及其他缺少快照的记录返回 `null`。
@@ -625,6 +627,16 @@ pyr -w train restore baseline-lr1e3
 
 `rm` 不显示确认提示，直接把任务移动到 workspace trash，并不永久删除。脚本、CI、AI agent 和人使用完全相同的行为。
 
+### 任务结束通知
+
+默认不发送通知。若已有接收 JSON 的 HTTPS Webhook，可在执行等待的终端临时设置 `PYRUNS_WEBHOOK_URL`，再执行 `pyr -w shell wait demo --notify`。不要在任务的环境配置、命令正文或代码仓库保存这个地址。全部指定任务结束后只发送一次 POST，请求体示例如下。
+
+```json
+{"runs":[{"task":"demo","run":1,"status":"completed","warnings":[]}]}
+```
+
+通知不包含日志、模型路径、环境或成绩。请求不跟随重定向，网络操作超时为 3 秒。发送失败只向标准错误提示，不改变 `wait` 的结果。等待超时或按 Ctrl+C 退出等待时不发送。网页提醒独立设置，见 [UI 指南](./ui-guide.md#run-alerts)。
+
 ## 12. 导出：`export`
 
 默认把 CSV 写 stdout：
@@ -640,7 +652,10 @@ pyr -w train export --format csv
 pyr -w train export baseline --format json
 pyr -w train export --status completed --output reports/results.csv
 pyr -w train export --format json --output -
+pyr -w shell export --tracks demo@1 -o curves.csv
 ```
+
+**导出原始曲线**时用 `--tracks TASK@RUN`，只支持单轮 CSV。每行一项原始观测，列为 `metric,sample,value,elapsed_seconds`。例如 `loss,2,0.5,1.25` 表示第二个损失值为 0.5，采样时间距该轮首个实时点 1.25 秒。每个指标的 `sample` 独立从 1 开始，训练步数另存为 `step` 行。用 `val_step` 与 `val_loss` 的采样序号配对，不要将低频验证与每步训练强行逐行拼接。缺失值及未记录的时间留空。导出时不做抽样或平滑。字符串以公式字符起始时会加单引号保护。
 
 这里的 `--output -` 明确表示 stdout。记录格式只由 `--format` 选择，输出文件名后缀不会隐式改变格式。
 CSV 和 JSON 每轮一条记录，包含运行时间、退出码、PID 和 `pyr.record()` 的命名字段。使用 `pyr -w shell export demo -f json` 导出本页开头的示例，得到一个 JSON 数组。每个元素的 `name`、`run`（从 1 开始）和 `final_loss` 在同一层，直接读 `row["final_loss"]`。与 `name`、`status`、`run` 等内置列同名时，导出保留内置列。完整曲线和笔记用 `show TASK@N --json` 查看。

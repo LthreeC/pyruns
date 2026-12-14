@@ -270,6 +270,7 @@ def _exec_help_epilog(program: str) -> str:
         "  PowerShell uses pipes or single-quoted here-strings instead of Bash '< file'/heredocs:\n"
         "    Get-Content -Raw -Encoding UTF8 .\\pipeline.ps1 |\n"
         f"      {program} exec -nt pipeline -d --stdin\n"
+        "  The PowerShell pipeline can add a trailing newline. Check command in 'show TASK --json'.\n"
         "  Windows PowerShell 5.1: set UTF-8 pipe encoding before submitting:\n"
         "    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
         "  Windows PowerShell 5.1 lacks &&; cmd groups with double quotes.\n"
@@ -475,8 +476,9 @@ def build_parser(
             '  pyr.record("Validation accuracy:", score, accuracy=score)\n'
             '  output = pyr.artifact_dir()      # path string for this task and run\n\n'
             f"  {program} help record   # append text to notes, save results in selected_run.record\n"
-            f"  {program} help track    # append points to curves in selected_run.track\n"
-            "  Use show TASK@N --json for selected_run. Outside a task neither API saves data."
+            f"  {program} help track    # log each step or import rows into selected_run.track\n"
+            f"  {program} help export   # result tables and raw curves (--tracks TASK@N)\n"
+            "  Use show TASK@N --json for selected_run. Outside a task, record and track save nothing."
         ),
         epilog=(
             command_overview
@@ -826,7 +828,8 @@ def build_parser(
                 "Top-level JSON fields still describe the current task.",
                 f"Read task-wide notes and selected_run.record for this run's results. See '{program} help record'.",
                 f"Read curves in selected_run.track and chart names in selected_run.track_titles. See '{program} help track'.",
-                "payload points to the current task file. New shell runs have null selected_run.input.",
+                "payload is the current task file path. For --stdin, command is the current shell script text.",
+                "New shell runs have null selected_run.input.",
                 "Python configuration runs save launch settings in selected_run.input when available.",
                 "Use 'log TASK[@RUN]' to print the corresponding log content.",
             ),
@@ -903,6 +906,8 @@ def build_parser(
             "-w train wait seed1 seed2 --timeout 600",
             notes=(
                 "Already-finished tasks return their recorded result immediately.",
+                "--notify sends task names, run numbers, status and warning types once after all tasks finish.",
+                "Set PYRUNS_WEBHOOK_URL only in the waiting shell. Delivery failure does not change exit status.",
                 "--timeout 0 means wait indefinitely; a positive timeout is measured in seconds.",
                 "Timeout or Ctrl+C stops waiting only; the tasks continue running.",
                 "Exit status is 1 for task failure, cancellation, or timeout, and 130 if interrupted.",
@@ -910,6 +915,7 @@ def build_parser(
         ),
     )
     wait.add_argument("tasks", nargs="+", metavar="TASK", help="exact task name")
+    wait.add_argument("--notify", action="store_true", help="POST final results to PYRUNS_WEBHOOK_URL over HTTPS")
     wait.add_argument("--timeout", type=_non_negative_float, default=0.0, help="seconds to wait; zero means forever")
 
     cancel = command(
@@ -1035,6 +1041,7 @@ def build_parser(
             "export",
             "export -f json",
             "export baseline -f csv -o report.csv",
+            "export --tracks baseline@1 -o curves.csv",
             "export -s completed -o -",
             notes=(
                 "The default format is CSV and the default output '-' means stdout.",
@@ -1042,6 +1049,8 @@ def build_parser(
                 "and recorded fields at the same level, e.g. row['run'] and row['accuracy'].",
                 "Built-in columns take priority over identically named record fields.",
                 f"For notes and full curves see '{program} help show'.",
+                "--tracks TASK@RUN writes metric,sample,value,elapsed_seconds for that run.",
+                "Sample is 1-based within a metric. Steps are separate series. Missing cells stay blank.",
                 "--status is repeatable. Runs without metrics still include lifecycle fields.",
                 "--status filters individual run records by their recorded status, not the task's current status.",
                 "Tasks with no recorded runs produce no rows.",
@@ -1051,6 +1060,7 @@ def build_parser(
         json_help=None,
     )
     export.add_argument("tasks", nargs="*", metavar="TASK", help="exact task names; defaults to all")
+    export.add_argument("--tracks", action="store_true", help="export raw curves for one TASK@RUN as CSV, including steps and gaps")
     export.add_argument(
         "-s",
         "--status",
@@ -1377,7 +1387,8 @@ def _main(
             if args.topic in _TRACK_HELP_TOPICS:
                 formatter = _HelpFormatter(program)
                 formatter.add_text(
-                    "Use track() for a sequence of measurements. Save this example as train.py.\n\n"
+                    "Use track() for curves and record() for final results. Both save data only "
+                    "inside a Pyruns task. Save this example as train.py.\n\n"
                     "  import pyruns as pyr\n"
                     "  for step in range(1, 5):\n"
                     "      loss = 1 / step\n"
@@ -1385,21 +1396,44 @@ def _main(
                     "      if step % 2 == 0:\n"
                     "          pyr.track(val_step=step, val_loss=2 / step)\n"
                     '  pyr.record("Final loss", loss, final_loss=loss)\n\n'
+                    "Run it and inspect run 1. In the UI, open Monitor > Charts.\n"
                     f'  {program} exec -n training -c "python train.py"\n'
                     f"  {program} -w shell show training@1 --json\n"
-                    f"  {program} ui shell    open Monitor > Charts to plot and save PNGs\n\n"
-                    "Each key appends independently. Pair sparse metrics with their own steps.\n"
+                    f"  {program} ui shell\n\n"
+                    "Each key appends independently. Here validation runs at steps 2 and 4.\n"
                     "  selected_run.track.step       [1, 2, 3, 4]\n"
                     "  selected_run.track.val_step   [2, 4]\n"
                     "  selected_run.track.val_loss   [1.0, 0.5]\n"
                     "  selected_run.record.final_loss  0.25\n\n"
-                    'For dynamic names use pyr.track({"train/loss": loss}, step=step).\n'
-                    'For multiple metrics use title={"loss": "Loss", "acc": "Accuracy"}. '
-                    "The first title per key sets its chart name in selected_run.track_titles. "
-                    "Compare runs matches keys by default. Change the comparison metric in Chart settings.\n\n"
-                    "track() batches points automatically in the background. Normal Python exit "
-                    "drains pending points. A hard kill can lose unsaved points. "
-                    "Outside a Pyruns task, track() returns without saving."
+                    "Group metrics for each step. Repeating a step appends it again. Use val_step with "
+                    "val_loss for sparse validation. Without a matching step or epoch, charts "
+                    "use sample numbers starting at 1. Choose one form per step.\n"
+                    "  pyr.track(step=step, loss=loss, acc=acc)\n"
+                    '  pyr.track({"train/loss": loss}, step=step)\n\n'
+                    'Use title="Loss" for one metric or title={"loss": "Loss", "acc": "Accuracy"} '
+                    "for several. The first title per key is saved in selected_run.track_titles. "
+                    "Compare runs matches metric keys by default.\n\n"
+                    "Already have rows? Use this alternative train.py. Pass a list or iterator "
+                    "as the first argument, one dictionary per step. Only title= may follow.\n\n"
+                    "  import pyruns as pyr\n"
+                    '  rows = [{"step": 1, "loss": 0.8}, {"step": 2, "loss": 0.4}]\n'
+                    '  pyr.track(rows, title="Training loss")\n\n'
+                    "Each batch is limited to 1,024 rows and 16 MiB. Malformed batches are skipped. "
+                    "In a loop, track() batches points automatically. Normal Python exit tries to "
+                    "save pending points. A hard kill can lose them.\n\n"
+                    "Python and NumPy scalars work. NaN and infinity leave gaps without discarding "
+                    "other fields. Check selected_run.metric_warnings and the log. Elapsed time is "
+                    "recorded for live points only. In CSV, pair val_step and val_loss by "
+                    "sample number within each metric.\n"
+                    f"  {program} -w shell export --tracks training@1 -o curves.csv\n\n"
+                    "Separate phases explicitly. Seed values do not split curves.\n"
+                    '  pyr.track({"A/step": step, "A/loss": loss})\n'
+                    "  pyr.record(A_score=score)\n"
+                    '  pyr.track({"B/step": step, "B/loss": loss})\n'
+                    "  pyr.record(B_score=score)\n"
+                    f"For a saved model use A/checkpoint with A/score. See '{program} help record'.\n\n"
+                    "With RANK and WORLD_SIZE set for distributed training, only global rank 0 "
+                    "records by default. Set PYRUNS_METRIC_RANKS=all to prefix each rank's keys with rankN/."
                 )
                 print(formatter.format_help(), end="")
             elif args.topic in _RECORD_HELP_TOPICS:
@@ -1418,9 +1452,19 @@ def _main(
                     "selected_run.record contains this run's summary. Repeating a field replaces its value "
                     "within the run. Use record() for key parameters and results. "
                     f"Use '{program} help track' for curves.\n\n"
-                    "For files, pyr.artifact_dir() creates <task>/artifacts/runN and returns its path as a string.\n"
+                    "Use A_score and B_score for separate summaries. To link a saved model "
+                    "to its score, give all fields the same prefix in one call. "
+                    "This example saves a file in <task>/artifacts/runN.\n\n"
                     "  from pathlib import Path\n"
-                    '  model = Path(pyr.artifact_dir()) / "model.pt"'
+                    "  import pyruns as pyr\n"
+                    '  model = Path(pyr.artifact_dir()) / "A.json"\n'
+                    "  model.write_text('{\"weight\": 0.5}', encoding=\"utf-8\")\n"
+                    '  pyr.record({"A/checkpoint": model, "A/step": 4, "A/score": 0.75})\n\n'
+                    "selected_run.record keeps A/score. selected_run.checkpoints[0].metrics "
+                    "contains step and score at save time. A_score stays separate. "
+                    "Recording the same checkpoint key and path again updates that snapshot. "
+                    "Guard model writes yourself in distributed jobs. Check selected_run.metric_warnings. "
+                    "Python and NumPy scalars work. NaN and infinity become null."
                 )
                 print(formatter.format_help(), end="")
             elif args.topic:

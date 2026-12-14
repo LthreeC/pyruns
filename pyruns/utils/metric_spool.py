@@ -19,6 +19,7 @@ from pyruns.utils.info_io import (
     append_record_note, append_task_track_payloads, ensure_run_slot, guard_task_metric_write,
     metric_position_applied, remember_metric_position, update_task_metadata,
 )
+from pyruns.utils.metric_values import link_checkpoint
 from pyruns.utils.track_store import MAX_TRACK_BATCH_POINTS, MAX_TRACK_EVENT_BYTES, MAX_TRACK_TITLES, encode_values
 
 
@@ -156,6 +157,7 @@ class MetricSpool:
                     if note is not None and not metric_position_applied(info, receipt):
                         append_record_note(info, self.run_index, note)
                         remember_metric_position(info, receipt)
+                    link_checkpoint(info, self.run_index, record, order)
                     for key, value in record.items():
                         if order > orders.get(key, []):
                             values[key] = value
@@ -279,27 +281,31 @@ def replay_metric_journal(path: str) -> None:
             position = updated
 
 
-def finish_run_metrics(directory: str) -> None:
-    """Give interrupted writers a final chance to publish from the runner."""
+def finish_run_metrics(directory: str) -> bool:
+    """Give interrupted writers a final chance to publish, reporting unconfirmed data."""
     try:
         os.rmdir(directory)
-        return
+        return True
     except FileNotFoundError:
-        return
+        return True
     except OSError:
         pass
     try:
         with os.scandir(directory) as entries:
             paths = [entry.path for entry in entries if entry.name.endswith(".jsonl")]
     except FileNotFoundError:
-        return
+        return True
     except OSError as exc:
         logger.warning("Could not inspect retained metrics in %s: %s", directory, exc)
-        return
+        return False
     if not paths:
-        return
+        return True
+
+    confirmed = False
 
     def replay() -> None:
+        nonlocal confirmed
+        ok = True
         for path in paths:
             try:
                 replay_metric_journal(path)
@@ -307,6 +313,8 @@ def finish_run_metrics(directory: str) -> None:
                 pass  # The producer finished and removed its published journal.
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                 logger.warning("Metrics retained at %s: %s", path, exc)
+                ok = False
+        confirmed = ok
 
     try:
         worker = threading.Thread(target=replay, name="pyruns-metric-recovery", daemon=True)
@@ -315,6 +323,7 @@ def finish_run_metrics(directory: str) -> None:
     except RuntimeError as exc:
         logger.warning("Could not start replay of metrics in %s: %s", directory, exc)
     logger.info("Retained local metrics are available in %s", directory)
+    return confirmed
 
 
 if __name__ == "__main__":

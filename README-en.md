@@ -325,7 +325,7 @@ pyr -w train run baseline
 | `pyruns.load()` | load the current task configuration as a dot-accessible object |
 | `pyruns.read(file_path=None)` | explicitly read YAML or JSON |
 | `pyruns.record(*values, **kwargs)` | join strings and variables with spaces like `print` and append one run note. Named fields update the run summary |
-| `pyruns.track(**kwargs)` | append time-series metrics |
+| `pyruns.track(...)` | log one step or import a batch of measurements |
 | `pyruns.get_task_dir()` | return the current shell or configuration task directory |
 | `pyruns.get_run_index()` | return the current run number starting at 1 |
 | `pyruns.artifact_dir()` | create and return `artifacts/runN/` inside the task directory |
@@ -354,7 +354,7 @@ Open **Monitor → Charts** to load `track()` data on demand. Hover to see the s
 
 Run `python run_examples.py` in [examples/8_live_metrics](examples/README.md#8_live_metrics), then open `pyr ui shell`. The five CPU tasks demonstrate multi-run notes, comparisons across metric names and a 20,000-point curve.
 
-Call `track()` directly in the training loop. Pyruns batches writes in the background and drains pending points on normal Python exit. A hard kill can lose unsaved points.
+Call `track()` directly in the training loop. Pyruns batches writes in the background and drains pending points on normal Python exit. A hard kill can lose unsaved points. To import existing data, pass a list of dictionaries to `pyruns.track(rows)` with up to 1,024 rows and 16 MiB per batch.
 
 ```bash
 pyr help record
@@ -364,6 +364,14 @@ pyr -w train show baseline@1 --json
 ```
 
 Use `show TASK@N --json` to select run N. Read task-wide `notes`, the run summary in `selected_run.record` and metric arrays in `selected_run.track`. Each key appends independently. Write `val_step` alongside `val_loss` for intermittent validation.
+
+### Find and compare results
+
+- In **Manager → Results**, filter individual fields, rank runs, group by method and dataset, and compare up to six curves. Each group shows the mean and population standard deviation of the available numeric values.
+- Open **Statistics and export** on a chart to see raw statistics, locate extrema, save SVG or download the run's original CSV. In a terminal, use `pyr -w shell export --tracks train@1 -o curves.csv`.
+- Save your model, then call `pyr.record(checkpoint=path, step=step, score=score)` to associate that path with the reported result. Optional notifications in Preferences are off by default.
+- Common NumPy scalars work. Only global rank 0 records by default in distributed jobs. Set `PYRUNS_METRIC_RANKS=all` to separate data by rank. Within one script you can choose explicit keys like `A/loss`, `B/loss`, `A_score` and `B_score`. See the [example](examples/8_live_metrics/groups.py).
+
 
 ## Inspection and lifecycle
 

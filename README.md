@@ -374,7 +374,7 @@ pyr -w train run baseline
 | `pyruns.load()` | 加载当前任务配置并返回点号访问对象 |
 | `pyruns.read(file_path=None)` | 显式读取 YAML / JSON 配置 |
 | `pyruns.record(*values, **kwargs)` | 像 `print` 一样传入字符串和变量，按空格拼成一条 Notes；命名字段更新本轮摘要 |
-| `pyruns.track(**kwargs)` | 追加时间序列指标 |
+| `pyruns.track(...)` | 记录单步指标或导入多行历史数据 |
 | `pyruns.get_task_dir()` | 返回当前 Shell 或 Python 配置任务的目录 |
 | `pyruns.get_run_index()` | 返回本次运行编号，从 1 开始 |
 | `pyruns.artifact_dir()` | 创建并返回当前任务的 `artifacts/runN/`，按任务和轮次隔离文件 |
@@ -403,7 +403,7 @@ pyruns.record("训练完成，最终损失", loss, final_loss=loss, seed=cfg.tra
 
 在 [examples/8_live_metrics](examples/8_live_metrics/README.md) 目录运行 `python run_examples.py`，再用 `pyr ui shell` 查看 5 个 CPU 示例任务，试用多轮笔记、异名指标对比和两万点长曲线。
 
-训练循环直接调用 `track()` 即可。Pyruns 在后台自动合并写入，Python 正常退出时会提交剩余数据。强制结束进程可能丢失尚未写入的点。
+训练时每步调用 `track()`，后台会自动合并写入。Python 正常退出时会提交剩余数据，强制结束可能丢失尚未写入的点。已有历史数据时，直接用 `pyruns.track(rows)` 传入字典列表，每批最多 1,024 行、16 MiB。
 
 ```bash
 pyr help record
@@ -413,6 +413,14 @@ pyr -w train show baseline@1 --json
 ```
 
 `show TASK@N --json` 选择第 N 轮。`notes` 是整个任务的笔记，`selected_run.record` 是本轮摘要，`selected_run.track` 是本轮曲线。各指标独立追加，验证时同时写入 `val_step` 和 `val_loss`，方便对应实际步数。
+
+### 从曲线到结果
+
+- **任务管理 → 运行结果** 按成绩排序，按方法和数据集分组，查看多次运行的均值 ± 总体标准差。选择最多 6 轮比较曲线。
+- **图表 → 统计与导出** 查看原始统计量、定位最高或最低点、保存 SVG，或下载原始曲线。命令行用 `pyr -w shell export --tracks train@1 -o curves.csv`。
+- 保存模型后，用 `pyr.record(checkpoint=path, step=step, score=score)` 将文件路径与当时的步数和成绩关联。开启 [运行提醒](docs/ui-guide.md#run-alerts) 可以在任务结束或指标异常时收到通知。提醒默认关闭。
+- 支持常用 NumPy 标量。分布式训练默认只记录全局 rank 0，设置 `PYRUNS_METRIC_RANKS=all` 可分进程记录。一个脚本内想分开两段实验时，自己指定 `A/loss`、`B/loss` 和 `A_score`、`B_score`。见 [API 和示例](docs/api-reference.md#track)。
+
 
 ## 查询、日志和生命周期
 

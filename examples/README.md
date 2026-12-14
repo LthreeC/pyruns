@@ -83,6 +83,10 @@ pyr ui
 
 ## 8_live_metrics
 
+To give each phase its own keys inside one task, see [groups.py](8_live_metrics/groups.py).
+Run `pyr exec -n groups -c "python groups.py"` from that directory or use [groups.yaml](8_live_metrics/groups.yaml).
+The [training example](8_live_metrics/train.py) also links its best weights to the corresponding step and score.
+
 For a complete comparison in one Shell workspace, start from the repository
 root with the current checkout installed. Run the following commands.
 

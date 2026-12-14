@@ -594,8 +594,8 @@ function MetricBar({
     <span className="flex items-center gap-2" aria-hidden="true">
       <Icon className="h-3.5 w-3.5 flex-none text-txt-tertiary" />
       {!compact && <span className="w-8 flex-none text-2xs text-txt-secondary">{label}</span>}
-      <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-overlay">
-        <span className={clsx('block h-full rounded-full transition-all duration-500', color)} style={{ width: `${pct}%` }} />
+      <span className="h-1.5 flex-1 overflow-hidden bg-surface-overlay">
+        <span className={clsx('block h-full transition-all duration-500', color)} style={{ width: `${pct}%` }} />
       </span>
       {!compact && <span className="w-10 text-right text-2xs tabular-nums text-txt-secondary">{pct.toFixed(0)}%</span>}
     </span>
@@ -641,8 +641,8 @@ function UsageTrack({ label, value, tone }: { label: string; value: number | nul
   return (
     <div className="gpu-usage-track flex min-w-0 items-center gap-2">
       <span className="w-12 flex-none text-2xs text-txt-secondary">{label}</span>
-      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/10 dark:bg-white/15">
-        <div className={clsx('h-full rounded-full transition-all duration-500', barColor)} style={{ width: `${pct}%` }} />
+      <div className="h-1.5 flex-1 overflow-hidden bg-black/10 dark:bg-white/15">
+        <div className={clsx('h-full transition-all duration-500', barColor)} style={{ width: `${pct}%` }} />
       </div>
       <span className="w-14 text-right text-2xs tabular-nums text-txt-secondary">{formatPercent(value)}</span>
     </div>

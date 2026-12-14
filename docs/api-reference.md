@@ -88,31 +88,146 @@ pyr.record(split="validation", acc=92.0)
 - 在非 Pyruns 环境下会静默返回
 - 持久化失败会在任务日志中输出一次去重 warning，但不会终止用户实验
 
-### `pyruns.track(key=None, value=None, *, title=None, **kwargs)`
+#### 将检查点与成绩关联
 
-向当前运行追加一次观测。直接在训练循环里调用即可，Pyruns 会自动合并写入。
+把模型实际写到任务目录，再在**同一次调用**中交给 `record` 路径、步数和成绩。下面用一个小文件演示，训练时可换成自己的模型保存函数。
 
-指标名由代码生成时，可以用 `pyr.track({"train/loss": loss, "train/acc": acc}, step=step)`。首个参数是字典时，键须为字符串，重复的键以关键字参数为准。单个指标也可用 `pyr.track("loss", loss)`。把同一步的指标放进同一次调用，可以减少 Python 调用和序列化开销。
+```python
+from pathlib import Path
+import pyruns as pyr
 
-每个键独立追加，缺失的键不会自动补空值。例如训练时每步记录 `step` 和 `loss`，每 100 步验证时另用 `pyruns.track(val_step=step, val_loss=val_loss)`，绘图时就能将每个验证值对应到实际训练步。
+path = Path(pyr.artifact_dir()) / "best.json"
+path.write_text('{"weight": 0.5}', encoding="utf-8")
+pyr.record("更新最佳模型", checkpoint=path, step=20, score=0.93)
+pyr.record(step=30, score=0.89)
+```
 
-示例：
+`pyr -w shell show demo@1 --json` 中的 `selected_run.record.score` 是 0.89，而 `selected_run.checkpoints[0].metrics` 仍保存第 20 步、0.93。网页在 **任务管理 → 运行结果 → 任务名** 查看和复制路径。Pyruns 只记录路径，模型文件由脚本管理。跨设备使用时需要对应节点能访问该路径。
+
+**多组实验各自保存模型时，路径和成绩使用同一个前缀。** 只记摘要时用 `pyr.record(A_score=score)` 即可。需要把成绩和 A 的模型关联起来时，保存文件后在同一次调用中写入以下字段。
+
+```python
+from pathlib import Path
+import pyruns as pyr
+
+model = Path(pyr.artifact_dir()) / "A.json"
+model.write_text('{"weight": 0.5}', encoding="utf-8")
+pyr.record({"A/checkpoint": model, "A/step": 4, "A/score": 0.75})
+```
+
+`selected_run.record` 保留完整键名 `A/score`。在 `selected_run.checkpoints` 中，找到 `key` 为 `A/checkpoint`、路径匹配的条目，它的 `metrics` 是 `{"step": 4, "score": 0.75}`。`A_score` 和 `B/score` 都不会计入这个模型的成绩。
+
+同一轮内同一个键、同一路径只保留最新一次关联，最多保留最近 64 个关联，每个取同次调用的前 64 个数值字段。路径最长 4096 个字符，字段名最长 512 个字符。
+
+### `pyruns.track()` {#track}
+
+**训练时用 `pyr.track(step=step, loss=loss)` 追加曲线点，用 `pyr.record(final_loss=loss)` 保存最终结果。** 两者都需要在 Pyruns 任务中运行。Shell 模式无需 YAML。`track()` 返回 `None`，在任务外调用会直接返回。
+
+#### 跑一次，查看曲线
+
+将下面的代码保存为 `train.py`。训练每步记录一次，验证只在第 2、4 步记录。
 
 ```python
 import pyruns as pyr
 
-for step in range(1000):
-    pyr.track(step=step, loss=1 / (step + 1), title="训练损失")
-    if step % 100 == 0:
-        pyr.track(val_step=step, val_loss=2 / (step + 1))
-pyr.record("训练完成", steps=1000)
+for step in range(1, 5):
+    loss = 1 / step
+    pyr.track(step=step, loss=loss, title="训练损失")
+    if step % 2 == 0:
+        pyr.track(val_step=step, val_loss=2 / step)
+
+pyr.record("最终损失", loss, final_loss=loss)
 ```
 
-同一次调用记录多个指标时，可用 `pyr.track(step=step, loss=loss, acc=acc, title={"loss": "训练损失", "acc": "训练准确率"})`。单个字符串标题用于第一个非 `step`、`epoch` 的指标。标题只需传一次，同一轮每个指标采用首个非空标题，最多 80 个字符。网页手动改名优先。标题保存在 `task_info.json` 的 `track_titles` 中，`pyr show TASK@1 --json` 可读 `selected_run.track_titles`。曲线数据仍按原始指标键写入 `selected_run.track`。
+在同一目录运行以下命令。选定 `@1` 才会返回第 1 轮的 `selected_run`。
 
-在带运行标识的任务中，`track()` 会当场复制传入的值，后台线程按调用顺序写入。每批最多 1,024 次观测、合计最多 16 MiB。若未满一批，从首个点起约 0.5 秒后也会发起写入，即使训练暂时没有新输出。实际可见时间还取决于存储和图表刷新。运行 `pyr help track` 查看示例。在日志监控页打开 [图表](./ui-guide.md#实时图表)，在 `loss` 的图表设置里勾选 `val_loss` 就能按训练步叠加两条线。平滑、框选放大、直方图和多次运行的均值与标准差都在浏览器中计算。直方图统计已加载的原始标量序列。跨运行的散点图和平行坐标图使用每次运行的 `pyr.record(lr=lr, score=score)` 等共同数值字段，详见 [比较实验和多次运行](./ui-guide.md#比较实验和多次运行)。
+```sh
+pyr exec -n training -c "python train.py"
+pyr -w shell show training@1 --json
+```
 
-`record()` 保存笔记和摘要前、Python 正常退出或因未捕获的异常退出时，Pyruns 都会尝试提交剩余点。进程被强杀、断电或存储故障可能导致未提交的数据丢失。队列最多容纳一批待写数据，另有一批正在写入。存储持续阻塞时，队列满后最多等待约 3 秒，随后警告并跳过放不下的新点，写入恢复后继续接收。旧启动器未提供运行标识时仍逐次写入。
+| 读取位置 | 这个例子的结果 |
+| --- | --- |
+| `selected_run.track.step` 和 `loss` | 横坐标为 `[1, 2, 3, 4]`，损失为 `[1.0, 0.5, 0.3333333333333333, 0.25]` |
+| `selected_run.track.val_step` 和 `val_loss` | 横坐标为 `[2, 4]`，验证损失为 `[1.0, 0.5]` |
+| `selected_run.track_titles.loss` | `训练损失` |
+| `selected_run.record.final_loss` | `0.25` |
+
+运行 `pyr ui shell`，在「日志监控 → [图表](./ui-guide.md#实时图表)」打开 `loss` 的图表设置，勾选 `val_loss` 即可叠加两条线并保存 PNG。终端里可随时用 `pyr help track` 查看示例。导出每轮摘要用 `pyr export`，读取完整曲线用 `show TASK@N --json`。
+
+#### 一次调用传什么
+
+```text
+pyr.track(key=None, value=None, *, title=None, **kwargs) -> None
+```
+
+`key` 可传指标名、单行字典或多行数据。`value` 与单个指标名配对。`title` 设置图表标题。其余关键字参数是同一步的指标或坐标。若指标恰好叫 `key`、`value` 或 `title`，用字典传入。
+
+| 用途 | 写法 |
+| --- | --- |
+| 同一步记录多个指标 | `pyr.track(step=step, loss=loss, acc=acc)` |
+| 指标名保存在变量里 | `pyr.track(name, value, step=step)` |
+| 指标名含斜杠或由代码生成 | `pyr.track({"train/loss": loss}, step=step)` |
+| 分别给两张图命名 | `pyr.track(step=step, loss=loss, acc=acc, title={"loss": "损失", "acc": "准确率"})` |
+| 一次导入多行 | `pyr.track(rows)`，每行是一个字典 |
+
+- **同一步的指标放在一起**。每个键独立追加，缺失的键不补空值。分两次传 `step=1` 会得到 `step=[1, 1]`。单个字典表示一步，字典与关键字参数同名时取后者。画图请传有限的 Python 数值。
+- **不同采样频率分别记横坐标**。`val_loss` 优先匹配 `val_step`、`val_epoch`，再找全局 `step`、`epoch`。`train/loss` 同理优先匹配 `train/step`。横坐标需等长、数值有效且单调不减，无法对齐时用从 1 开始的采样序号。上例每次验证都写 `val_step`，这样验证的两个点就落在第 2、4 步。
+- **标题只改显示**。字符串标题用于首个非步数、非轮次的指标。每轮每个指标采用首个非空标题，最多 80 个字符，网页手动改名优先。[比较运行](./ui-guide.md#比较实验和多次运行)默认按指标键匹配，不同键可在图表设置中手动配对。
+
+#### 一个脚本接连训练多组
+
+`seed` 是普通参数。脚本需要区分两段实验时，显式给每条曲线和结果起名。下例中两条曲线各有三步，A 和 B 的最终分数分别保留。
+
+```python
+import pyruns as pyr
+
+for group, start in [("A", 1.0), ("B", 0.6)]:
+    for step in range(1, 4):
+        loss = start / step
+        pyr.track({f"{group}/step": step, f"{group}/loss": loss})
+    pyr.record(group, "finished", **{f"{group}_score": 1 - loss})
+```
+
+`selected_run.track["A/loss"]` 和 `selected_run.track["B/loss"]` 分别匹配本组的 `step`。在 **图表设置 → 叠加当前运行的指标** 中把两条线画在一起。若需分别保存两组模型，参见[将检查点与成绩关联](#将检查点与成绩关联)。
+
+若希望按多个 seed 统计同一指标的均值，建议每个 seed 单独提交一轮，使用相同字段名，以 `pyr.record(method=method, seed=seed, score=score)` 保存。打开 **运行结果**，按 `method` 分组。
+
+#### 分布式训练与数值类型
+
+- 同时存在合法的全局 `RANK` 和 `WORLD_SIZE>1` 时，默认只有全局 rank 0 写入消息、摘要和曲线。只设 `LOCAL_RANK` 不触发过滤。Pyruns 不做进程间平均，若要记录全局损失，请先用训练框架聚合。
+- 在启动分布式命令前设置 `export PYRUNS_METRIC_RANKS=all`，则各进程分别写入 `rank0/step`、`rank0/loss`、`rank1/loss` 等，消息带有 `[rank0]` 等前缀。该开关只影响 `track` 和 `record`。模型保存仍应只由主进程执行，或自行使用不同文件名。
+- 支持 Python 和 NumPy 的常用整数、浮点数、布尔值与字符串。曲线只画数值。Pyruns 不会主动对 Tensor 调用 `.item()`。请传入已经计算好的标量，避免每步强制等待 GPU。
+- `NaN`、正负无穷或不支持的对象记成 `null`，保留同一步其他字段。脚本会在标准错误中发出一次同类提醒，图表留下断点。检查日志和 `selected_run.metric_warnings`。运行器从任务输出识别异常，重定向标准错误可能让它看不到提醒。保存失败不会把训练判成失败。
+
+
+#### 已有多行数据时批量导入
+
+重跑旧任务前，先把脚本中的 `pyr.track_many(rows)` 改成 `pyr.track(rows)`。旧函数已移除，未修改的脚本执行到该行时会报 `AttributeError`。如果用 `--stdin` 提交过内嵌 Python 的 Shell 脚本，请用 `pyr -w shell show TASK` 检查任务当前保存的脚本。
+
+平时在循环中逐步调用即可，Pyruns 会自动分批写入。已有历史数据时，可将下面的示例作为另一份脚本运行。
+
+```python
+import pyruns as pyr
+
+rows = [
+    {"step": 1, "loss": 0.8},
+    {"step": 2, "loss": 0.4},
+]
+pyr.track(rows, title="训练损失")
+```
+
+把字典列表或迭代器作为**第一个位置参数**，只可另传 `title=`。步数和指标都写在每一行里。`pyr.track(rows=rows)` 会把 `rows` 当作一个指标名，`pyr.track(loss=[0.8, 0.4])` 也不会拆成两个点。
+
+每批最多 1,024 行、合计 16 MiB。空字典会跳过。每行必须是字典，键名必须是无空字符的字符串。结构错误、迭代异常或超限会整批跳过并提示。单个非有限值只影响该值。任务外调用不会消耗迭代器。
+
+#### 何时能看到新数据
+
+逐步调用时，Pyruns 会当场复制传入的值，后台按顺序合并写入。未满一批时，从首个点起约 0.5 秒后也会发起写入。实际可见时间还取决于存储和图表刷新。调用 `record()` 或 Python 正常退出时会尝试提交剩余点。强杀进程、断电或存储故障可能丢失未提交的数据。
+
+::: details 存储位置、写入失败和 NFS 恢复
+
+队列最多容纳一批待写数据，另有一批正在写入。存储持续阻塞时，队列满后最多等待约 3 秒，随后警告并跳过放不下的新点，写入恢复后继续接收。旧启动器未提供运行标识时仍逐次写入。
 
 少量数据保存在 `task_info.json["tracks"]`。累计达到 1,024 个指标值或约 256 KiB
 曲线 JSON 时，自动迁移到任务目录的 `tracks.sqlite3`，后续调用只追加新数据。
@@ -123,14 +238,13 @@ Web UI 的详情和任务操作请求使用 `include_tracks=false`，跳过当�
 配置、记录、环境和运行历史仍完整返回。该参数只影响响应读取，不会修改已保存的指标。
 普通 API 请求默认包含完整曲线。
 
-持久化失败会输出去重 warning，不会终止实验。单次追加最多 16 MiB；
-NaN 和 Infinity 不受支持。完整详情仍需读取全部历史，耗时和内存随曲线长度增加。
+持久化失败时会尽量报告问题，训练继续。单次追加最多 16 MiB。完整详情需要读取全部历史，耗时和内存随曲线长度增加。
 大曲线会分批读取，在解析数据时允许继续追加指标；单次读取只包含读取开始时已有的点。
 
 任务元数据通过文件系统原子发布，旧版的 `.task_info.json.lock.guard` 可原样保留。
 大曲线迁移到 `tracks.sqlite3` 后，追加和读取由 SQLite 事务保证一致性。
 本地工作区直接向任务目录提交各批数据。如果运行目录位于 Linux NFS 挂载或系统可见的本机 NFS 导出目录，
-Pyruns 运行器为新任务启用本地暂存时，当前 SDK 会把 `record()`、`track()` 和 `track_many()` 先写入节点本地日志，
+Pyruns 运行器为新任务启用本地暂存时，当前 SDK 会把 `record()` 和 `track()` 先写入节点本地日志，
 再后台发布到任务目录。共享视图在发布后更新。只有已写入节点日志的内容可以重放。已经启动的任务继续使用启动时的 SDK。
 
 设置 `nfs_log_spool: workspace` 或节点没有可用暂存目录时，SDK 直接写工作区。
@@ -143,7 +257,7 @@ python -m pyruns.utils.metric_spool /var/tmp/pyruns-metrics-example/pyruns-metri
 ```
 
 重命名或移入回收站会在任务元数据中标记目录迁移。目录进入迁移阶段后，
-`record()`、`track()` 和 `track_many()` 对旧目录的新写入会明确警告并放弃本次数据，
+`record()` 和 `track()` 对旧目录的新写入会明确警告并放弃本次数据，
 不会在迁移中的目录打开指标事务。移动任务前应先等待全部指标写入进程结束；
 已继承旧任务路径的后台进程不会自动切换到新路径。
 
@@ -152,30 +266,10 @@ python -m pyruns.utils.metric_spool /var/tmp/pyruns-metrics-example/pyruns-metri
 同一任务已完成运行的后台写入仍归入原运行槽位；无需手动设置标识。
 升级前已启动且未携带标识的进程沿用旧行为，应先结束这些进程再移动任务或复用名称。
 
-### `pyruns.track_many(points)`
-
-按输入顺序追加一批指标点，成功时整批持久化后返回。每项是指标名到数值的字典，
-指标名必须是字符串，不同点可以包含不同指标。适合导入已经收集好的数据。训练循环直接用 `track()` 即可。
-
-```python
-pyruns.track_many([
-    {"step": 1, "loss": 0.8},
-    {"step": 2, "loss": 0.6},
-    {"step": 3, "loss": 0.4, "acc": 0.91},
-])
-```
-
-支持列表和迭代器，最多 1,024 个输入点，编码后的载荷合计最多 16 MiB。空字典会跳过，
-空批次不写入。所有点在写入前完成校验和快照；非法项、迭代异常、超限、NaN 或 Infinity
-会使整批不写入，并输出去重 warning。存储失败同样输出 warning，不会终止实验。
-非 Pyruns 环境下静默返回，不消费迭代器。
-
-本接口不会在后台积攒数据；调用方尚未交给 `track_many()` 的点仍由调用方保存。
-同一批次的点一起提交，读取端不会看到批次的一部分。首次向新运行写入时，失败可能留下
-一个已预留的空运行槽位，与 `track()` 的行为相同。
-
 任务的 `completed` 状态表示被执行程序成功退出，并不证明每一次指标或记录写入都成功。
 检查实验结果时还应检查任务日志中的持久化 warning；这些警告不会把退出码为 0 的任务改为失败。
+
+:::
 
 ### `pyruns.get_task_dir()`
 
@@ -283,6 +377,17 @@ shell 工作区：
 - `task_kind`
 
 ### Tasks
+
+#### `GET /api/results`
+
+按任务分页，`offset` 和 `limit` 以任务计。响应中的 `items` 按运行轮次展开，用 `next` 获取下一页，达到 `total` 后停止。每行含任务名 `task`、轮次 `run`、状态 `status`、开始时间、耗时、`record`、`checkpoints` 和 `warnings`。查询 `?brief=true` 只返回每项任务的当前状态、轮次、名称和提醒。两者都不加载外部曲线或日志。
+
+#### `GET /api/tasks/{task_name}/runs/{run_index}/tracks`
+
+从 1 开始指定运行轮次，首次不传 `cursor`。后续传回上次响应的 `cursor`，按指标追加 `series`。收到 `reset=true` 时先清空旧数据，`more=true` 时继续读取。请求 `timed=true` 可取各指标的实际采样时间 `times`，单位为 Unix 微秒。缺少旧数据的采样时间时可能没有对应键，混合历史里的空时间为 `null`。切换到时间轴时要从第一页重新读取。
+
+在相同 URL 后加 `.csv` 下载单轮完整曲线。导出以请求开始读取时已提交的数据为准，不受图表缩放或平滑影响。
+
 
 #### `GET /api/tasks`
 

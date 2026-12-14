@@ -106,6 +106,8 @@ export interface Task {
   search_match_count?: number
   records: any[]
   tracks: any[]
+  metric_warnings?: Record<string, string[]>
+  checkpoints?: Record<string, { key: string; path: string; metrics: Record<string, number> }[]>
   gpu_wait?: GPUWaitStatus | null
   script?: string | null
   command_mode?: string | null

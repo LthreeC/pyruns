@@ -387,7 +387,7 @@ def test_no_args_prints_layered_help_without_workspace(tmp_path, capsys, monkeyp
     assert "pyr.artifact_dir()" in output
     assert "pyr help record" in output and "selected_run.record" in output
     assert "pyr help track" in output and "selected_run.track" in output
-    assert "pyr.track(step=" in output and "pyr.track_many(" not in output
+    assert "pyr.track(step=" in output
     assert "pyr ui shell" in output
     assert "pyr help -a" not in output
     assert "show command options (for example, ui --port)" in output
@@ -422,15 +422,16 @@ def test_track_help_explains_batching_plot_and_readback(tmp_path, capsys, monkey
         for text in ("automatically", "pyr.track(step=", "train/loss", "val_step", "Monitor > Charts", "selected_run.track"):
             assert text in guide
         assert "with pyr." not in guide and "flush()" not in guide
+        assert "pyr.track(rows," in guide and "1,024" in guide
     assert not (tmp_path / "_pyruns_").exists()
 
 
-@pytest.mark.parametrize("topic", ["record", "track"])
-def test_python_help_example_round_trips_via_saved_stdin_script(tmp_path, topic):
-    guide = _run_cli(tmp_path, "help", topic)
+@pytest.mark.parametrize("topic,example", [("record", 0), ("record", 1), ("track", 0), ("track", 1)])
+def test_python_help_example_round_trips_via_saved_stdin_script(tmp_path, topic, example):
+    guide = _run_cli(tmp_path, "help", topic, env_overrides={"COLUMNS": "72"})
     assert guide.returncode == 0, guide.stderr
-    block = next(part for part in guide.stdout.split("\n\n") if "import pyruns as pyr" in part)
-    (tmp_path / "demo.py").write_text(textwrap.dedent(block), encoding="utf-8")
+    blocks = [part for part in guide.stdout.split("\n\n") if "import pyruns as pyr" in part]
+    (tmp_path / "demo.py").write_text(textwrap.dedent(blocks[example]), encoding="utf-8")
     script = "python demo.py\n"
     submitted = _run_cli(
         tmp_path, "exec", "-nt", "demo", "-d", "--json", "--stdin", input_text=script,
@@ -448,17 +449,29 @@ def test_python_help_example_round_trips_via_saved_stdin_script(tmp_path, topic)
     assert shown.returncode == 0, shown.stderr
     task = json.loads(shown.stdout)
     assert Path(task["payload"]) == submitted_path
+    assert task["command"] == script
     run = task["selected_run"]
     assert run["status"] == "completed" and run["exit_code"] == 0 and run["input"] is None
-    if topic == "record":
+    if topic == "record" and example == 1:
+        model = Path(task["directory"]) / "artifacts" / "run1" / "A.json"
+        assert json.loads(model.read_text(encoding="utf-8")) == {"weight": 0.5}
+        assert run["record"] == {"A/checkpoint": str(model), "A/step": 4, "A/score": 0.75}
+        assert run["checkpoints"] == [
+            {"key": "A/checkpoint", "path": str(model), "metrics": {"step": 4, "score": 0.75}}
+        ]
+    elif topic == "record":
         assert "Correct: 3 of 4" in task["notes"]
         assert run["record"] == {"split": "validation", "accuracy": 0.75}
         exported = _run_cli(tmp_path, "-w", "shell", "export", name, "-f", "json")
         assert exported.returncode == 0, exported.stderr
         row, = json.loads(exported.stdout)
         assert (row["name"], row["run"], row["accuracy"]) == (name, 1, 0.75)
+    elif example == 1:
+        assert run["track"] == {"step": [1, 2], "loss": [0.8, 0.4]}
+        assert run["track_titles"] == {"loss": "Training loss"}
     else:
         assert run["track"]["step"] == [1, 2, 3, 4]
+        assert run["track"]["loss"] == [1.0, 0.5, 1 / 3, 0.25]
         assert run["track"]["val_step"] == [2, 4]
         assert run["track"]["val_loss"] == [1.0, 0.5]
         assert run["track_titles"]["loss"] == "Training loss"
@@ -498,7 +511,8 @@ def test_record_help_is_discoverable_by_python_name_without_a_workspace(tmp_path
         assert 'pyr exec -n example -c "python example.py"' in guide
         assert "pyr -w shell show example@1 --json" in guide
         assert "selected_run.record" in guide
-        assert 'Path(pyr.artifact_dir()) / "model.pt"' in guide
+        assert 'Path(pyr.artifact_dir()) / "A.json"' in guide
+        assert '"A/checkpoint": model' in guide and '"A/score": 0.75' in guide
     assert not (tmp_path / "_pyruns_").exists()
 
 
@@ -4291,6 +4305,103 @@ def test_mv_and_pin_use_exact_names(tmp_path):
         tmp_path, "-w", "shell", "pin", "after", "--off", "--json"
     )
     assert json.loads(unpinned.stdout)["pinned"] is False
+
+
+def test_raw_curves_cli_export_and_run_warnings(tmp_path):
+    (tmp_path / "train.py").write_text(
+        "import pyruns as p\n"
+        "p.track(step=1, loss=float('nan'), score=0.1)\n"
+        "p.track(step=2, loss=0.2, score=0.4)\n"
+        "p.record('ok', step=2, score=0.4, checkpoint='best.pt')\n",
+        encoding="utf-8",
+    )
+    result = _run_cli(tmp_path, "exec", "-n", "curves", "-c", _command_string([sys.executable, "train.py"]))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    shown = _run_cli(tmp_path, "-w", "shell", "show", "curves@1")
+    assert "Shell input: see Payload and Current command." in shown.stdout
+    assert "Saved input: unavailable" not in shown.stdout
+    run = json.loads(_run_cli(tmp_path, "-w", "shell", "show", "curves@1", "--json").stdout)["selected_run"]
+    assert run["status"] == "completed" and run["exit_code"] == 0
+    assert run["track"]["loss"] == [None, 0.2] and run["metric_warnings"] == ["non-finite"]
+    assert run["checkpoints"] == [{"key": "checkpoint", "path": "best.pt", "metrics": {"step": 2, "score": 0.4}}]
+    output = tmp_path / "curves.csv"
+    exported = _run_cli(tmp_path, "-w", "shell", "export", "--tracks", "curves@1", "-o", str(output))
+    assert exported.returncode == 0, exported.stderr
+    rows = list(csv.DictReader(output.read_text(encoding="utf-8").splitlines()))
+    assert [r["value"] for r in rows if r["metric"] == "loss"] == ["", "0.2"]
+    assert all(float(r["elapsed_seconds"]) >= 0 for r in rows)
+    invalid = _run_cli(tmp_path, "-w", "shell", "export", "--tracks", "curves")
+    assert invalid.returncode != 0
+
+
+def test_wait_webhook_only_posts_minimal_fields_over_https(monkeypatch, capsys):
+    import http.client
+    from pyruns.cli.commands import _notify_wait_result
+
+    calls = []
+
+    class Server:
+        def __init__(self, host, port, timeout):
+            assert host == "notify.invalid" and timeout == 3
+
+        def request(self, method, url, payload, headers):
+            calls.append((method, url, json.loads(payload)))
+
+        def getresponse(self):
+            raise OSError("secret response")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Server)
+    row = {"name": "run", "run_index": 2, "status": "failed", "latest_log": "/private", "metric_warnings": ["storage"]}
+    monkeypatch.setenv("PYRUNS_WEBHOOK_URL", "http://notify.invalid/token")
+    _notify_wait_result([row])
+    assert not calls
+    monkeypatch.setenv("PYRUNS_WEBHOOK_URL", "https://notify.invalid/report?token=abc")
+    _notify_wait_result([row])
+    assert calls == [("POST", "/report?token=abc", {"runs": [{"task": "run", "run": 2, "status": "failed", "warnings": ["storage"]}]})]
+    err = capsys.readouterr().err
+    assert "Notification failed" in err and "abc" not in err and "secret" not in err
+
+
+@pytest.mark.parametrize("outcome,code", [("completed", 0), ("failed", 1)])
+def test_wait_notification_never_overrides_the_actual_result(outcome, code, monkeypatch, capsys):
+    import http.client
+    from pyruns.cli import commands
+
+    rows = [{"name": "study", "run_index": 3, "status": outcome, "metric_warnings": ["unsupported"]}]
+    monkeypatch.setattr(commands, "_resolve_exact_tasks", lambda *a: rows)
+    monkeypatch.setattr(commands, "_capture_task_run_identity", lambda task: object())
+    monkeypatch.setattr(commands, "_wait_for_task_records", lambda *a, **kw: rows)
+    monkeypatch.setattr(commands, "_print_task_result", lambda *a: None)
+    args = SimpleNamespace(tasks=["study"], timeout=0, notify=True)
+    monkeypatch.setenv("PYRUNS_WEBHOOK_URL", "https://bad host/private")
+    assert commands.cmd_wait(None, args, None) == code
+    assert "private" not in capsys.readouterr().err
+    sent = []
+
+    class Fake:
+        def __init__(self, *a, **kw):
+            pass
+
+        def request(self, _method, _path, body, headers):
+            sent.append(json.loads(body))
+
+        def getresponse(self):
+            return SimpleNamespace(status=302)
+
+        def close(self):
+            raise OSError("private")
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Fake)
+    monkeypatch.setenv("PYRUNS_WEBHOOK_URL", "https://notify.invalid/private")
+    assert commands.cmd_wait(None, args, None) == code
+    assert sent == [{"runs": [{"task": "study", "run": 3, "status": outcome, "warnings": ["unsupported"]}]}]
+    args.notify = False
+    assert commands.cmd_wait(None, args, None) == code
+    assert len(sent) == 1
+    assert "HTTP 302" in capsys.readouterr().err
 
 
 def test_export_defaults_to_stdout_and_can_write_file(tmp_path):

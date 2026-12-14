@@ -1,6 +1,23 @@
 # 用 CPU 试跑 Record 和 Track
 
-在安装了当前仓库代码的 Python 环境里运行。只需 Pyruns 和 Python 标准库，不下载数据，也不申请 GPU。如果环境里装的是尚不支持 `title` 的旧版，可先在仓库根目录运行 `python -m pip install -e .`。
+在安装了当前仓库代码的 Python 环境里运行。只需 Pyruns 和 Python 标准库，不下载数据，也不申请 GPU。需要使用当前工作树的新功能时，可在仓库根目录运行 `python -m pip install -e .`，再用 `pyr help track` 核对接口。
+
+## 一个任务内分开记录 A 和 B
+
+在本目录执行下面的命令。若从 Python UI 打开 `groups.py`，请选 `groups.yaml`。Shell 模式无需 YAML。
+
+```bash
+pyr exec -n groups -c "python groups.py"
+pyr -w shell show groups@1 --json
+pyr -w shell export --tracks groups@1 -o curves.csv
+```
+
+`groups.py` 给每段显式命名。默认两组各跑 100 步，`selected_run.track` 有 `A/step`、`A/loss`、`B/step`、`B/loss` 四个数组，CSV 共 400 行数据。最终成绩在 `selected_run.record.A_score` 和 `B_score`。在 **日志监控 → 图表** 打开 `A/loss` 的 **图表设置**，勾选 `B/loss` 后点击 **应用** 即可叠加对比。两条线各自使用同组的步数。以后重复运行可用 `pyr -w shell run groups`，再查看 `groups@2`。
+
+## 核对检查点和多轮结果
+
+运行下方整组示例后，点击 **任务管理 → 运行结果**，在 `sampling` 列筛选 `dense`，在 **显示列** 保留 `best_accuracy`，按 `sampling` 分组可查看两次不同 seed 的最佳准确率均值和总体标准差。点击某一组的运行数选中两轮再比较。取消分组后点击 `loss-42-…` 的任务名，`best.json` 保存最佳验证步的三个实际模型权重和步数。`selected_run.checkpoints[0].metrics` 应与该步的验证准确率一致。
+
 
 ## 一次生成整组示例
 
@@ -19,7 +36,7 @@ pyr ui shell
 | `loss-42`、`loss-7` | [train.py](train.py) | [demo.yaml](demo.yaml) | 两个种子各 480 个训练点、96 个验证点 |
 | `cost-21` | [train_cost.py](train_cost.py) | [cost.yaml](cost.yaml) | 同一模型，每两步记录一次 `cost`，共 240 个训练点和 48 个验证点 |
 | `notes` | [notes.py](notes.py) | [notes.yaml](notes.yaml) | 同一任务运行两次，每次 5 条消息和一份结果摘要 |
-| `history` | [history.py](history.py) | [history.yaml](history.yaml) | 用 `track_many()` 导入长曲线，共 20,000 个点 |
+| `history` | [history.py](history.py) | [history.yaml](history.yaml) | 用 `track(rows)` 分批导入长曲线，共 20,000 个点 |
 
 ## 试试这几组操作
 

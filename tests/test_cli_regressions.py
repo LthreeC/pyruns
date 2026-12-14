@@ -588,7 +588,7 @@ def test_shell_python_records_text_and_batch_without_a_config_payload(tmp_path):
         "assert '__PYRUNS_CONFIG__' not in os.environ\n"
         "score = 0.93\n"
         "pyr.record('first\\nsecond', score, score=score)\n"
-        "pyr.track_many([{'step': 1, 'loss': 0.4}, {'step': 2, 'loss': 0.2}])\n",
+        "pyr.track([{'step': 1, 'loss': 0.4}, {'step': 2, 'loss': 0.2}])\n",
         encoding="utf-8",
     )
     command = _render_argument_command([sys.executable, str(probe)], str(workspace))

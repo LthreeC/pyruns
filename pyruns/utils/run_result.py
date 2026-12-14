@@ -152,6 +152,10 @@ def recover_run_result(
         current["progress"] = 1.0 if status == "completed" else 0.0
         current["run_statuses"][slot] = status
         current["finish_times"][slot] = result["finish_time"]
+        if result.get("metric_warnings"):
+            from pyruns.utils.metric_values import save_warnings
+
+            save_warnings(current, slot + 1, result["metric_warnings"])
         if not current["start_times"][slot]:
             current["start_times"][slot] = result.get("start_time", "")
         for field, key in (

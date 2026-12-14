@@ -66,12 +66,19 @@ def main(live: bool) -> None:
         check(run["track_titles"][key] == "Training loss" and "title" not in data, f"{name} titles")
         check(record["seed"] == seed and record["best_accuracy"] == max(data["val_accuracy"])
               and record["final_loss"] == round(data[key][-1], 6), f"{name} summary")
+        if not sparse:
+            checkpoint, = run["checkpoints"]
+            saved = json.loads(Path(checkpoint["path"]).read_text(encoding="utf-8"))
+            check(saved["step"] == checkpoint["metrics"]["step"] and len(saved["weights"]) == 3, "model")
+            check(checkpoint["metrics"]["best_accuracy"] == record["best_accuracy"], "best accuracy")
+        check(not run["metric_warnings"], "unexpected metric warnings")
 
     name = f"history-{tag}"
     cli("exec", "-n", name, "-c", "python -u history.py", capture=True)
     run = read_run(name)["selected_run"]
     data = run["track"]
     check(data["step"] == list(range(1, 20001)) and len(data["loss"]) == 20000, f"{name} batches")
+    check(run["track_titles"]["loss"] == "Loss history", f"{name} title")
     check(data["loss"][12344] == 4 and data["elapsed_seconds"][12344] == 1234.5, f"{name} spike")
 
     name = f"notes-{tag}"

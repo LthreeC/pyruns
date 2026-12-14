@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import RunAlerts from './RunAlerts'
 import { ArrowUpRight, Check, ChevronDown, CircleHelp, Moon, Settings2, Sun, X } from 'lucide-react'
 import clsx from 'clsx'
 import { setLanguage, useTranslation, type Language } from '@/i18n'
@@ -144,6 +145,7 @@ export default function PreferencesDialog() {
             </details>
           </section>
 
+          <RunAlerts />
           <section aria-labelledby={`${titleId}-history`} className="mt-5 border-t border-border-subtle pt-5">
             <h3 id={`${titleId}-history`} className="text-xs font-semibold">{t('History & defaults')}</h3>
             <div className="mt-3 flex flex-wrap gap-2">

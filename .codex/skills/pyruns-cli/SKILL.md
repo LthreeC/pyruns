@@ -221,8 +221,14 @@ pyr.record("Final loss", loss, final_loss=loss, steps=step)
 ```
 
 - `record` appends messages to Notes → Script records, separate from My notes. Named fields such as `seed`, `lr` and `best_accuracy` update the run summary. Repeated keys keep their latest value. Use `print` for routine logs.
-- `track` appends each key independently. Log `val_step` alongside sparse `val_loss`. Writes batch automatically and drain on normal Python exit. A hard kill may lose pending points.
+- Call `track` once per step. Pair sparse `val_loss` with `val_step`. Writes batch automatically and drain on normal Python exit. A hard kill may lose pending points. To import existing data, pass a list of dictionaries as `pyr.track(rows)` (up to 1,024 rows and 16 MiB per call).
 - Use `show TASK@N --json` for run N. Read task-wide `notes` and per-run `selected_run.record`, `selected_run.track` and `selected_run.track_titles`. For the example, expect final loss 0.25 and four step values. Open Monitor → Charts for plots.
+
+- To associate a saved model with a result, write the file yourself under `Path(pyr.artifact_dir())`, then call `pyr.record(checkpoint=path, step=step, score=score)` together. Read `selected_run.checkpoints[0].metrics` for the value at save time. Later summary updates can have a different score.
+- To split phases within one run, use explicit keys like `pyr.track({"A/step": step, "A/loss": loss})`. Seed fields do not change grouping. Use `pyr.record(A_score=score)` for a summary alone. For a saved model, use `pyr.record({"A/checkpoint": path, "A/step": step, "A/score": score})`. The summary keeps `A/score`. The matching checkpoint's `metrics` contains `step` and `score`.
+- In a distributed job with global `RANK` and `WORLD_SIZE > 1`, only rank 0 records by default. Use `PYRUNS_METRIC_RANKS=all` for per-rank keys. Guard model writes separately.
+- Verify `selected_run.metric_warnings`, the log, point counts and model files before reporting success. Non-finite values produce gaps. Use `pyr -w shell export --tracks TASK@N -o raw.csv` for raw values. The sample number is local to each metric. Match `val_step` to `val_loss` by sample number.
+
 
 ## Inspect And Control Tasks
 

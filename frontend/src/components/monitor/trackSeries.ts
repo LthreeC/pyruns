@@ -12,6 +12,7 @@ export interface TrackPoint {
 
 export interface Series {
   title?: string
+  stats?: { min: TrackPoint; max: TrackPoint; last: TrackPoint; valid: number; mean: number }
   axis: string
   count: number
   points: TrackPoint[]
@@ -129,6 +130,17 @@ export function appendPage(traces: Map<string, Series>, page: TrackPage) {
       if (x === null || !Number.isFinite(x) || (last && x < last.x)) series.axis = ''
       const point: TrackPoint = { n, x: x ?? n, y }
       if (last && n > last.n + 1) point.gap = true
+      // Compute before reducing drawing points. Keep exact extrema even after cache eviction.
+      const stats = series.stats
+      if (stats) {
+        stats.valid++
+        const delta = y - stats.mean
+        stats.mean = Number.isFinite(delta) ? stats.mean + delta / stats.valid :
+          stats.mean * ((stats.valid - 1) / stats.valid) + y / stats.valid
+        stats.last = point
+        if (y < stats.min.y) stats.min = point
+        if (y > stats.max.y) stats.max = point
+      } else series.stats = { min: point, max: point, last: point, mean: y, valid: 1 }
       series.points.push(point)
       if (series.points.length > MAX_POINTS) compact(series)
     }
@@ -140,6 +152,27 @@ export function appendPage(traces: Map<string, Series>, page: TrackPage) {
     const axis = traces.get(series.axis)
     if (!axis?.ordered || axis.count !== series.count) series.axis = ''
   }
+}
+
+// Timelines are loaded on demand, with their own bounded cache. A batch
+// import has no observation time, so never derive one from its arrival.
+export interface Timeline { origin?: number; axes: Map<string, Series> }
+
+export function appendTimes(timeline: Timeline, page: TrackPage) {
+  if (page.reset) timeline.origin = undefined
+  if (timeline.origin === undefined) {
+    let first = Infinity
+    for (const times of Object.values(page.times ?? {})) {
+      for (const t of times) if (t !== null && t < first) first = t
+    }
+    if (Number.isFinite(first)) timeline.origin = first
+  }
+  const origin = timeline.origin
+  const series: TrackPage['series'] = Object.create(null)
+  for (const [key, times] of Object.entries(page.times ?? {})) {
+    series[key] = times.map(t => t === null || origin === undefined ? null : (t - origin) / 1e6)
+  }
+  appendPage(timeline.axes, { ...page, series })
 }
 
 export function metricNames(traces: Map<string, Series>) {

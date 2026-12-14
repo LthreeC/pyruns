@@ -4,14 +4,12 @@ export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
   darkMode: 'class',
   theme: {
+    // Keep surfaces and controls square. Reserve rounded-full for dots and switches.
+    borderRadius: {
+      none: '0px', DEFAULT: '0px', sm: '0px', md: '0px', lg: '0px',
+      xl: '0px', '2xl': '0px', '3xl': '0px', full: '9999px',
+    },
     extend: {
-      borderRadius: {
-        DEFAULT: '2px',
-        md: '2px',
-        lg: '2px',
-        xl: '2px',
-        '2xl': '4px',
-      },
       fontFamily: {
         sans: ['var(--font-sans)'],
         mono: ['var(--font-mono)'],

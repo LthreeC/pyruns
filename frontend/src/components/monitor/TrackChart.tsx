@@ -1,13 +1,14 @@
 import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Download, Maximize2, Minimize2, Pencil, RotateCcw, SlidersHorizontal, X } from 'lucide-react'
+import { Download, Maximize2, Minimize2, Pencil, RotateCcw, SlidersHorizontal, TableProperties, X } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { useThemeStore } from '@/store'
-import { axisValue } from './trackSeries'
+import { axisValue, type TrackPoint } from './trackSeries'
+import TrackSummary from './TrackSummary'
 import { dashes, drawPlot, formatValue, lineColor, savePlot } from './trackPlot'
-import { buildView, comparisonLabel, comparisonMetric, pointAt, type Card, type RunData, type Zoom } from './trackView'
+import { ELAPSED, buildView, comparisonLabel, comparisonMetric, pointAt, type Card, type RunData, type Zoom } from './trackView'
 import { TrackOptions } from './TrackOptions'
 
-export default function TrackChart({ card, index, metrics, runs, revision, caption, resizing, focused, toggleFocus, change, remove }: {
+export default function TrackChart({ card, index, metrics, runs, revision, caption, resizing, focused, paused, toggleFocus, change, remove }: {
   card: Card
   index: number
   metrics: string[]
@@ -16,6 +17,7 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   caption: string
   resizing: boolean
   focused: boolean
+  paused: boolean
   toggleFocus?: () => void
   change: (card: Card) => void
   remove: () => void
@@ -26,7 +28,10 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   const [plot, setPlot] = useState<ReturnType<typeof drawPlot>>()
   const [options, setOptions] = useState(false)
   const [zoom, setZoom] = useState<Zoom>()
-  const [hover, setHover] = useState<number | null>(null)
+  const [summary, setSummary] = useState(false)
+  const [pin, setPin] = useState<{ slot: number; point: TrackPoint; owner: RunData[]; source?: object }>()
+  const [hover, updateHover] = useState<number | null>(null)
+  function setHover(x: number | null) { setPin(undefined); updateHover(x) }
   const [editing, setEditing] = useState(false)
   const [box, setBox] = useState<{ x: number; y: number; toX: number; toY: number }>()
   const defaultTitle = runs[0].traces.get(card.metric)?.title
@@ -52,7 +57,7 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
     setHover(null)
   }
   const histogram = !!card.histogram
-  const axis = axisName || t('Sample')
+  const axis = axisName === ELAPSED ? t('Elapsed time (s)') : axisName || t('Sample')
   const palette = runs.length > 1 && !aggregating ? 0 : index
   const color = lineColor(palette, dark)
   // Snap to the closest actual sample across the visible curves, not just
@@ -66,9 +71,12 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
       if (delta < distance) { distance = delta; primary = line }
     }
   }
+  const pinRun = pin?.owner === runs && (runs[pin.slot] ?? runs[0])
+  const pinned = pinRun && pin.source === pinRun.traces.get(comparisonMetric(card, pinRun)) && lines.find(line => line.slot === pin.slot)
+  if (pinned) primary = pinned
   const series = primary?.series
   const points = series?.points ?? []
-  const focus = series && hover !== null ? pointAt(primary, hover) :
+  const focus = pinned ? pin!.point : series && hover !== null ? pointAt(primary, hover) :
     histogram && points.length ? points.reduce((best, p) => p.y > best.y ? p : best) : points[points.length - 1]
   const x = focus ? axisValue(series, focus) : 0
   const labels = all.map(line => {
@@ -89,12 +97,20 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   const showLastSteps = separateSteps && hover === null
   const mode = histogram ? t('Histogram') : [card.logX && 'log X', card.logY && 'log Y', !aggregating && card.smoothing && 'EMA ' + card.smoothing,
     aggregating && 'μ ± σ · n=' + runs.length].filter(Boolean).join(' · ')
+  const needsTimes = runs.some(r => !r.timeline && !r.error)
   const issue = issues.has('range') ? t('Range too large for a histogram') : issues.has('limit') ? t('Overview only. Raw cache limit reached.') :
     issues.has('repeated') ? t('Repeated X values. Choose a unique axis.') :
+    issues.has('time') && needsTimes ? (paused ? t('Resume charts to load elapsed time.') : t('Loading history…')) :
+    issues.has('time') ? t('No complete timeline. Choose step or sample.') :
     issues.has('axis') ? t('Incompatible X axes. Choose a common axis.') :
     issues.has('overlap') ? t('No shared steps') :
     issues.has('missing') && (runs.length > 1 || card.extra?.length) ? t('Metric missing in a run') :
     issues.has('log') ? t('Log scale excludes non-positive values') : ''
+  function saveImage(svg = false) {
+    if (series) savePlot(lines, display, palette, title,
+      [aggregating ? runs.map(run => comparisonLabel(card, run)).join(' / ') : caption, card.metric, histogram ? null : axis, mode].filter(Boolean).join('   ·   '),
+      caption + '-' + title, zoom, svg)
+  }
   function reset(next?: Zoom) { setHover(null); setBox(undefined); setZoom(next) }
   function apply(next: Card) { reset(); setHidden(undefined); setOptions(false); change(next) }
   function coordinate(e: PointerEvent<HTMLCanvasElement>) {
@@ -174,10 +190,11 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
             {focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
         )}
+        <button className="track-icon" title={t('Statistics and export')} aria-label={t('Statistics and export')} onClick={() => setSummary(true)}>
+          <TableProperties size={15} />
+        </button>
         <button className="track-icon" title={t('Save PNG')} aria-label={t('Save PNG')} disabled={!series}
-          onClick={() => series && savePlot(lines, display, palette, title,
-            [aggregating ? runs.map(run => comparisonLabel(card, run)).join(' / ') : caption, card.metric, histogram ? null : axis, mode].filter(Boolean).join('   ·   '),
-            caption + '-' + title, zoom)}>
+          onClick={() => saveImage()}>
           <Download size={15} />
         </button>
         <button className="track-icon" title={t('Remove chart')} aria-label={t('Remove chart')} onClick={remove}>
@@ -291,6 +308,16 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
       ) : <div className="track-empty">{issue ?
         <button className="track-link" title={t('Chart settings')} onClick={() => setOptions(true)}>{issue}</button> :
         zoom ? t('No samples in this range') : t('Waiting for this metric…')}</div>}
+      {summary && <TrackSummary card={card} runs={runs} title={title} close={() => setSummary(false)}
+        save={series ? () => saveImage(true) : undefined}
+        locate={(slot, x, point) => {
+          setZoom(undefined)
+          setHidden(undefined)
+          setSummary(false)
+          updateHover(x)
+          const run = runs[slot] ?? runs[0]
+          setPin({ slot, point: { ...point, x }, owner: runs, source: run.traces.get(comparisonMetric(card, run)) })
+        }} />}
       {options && <TrackOptions card={card} metrics={metrics} runs={runs} close={() => setOptions(false)} apply={apply} />}
     </article>
   )

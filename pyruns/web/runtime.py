@@ -1744,9 +1744,38 @@ class PyrunsRuntime:
         return task
 
     @_workspace_read
-    def get_run_tracks(self, task_name: str, run_index: int, cursor: str = "") -> Dict[str, Any]:
-        from pyruns.utils.track_store import read_chart_page
+    def result_page(self, *, offset: int, limit: int, sources: set[str] | None, brief: bool) -> dict:
+        """Page by task so a refresh never splits a task's history across pages."""
+        from pyruns.utils.metric_values import checkpoint_rows
 
+        manager = self.ensure_tasks_loaded(full_refresh=offset == 0)
+        tasks, total = manager.result_page(offset, limit, sources=sources, brief=brief)
+        rows = []
+        for task in tasks:
+            warnings = task.get("metric_warnings") or {}
+            latest = task.get("run_index") or 0
+            status = "unavailable" if task.get("_load_error") else task["status"]
+            if brief:
+                rows.append({"task": task["name"], "status": status, "run": latest,
+                             "warnings": warnings.get(str(latest), [])})
+                continue
+            records = task.get("records") or []
+            starts = task.get("start_times") or []
+            durations = task.get("durations") or []
+            for i in range(TaskManager._effective_run_slot_count(task)):
+                rows.append({
+                    "task": task["name"], "run": i + 1,
+                    "status": ("unavailable" if i + 1 == latest and status == "unavailable"
+                               else run_history_status(task, i + 1) or "unknown"),
+                    "start_time": starts[i] if i < len(starts) and isinstance(starts[i], str) else None,
+                    "duration_seconds": durations[i] if i < len(durations) else None,
+                    "record": records[i] if i < len(records) and isinstance(records[i], dict) else {},
+                    "checkpoints": checkpoint_rows(task, i + 1),
+                    "warnings": warnings.get(str(i + 1), []),
+                })
+        return {"items": rows, "next": offset + len(tasks), "total": total}
+
+    def _run_track_source(self, task_name: str, run_index: int) -> tuple[str, dict]:
         error = validate_task_name(task_name)
         if error:
             raise ValueError(error)
@@ -1754,7 +1783,22 @@ class PyrunsRuntime:
         info = load_task_metadata(directory, raise_error=True)
         if not 1 <= run_index <= TaskManager._effective_run_slot_count(info):
             raise KeyError(f"{task_name}@{run_index}")
-        page = read_chart_page(directory, info, run_index, cursor)
+        return directory, info
+
+    @_workspace_read
+    def export_tracks(self, task_name: str, run_index: int):
+        from pyruns.core.report import track_csv
+
+        directory, info = self._run_track_source(task_name, run_index)
+        return track_csv(directory, info, run_index)
+
+    @_workspace_read
+    def get_run_tracks(self, task_name: str, run_index: int, cursor: str = "", *, timed: bool = False) -> Dict[str, Any]:
+        from pyruns.utils.track_store import read_chart_page
+
+        directory, info = self._run_track_source(task_name, run_index)
+        page = read_chart_page(directory, info, run_index, cursor, include_times=timed)
+        page["warnings"] = info.get("metric_warnings", {}).get(str(run_index), [])
         # A comparison can follow a run outside the current Monitor page.
         # Reuse this read so the browser can stop polling when the run ends.
         page["live"] = run_index == info.get("run_index") and info.get("status") in ("running", "unavailable")

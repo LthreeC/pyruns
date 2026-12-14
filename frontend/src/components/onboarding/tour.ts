@@ -208,7 +208,7 @@ export function startOnboardingTour({ navigate, onFinish, onError }: {
     overlayOpacity: 0.48,
     overlayClickBehavior: 'none',
     stagePadding: 6,
-    stageRadius: 8,
+    stageRadius: 0,
     popoverOffset: 12,
     popoverClass: 'pyruns-tour',
     showProgress: true,

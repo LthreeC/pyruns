@@ -2195,6 +2195,51 @@ def test_main_explicit_browser_overrides_tmux_default(monkeypatch):
     assert captured["browser_url"] == "http://127.0.0.1:8099/?token=test-token"
 
 
+def test_result_pages_fetch_run_fields_without_tracks_and_csv_streams_raw_data(tmp_path, monkeypatch):
+    import csv
+    from pyruns.utils import track_store
+    from pyruns.utils.info_io import append_task_track_payloads
+
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "a", status="completed")
+    _add_task(workspace, "b", status="completed")
+    directory = str(workspace / TASKS_DIR / "a")
+    update_task_info(directory, lambda info: info.update(
+        run_index=2, records=[{"name": "algorithm", "step": 1}, {"step": 3, "score": 0.9}],
+        run_statuses=["failed", "completed"], metric_warnings={"1": ["non-finite"]},
+        checkpoints={"1": "invalid", "2": [{"path": "m.pt", "key": "checkpoint",
+                     "metrics": {"step": 3, "bad": {}}, "_order": [1]}, {"path": 3, "metrics": []}]},
+    ))
+    append_task_track_payloads(directory, (track_store.timed_point({"step": 1, "loss": 2}),), run_index=2)
+    client = TestClient(create_app(_build_runtime(workspace)))
+    with monkeypatch.context() as patch:
+        patch.setattr(track_store, "read_tracks", lambda *a, **kw: pytest.fail("loaded tracks"))
+        patch.setattr(track_store, "read_chart_page", lambda *a, **kw: pytest.fail("read curves"))
+        page = client.get("/api/results?limit=1").json()
+        assert page["total"] == 2 and page["next"] == 1
+        assert [r["status"] for r in page["items"]] == ["failed", "completed"]
+        first, second = page["items"]
+        assert first["task"] == "a" and first["record"]["name"] == "algorithm"
+        assert first["warnings"] == ["non-finite"] and first["checkpoints"] == []
+        detail = client.get("/api/tasks/a?include_tracks=false").json()
+        assert detail["checkpoints"] == {"2": second["checkpoints"]}
+        assert "_track_clocks" not in detail
+        assert second["checkpoints"] == [{"path": "m.pt", "key": "checkpoint", "metrics": {"step": 3}}]
+        brief = client.get("/api/results?brief=true").json()
+        assert set(brief["items"][0]) == {"task", "run", "status", "warnings"}
+        assert len(brief["items"]) == 2
+        assert client.get("/api/results?offset=1&limit=1").json()["next"] == 2
+        assert client.get("/api/results?sources=").json()["total"] == 0
+    url = "/api/tasks/a/runs/2/tracks"
+    assert "times" not in client.get(url).json()
+    assert len(client.get(url + "?timed=true").json()["times"]["loss"]) == 1
+    response = client.get(url + ".csv")
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/csv")
+    rows = list(csv.DictReader(response.text.splitlines()))
+    assert rows[-1] == {"metric": "loss", "sample": "1", "value": "2", "elapsed_seconds": "0.0"}
+    assert client.get(url.replace("/2/", "/3/") + ".csv").status_code == 404
+
+
 def test_track_endpoint_validates_run_and_returns_only_changed_series(tmp_path):
     workspace = _make_workspace(tmp_path, "main")
     _add_task(workspace, "saved", status="completed")

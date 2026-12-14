@@ -11,7 +11,7 @@ from typing import Any
 
 from pyruns import _MetricRun, _save_track_batch, _warn_metric_write_failure
 from . import metric_spool  # noqa: F401  Register publisher shutdown before our atexit drain.
-from .track_store import MAX_TRACK_BATCH_POINTS, MAX_TRACK_EVENT_BYTES, MAX_TRACK_TITLES, encode_values
+from .track_store import MAX_TRACK_BATCH_POINTS, MAX_TRACK_EVENT_BYTES, MAX_TRACK_TITLES, timed_point
 
 
 _FLUSH_SECONDS = 0.5
@@ -37,7 +37,7 @@ class _Writer:
         self.ready.notify_all()
 
     def append(self, run: _MetricRun, payload: str, titles: dict[str, str] | None) -> None:
-        size = len(payload.encode("utf-8"))
+        size = len(payload) if payload.isascii() else len(payload.encode("utf-8"))
         with self.ready:
             while self.batch and (
                 self.run != run or len(self.batch) >= MAX_TRACK_BATCH_POINTS or self.size + size > MAX_TRACK_EVENT_BYTES
@@ -115,7 +115,7 @@ if hasattr(os, "register_at_fork"):
 
 def enqueue(run: _MetricRun, values: dict[str, Any], *, titles: dict[str, str] | None = None) -> None:
     global _writer
-    payload = encode_values(values)
+    payload = timed_point(values)
     if _writer is None:
         with _start_lock:
             if _writer is None:

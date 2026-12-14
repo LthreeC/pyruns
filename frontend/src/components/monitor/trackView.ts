@@ -32,6 +32,8 @@ export interface Card {
 export interface RunRef { task: string; run: number }
 export interface RunData extends RunRef {
   traces: Map<string, Series>
+  warnings?: string[]
+  timeline?: import('./trackSeries').Timeline
   error: string
   more: boolean
   live: boolean
@@ -47,7 +49,8 @@ export interface Curve {
   slot: number
 }
 
-export type PlotIssue = 'axis' | 'missing' | 'log' | 'limit' | 'overlap' | 'repeated' | 'range'
+export const ELAPSED = '\0elapsed'
+export type PlotIssue = 'axis' | 'time' | 'missing' | 'log' | 'limit' | 'overlap' | 'repeated' | 'range'
 export const MAX_LINES = 6
 export const runLabel = (ref: RunRef) => ref.task + ' #' + ref.run
 
@@ -282,8 +285,11 @@ export function buildView(card: Card, runs: RunData[], zoom?: Zoom, cache: ViewC
     const data = run.traces.get(metric)
     if (!data?.points.length || run.error) { issues.add('missing'); return }
     const name = card.axis === undefined ? data.axis : card.axis || ''
-    const axis = name ? run.traces.get(name) : undefined
-    if (name && (!axis || axis.count !== data.count || !axis.ordered)) { issues.add('axis'); return }
+    const axis = name === ELAPSED ? run.timeline?.axes.get(metric) : name ? run.traces.get(name) : undefined
+    if (name && (!axis || axis.count !== data.count || !axis.ordered)) {
+      issues.add(name === ELAPSED ? 'time' : 'axis')
+      return
+    }
     if (aggregating && axis?.repeated) { issues.add('repeated'); return }
     const exact = data.raw && (!axis || axis.raw)
     if (!exact) {

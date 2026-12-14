@@ -28,6 +28,7 @@ import { useTaskDetailDraftStore, useToastStore } from '@/store'
 import type { RunEnvironment, Task } from '@/types'
 import { taskStatusLabel } from '@/theme/tokens'
 import { errorMessage } from '@/utils/errors'
+import { metricWarning } from '@/utils/metricWarnings'
 import { groupRecords, splitNotes } from '@/utils/taskNotes'
 import { mergeSeparateNoteChanges } from '@/utils/mergeNotes'
 import { formatElapsedDuration, formatStoredCommand, parseTaskTimestampMillis } from '@/utils/taskRuntime'
@@ -1502,7 +1503,12 @@ function InfoTab({ task, active }: { task: Task; active: boolean }) {
                       <RunEnvironmentRows environment={run.environment} />
                     </div>
                   )}
+                  {!!task.metric_warnings?.[run.index]?.length && <InfoValueRow label={t('Metric warning')}
+                    value={task.metric_warnings[run.index].map(metricWarning).join(' · ')} />}
                   {run.recordText !== '(empty)' && <InfoValueRow label={t("Record")} value={run.recordText} mono copyLabel={t('Copy record for run {{index}}', { index: run.index })} />}
+                  {openRunIndexes.has(run.index) && task.checkpoints?.[run.index]?.map((item, i) =>
+                    <InfoValueRow key={i} label={item.key} value={[item.path, formatRecordValue(item.metrics)].join('\n')} mono
+                      copyLabel={t('Copy checkpoint details')} />)}
                   {openRunIndexes.has(run.index) && <RunInputView key={`${task.dir}:${run.index}`} name={task.name} run={run.index} />}
                 </div>
               </details>

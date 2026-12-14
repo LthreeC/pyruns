@@ -1,4 +1,5 @@
 import type { Card, Curve, Zoom } from './trackView'
+import { VectorPlot } from './vectorPlot'
 import { axisValue, type Series, type TrackPoint } from './trackSeries'
 
 const light = ['#315ed4', '#007566', '#8650c9', '#a65315', '#c13e66', '#147899']
@@ -35,7 +36,7 @@ function ticks(min: number, max: number, target: number, log: boolean) {
 }
 
 export function drawPlot(
-  ctx: CanvasRenderingContext2D, width: number, height: number, lines: Curve[],
+  ctx: CanvasRenderingContext2D | VectorPlot, width: number, height: number, lines: Curve[],
   card: Card, index: number, isDark: boolean, zoom?: Zoom,
 ) {
   const sx = card.logX ? Math.log10 : (n: number) => n
@@ -178,13 +179,21 @@ export function drawPlot(
   return { x, y, valueAt, yAt, left, right, top, bottom }
 }
 
-export function savePlot(lines: Curve[], card: Card, index: number, title: string, label: string, filename: string, zoom?: Zoom) {
+export function downloadChartFile(blob: Blob, filename: string, extension: 'svg' | 'png' | 'csv') {
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = filename.replace(/[\\/:*?"<>|]/g, '-').slice(0, 150) + '.' + extension
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000)
+}
+
+export function savePlot(lines: Curve[], card: Card, index: number, title: string, label: string, filename: string, zoom?: Zoom, svg = false) {
   const canvas = document.createElement('canvas')
   const extra = 22 * Math.ceil(lines.length / 2)
   canvas.width = 1800
   canvas.height = (500 + extra) * 2
-  const ctx = canvas.getContext('2d')!
-  ctx.scale(2, 2)
+  const ctx = svg ? new VectorPlot() : canvas.getContext('2d')!
+  if (!svg) canvas.getContext('2d')!.scale(2, 2)
   ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, 900, 500 + extra)
   ctx.fillStyle = '#202938'
@@ -207,12 +216,6 @@ export function savePlot(lines: Curve[], card: Card, index: number, title: strin
   ctx.setLineDash([])
   ctx.translate(28, 91 + extra)
   drawPlot(ctx, 844, 380, lines, card, index, false, zoom)
-  canvas.toBlob(blob => {
-    if (!blob) return
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
-    link.download = filename.replace(/[\\/:*?"<>|]/g, '-').slice(0, 150) + '.png'
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000)
-  }, 'image/png')
+  if (ctx instanceof VectorPlot) downloadChartFile(ctx.file(900, 500 + extra), filename, 'svg')
+  else canvas.toBlob(blob => { if (blob) downloadChartFile(blob, filename, 'png') }, 'image/png')
 }

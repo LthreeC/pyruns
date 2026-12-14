@@ -48,13 +48,14 @@ for path in sorted(package.rglob("*")):
     if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
         digest.update(path.relative_to(package).as_posix().encode() + b"\\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
-for step in range(cfg.steps):
-    if step % 100 == 0:
-        pyruns.track_many([{"step": step, "score": run * 10000 + step}])
+for start in range(0, cfg.steps, 100):
+    steps = range(start, min(start + 100, cfg.steps))
+    if start % 200 == 0:
+        for step in steps:
+            pyruns.track(step=step, score=run * 10000 + step)
     else:
-        pyruns.track(step=step, score=run * 10000 + step)
-    if step % 100 == 0:
-        print(f"wheel-step-{run}:{step}", flush=True)
+        pyruns.track([{"step": step, "score": run * 10000 + step} for step in steps])
+    print(f"wheel-step-{run}:{start}", flush=True)
 pyruns.record(attempt=run, steps=cfg.steps, label=cfg.label,
               enabled=cfg.nested.enabled, values=list(cfg.nested["values"]),
               run_attempt_id=os.environ.get("PYRUNS_RUN_ATTEMPT_ID"),

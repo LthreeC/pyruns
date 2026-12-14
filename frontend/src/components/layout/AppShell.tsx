@@ -12,6 +12,7 @@ import {
 import clsx from 'clsx'
 import Sidebar from './Sidebar'
 import { usePreferencesStore } from '@/store'
+import { useRunAlerts } from '@/hooks/useRunAlerts'
 import { useTranslation } from '@/i18n'
 
 const PreferencesDialog = lazy(() => import('./PreferencesDialog'))
@@ -51,6 +52,7 @@ function readCompactSidebar() {
 
 export default function AppShell({ children, onRouteIntent }: { children: ReactNode; onRouteIntent: (path: string) => void }) {
   const { t } = useTranslation()
+  useRunAlerts()
   const preferencesOpen = usePreferencesStore(state => state.isOpen)
   const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth)
   const [compactSidebar, setCompactSidebar] = useState(readCompactSidebar)

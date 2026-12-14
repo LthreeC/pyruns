@@ -7,7 +7,7 @@ Data-loading utilities (load_record_data, get_log_options) live in
 import io
 import csv
 import json
-from typing import TYPE_CHECKING, Dict, Any, List
+from typing import TYPE_CHECKING, Dict, Any, Iterator, List
 
 # Imported for internal use
 from pyruns.utils.info_io import load_task_metadata, run_history_status, run_slot_count
@@ -38,6 +38,39 @@ def _spreadsheet_safe(value: Any) -> Any:
 # ═══════════════════════════════════════════════════════════════
 #  Export builders
 # ═══════════════════════════════════════════════════════════════
+
+def track_csv(task_dir: str, info: dict, run: int) -> Iterator[str]:
+    """Stream unprojected samples from a fixed run boundary, never from a plot."""
+    from pyruns.utils.track_store import read_chart_page
+
+    cursor = ""
+    end = origin = None
+    counts: Dict[str, int] = {}
+    while True:
+        page = read_chart_page(task_dir, info, run, cursor, include_times=True, export=True, stop_at=end)
+        data, times = page["series"], page["times"]
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        if not cursor:
+            writer.writerow(["metric", "sample", "value", "elapsed_seconds"])
+        if origin is None:
+            origin = min((t for seq in times.values() for t in seq if type(t) is int), default=None)
+        for key, values in data.items():
+            name = _spreadsheet_safe(key)
+            stamps = times.get(key, [])
+            n = counts.get(key, 0)
+            for i, value in enumerate(values):
+                stamp = stamps[i] if i < len(stamps) else None
+                elapsed = (stamp - origin) / 1_000_000 if origin is not None and type(stamp) is int else ""
+                if isinstance(value, (list, dict)):
+                    value = json.dumps(value, ensure_ascii=False, allow_nan=False)
+                writer.writerow([name, n + i + 1, _spreadsheet_safe(value), elapsed])
+            counts[key] = n + len(values)
+        yield output.getvalue()
+        if not page["more"]:
+            return
+        cursor, end = page["cursor"], page["end"]
+
 
 def _build_export_rows(
     tasks: List[Dict[str, Any]],

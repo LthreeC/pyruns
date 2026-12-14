@@ -9,7 +9,7 @@ import time
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, NamedTuple, Optional, overload
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, NamedTuple, Optional, cast, overload
 
 from ._config import (
     ARTIFACTS_DIR,
@@ -47,7 +47,6 @@ __all__ = [
     "record",
     "run_slot_count",
     "track",
-    "track_many",
     "update_task_info",
 ]
 
@@ -96,6 +95,23 @@ def _warn_metric_write_failure(
         )
     except Exception:
         # Metrics and their diagnostics must never terminate the user experiment.
+        pass
+
+
+def _warn_metric_value(operation: str, key: str, kind: str) -> None:
+    """Report gaps separately from failed writes, once per kind and operation."""
+    with _metric_warning_lock:
+        tag = (operation, kind)
+        if tag in _metric_warning_keys:
+            return
+        _metric_warning_keys.add(tag)
+    try:
+        print(
+            f"[pyruns] warning: {operation}() {kind} value for {key[:80]!r} saved as null. "
+            "Use finite Python or NumPy scalars. Other fields were kept.",
+            file=sys.stderr,
+        )
+    except Exception:
         pass
 
 
@@ -435,6 +451,12 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
     leaves accuracy=0.75 and split="validation".
     Edit My notes separately. Saving or clearing them preserves script records.
 
+    Save a model yourself, then pass checkpoint=path, step=step and
+    score=score together to link the path to these values. The file is
+    neither copied nor opened. See selected_run.checkpoints and Manager >
+    Results. In distributed jobs only global rank 0 records by default.
+    Set PYRUNS_METRIC_RANKS=all to give each rank separate fields.
+
     Outside a Pyruns task, record() returns without saving. For a curve,
     call pyr.track(step=step, loss=loss) in your loop.
     """
@@ -442,6 +464,11 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
     if not run:
         return
 
+    from .utils.metric_values import link_checkpoint, metric_fields, rank_prefix
+
+    prefix = rank_prefix()
+    if prefix is None:
+        return
     note = None
     update_data = kwargs
     if isinstance(data, dict) and not values:
@@ -461,13 +488,23 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
             _warn_metric_write_failure("record(text)", error)
     if not update_data and note is None:
         return
+    if prefix and note:
+        note = f"[{prefix[:-1]}] {note}"
+    try:
+        update_data = metric_fields(update_data, "record", prefix)
+    except Exception as error:
+        _warn_metric_write_failure("record", error)
+        if not note:
+            return
+        update_data = {}
     _drain_tracks()
     if _stage_run_metrics("record", run, record_data=update_data, note=note):
         return
 
     def _apply_record(info: Dict[str, Any], slot: int) -> bool:
         fields = info[RECORDS_KEY][slot]
-        if note is None and update_data.keys() <= fields.keys():
+        checkpoint = any(key.split("/")[-1] == "checkpoint" for key in update_data)
+        if note is None and not checkpoint and update_data.keys() <= fields.keys():
             import json
 
             # Compare the stored representation: Python considers True, 1 and 1.0 equal.
@@ -475,6 +512,7 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
             if json.dumps(previous) == json.dumps(update_data, allow_nan=False):
                 return False
         fields.update(update_data)
+        link_checkpoint(info, slot + 1, update_data)
         if note is not None:
             from .utils.info_io import append_record_note
 
@@ -485,50 +523,78 @@ def record(data: Any = None, *values: Any, **kwargs: Any) -> None:
 
 
 def _save_track_batch(
-    run: _MetricRun, payloads: tuple[str, ...], operation: str = "track", *, titles: dict[str, str] | None = None,
+    run: _MetricRun, payloads: tuple[str, ...], *, titles: dict[str, str] | None = None,
 ) -> None:
-    if not _stage_run_metrics(operation, run, track_payloads=payloads, titles=titles):
-        _write_metrics(operation, run, track_payloads=payloads, titles=titles)
+    if not _stage_run_metrics("track", run, track_payloads=payloads, titles=titles):
+        _write_metrics("track", run, track_payloads=payloads, titles=titles)
 
 
 def track(
-    key: str | dict[str, Any] | None = None, value: Any = None, *,
+    key: str | dict[str, Any] | Iterable[dict[str, Any]] | None = None, value: Any = None, *,
     title: str | dict[str, str] | None = None, **kwargs: Any,
 ) -> None:
-    """Append an observation to the current run, e.g. track(step=1, loss=0.4).
+    """Append one observation or import a batch of observations into the current run.
 
-    Use track({"train/loss": 0.4}, step=1) for dynamic metric names.
-    Use track(step=1, loss=0.4, title="Training loss") or pass a title
-    mapping for several metrics. The first title per key in this run is its
-    default chart name. Titles never change comparison keys.
-    Each key has its own sequence. For a sparse validation metric, pass both
-    val_step and val_loss whenever validating. Managed runs batch points
-    automatically and drain them on normal Python exit.
-    Read a run's series in selected_run.track from `pyr show TASK@1 --json`.
+    Call once per step: track(step=1, loss=0.4, acc=0.8). For dynamic keys,
+    use track("loss", 0.4, step=1) or track({"train/loss": 0.4}, step=1).
+    Each key appends independently, even when a step repeats. Pair sparse
+    metrics with their own steps, e.g. track(val_step=2, val_loss=0.3).
+    Managed runs batch these calls automatically.
+
+    For existing data use track(rows), where rows is a list or iterator
+    of dictionaries, one per step. Only title= may follow. Invalid batch
+    structures are skipped. Limit each batch to 1,024 rows and 16 MiB.
+    Python and NumPy scalars work. NaN and infinity leave gaps. Use a
+    distinct key for each phase, e.g. {"A/step": 1, "A/loss": 0.2}.
+    Distributed jobs record global rank 0 by default. Set
+    PYRUNS_METRIC_RANKS=all to prefix each rank's keys with rankN/.
+
+    Use title="Training loss" or title={"loss": "Loss", "acc": "Accuracy"}.
+    The first title per key sets its default chart name for this run.
+    Read selected_run.track and selected_run.track_titles with
+    `pyr show TASK@1 --json`. Outside a Pyruns task nothing is saved.
     """
     run = _metric_run()
     if not run:
         return
 
     try:
+        from .utils.metric_values import metric_fields, rank_prefix
+
+        prefix = rank_prefix()
+        if prefix is None:
+            return
+        if prefix and isinstance(title, dict):
+            title = {prefix + k: v for k, v in title.items() if isinstance(k, str)}
         update_data = kwargs
         if isinstance(key, dict):
             if value is not None or any(not isinstance(name, str) for name in key):
                 raise TypeError("track expects one dictionary with string metric names")
-            update_data = {**key, **kwargs}
+            update_data = {**cast(dict[str, Any], key), **kwargs}
         elif key is not None and not isinstance(key, str):
-            raise TypeError("track expects a metric name or a dictionary")
+            from .utils.track_store import encode_batch
+
+            if value is not None or kwargs or (title is not None and not isinstance(title, (str, dict))):
+                raise TypeError("Pass a batch on its own, with an optional title")
+            payloads, titles = encode_batch(key, title=title, prefix=prefix)
+            if not payloads:
+                return
+            if not _drain_tracks():
+                raise RuntimeError("skipping batch while older points await storage")
+            _save_track_batch(run, payloads, titles=titles)
+            return
         elif value is not None:
             update_data = {key if key is not None else "value": value, **kwargs}
+        if title is not None and not isinstance(title, (str, dict)):
+            update_data["title"] = title  # A numeric metric named title remains a series.
+        if not update_data:
+            return
+        update_data = metric_fields(update_data, "track", prefix)
         titles = None
         if isinstance(title, (str, dict)):
             from .utils.track_store import chart_titles
 
             titles = chart_titles(update_data, title)
-        elif title is not None:
-            update_data["title"] = title  # A numeric metric named title remains a series.
-        if not update_data:
-            return
         if run.attempt_id and run.run_index:
             from .utils.track_writer import enqueue
 
@@ -538,26 +604,6 @@ def track(
             _write_metrics("track", run, track_data=update_data, titles=titles)
     except Exception as error:
         _warn_metric_write_failure("track", error)
-
-
-def track_many(points: Iterable[Dict[str, Any]]) -> None:
-    """Append up to 1,024 points, persisting the complete batch before returning."""
-    run = _metric_run()
-    if not run:
-        return
-    try:
-        from .utils.track_store import encode_batch
-
-        payloads = encode_batch(points)
-    except Exception as error:
-        _warn_metric_write_failure("track_many", error)
-        return
-    if not payloads:
-        return
-    if not _drain_tracks():
-        _warn_metric_write_failure("track_many", TimeoutError("skipping batch while older points await storage"))
-        return
-    _save_track_batch(run, payloads, "track_many")
 
 
 def get_task_dir() -> Optional[str]:

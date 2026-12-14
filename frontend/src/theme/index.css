@@ -83,7 +83,6 @@
 }
 *::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 3px;
 }
 *::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-hover);
@@ -126,7 +125,6 @@ summary::-webkit-details-marker {
 /* A single quiet surface for each work area; nested data stays flat. */
 .panel-surface {
   border: 1px solid var(--border-subtle);
-  border-radius: 2px;
   background: var(--surface-raised);
 }
 
@@ -157,7 +155,6 @@ summary::-webkit-details-marker {
 
 .dashboard-stats {
   border: 1px solid var(--border-subtle);
-  border-radius: 2px;
   background: var(--surface-raised);
   overflow: hidden;
 }
@@ -279,7 +276,6 @@ summary::-webkit-details-marker {
   gap: 0.125rem;
   padding: 0.1875rem;
   border: 1px solid var(--border-subtle);
-  border-radius: 0.625rem;
   background: var(--surface-base);
 }
 
@@ -477,7 +473,7 @@ summary::-webkit-details-marker {
 /* xterm overrides */
 .xterm { padding: 6px 0 0 10px; }
 .xterm-viewport::-webkit-scrollbar { width: 6px; }
-.xterm-viewport::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }
+.xterm-viewport::-webkit-scrollbar-thumb { background: #3a3a3a; }
 .monitor-header {
   min-height: 2.75rem;
   background: var(--surface-raised);
@@ -703,13 +699,13 @@ dialog::backdrop {
 .manager-title { grid-area: title; min-height: var(--manager-control-size); }
 .manager-title .workspace-heading { font-size: 1.125rem; line-height: 1.5; }
 .manager-title-actions { margin-inline-start: auto; }
+@container manager (max-width: 32rem) { .manager-results span { display: none; } }
 .manager-search { grid-area: search; }
 .manager-select-action {
   grid-area: selection;
   width: var(--manager-control-size);
   min-height: var(--manager-control-size);
   padding-inline: 0;
-  border-radius: 0.5rem;
 }
 .manager-select-action > span { display: none; }
 .manager-filters {
@@ -721,14 +717,13 @@ dialog::backdrop {
 }
 .manager-search .task-search-control-row {
   box-shadow: inset 0 0 0 1px var(--border-subtle);
-  border-radius: 0.5rem;
   background: var(--surface-base);
 }
 .manager-search .task-search-control-row > .touch-input { border-color: transparent; background: transparent; }
 .manager-search .search-input-icon { display: block; }
-.manager-search .task-search-filter-trigger { border: 0; border-radius: 0.5rem; background: transparent; }
+.manager-search .task-search-filter-trigger { border: 0; background: transparent; }
 .manager-search .task-search-filter-trigger[data-active] { color: var(--accent-ink); background: color-mix(in srgb, var(--accent-ink) 10%, transparent); }
-.manager-search .task-search-filter-popover { border-radius: 0.5rem; padding: 0.75rem; }
+.manager-search .task-search-filter-popover { padding: 0.75rem; }
 .manager-filter-control { position: relative; min-width: 0; }
 .manager-filter-chevron, .manager-sort-icon {
   position: absolute;
@@ -747,7 +742,7 @@ dialog::backdrop {
   height: var(--manager-control-size);
   appearance: none;
   border: 1px solid var(--border-subtle);
-  border-radius: 0.5rem;
+  border-radius: 0;
   padding-inline: 0.4375rem 1.125rem;
   background: var(--surface-raised);
   color: var(--text-primary);
@@ -799,7 +794,6 @@ dialog::backdrop {
 .manager-page .task-card {
   @apply shadow-[0_1px_1px_var(--task-card-shadow-color)];
   border-block-start: 3px solid var(--task-status-stripe);
-  border-radius: 0.5rem;
   background-image: linear-gradient(
     180deg,
     color-mix(in srgb, var(--task-status-stripe) var(--task-status-wash, 9%), transparent),
@@ -890,7 +884,7 @@ dialog::backdrop {
   min-height: max(1.375rem, calc(var(--task-card-control-size) - 0.75rem));
   padding-inline-end: var(--task-card-pin-space, 0px);
 }
-.task-card-control { width: var(--task-card-control-size); height: var(--task-card-control-size); border-radius: 0.375rem; }
+.task-card-control { width: var(--task-card-control-size); height: var(--task-card-control-size); }
 .task-card-corner,
 .task-card-pin {
   position: absolute;
