@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import RunAlerts from './RunAlerts'
-import { ArrowUpRight, Check, ChevronDown, CircleHelp, Moon, Settings2, Sun, X } from 'lucide-react'
+import { ArrowUpRight, Check, ChevronDown, CircleHelp, Github, Moon, Settings2, Star, Sun, X } from 'lucide-react'
 import clsx from 'clsx'
 import { setLanguage, useTranslation, type Language } from '@/i18n'
 import { useOnboardingStore } from '@/components/onboarding/store'
@@ -72,18 +72,34 @@ export default function PreferencesDialog() {
         </header>
 
         <div className="min-h-0 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
-          <section className="mb-5 border-b border-border-subtle pb-5">
+          <section className="mb-5 flex flex-col gap-3 border-b border-border-subtle pb-5 sm:flex-row">
             <button
               type="button"
               onClick={() => {
                 close()
                 window.requestAnimationFrame(() => useOnboardingStore.getState().open())
               }}
-              className="touch-target inline-flex min-h-11 items-center gap-2 rounded-md border border-border-subtle px-3 py-2 text-sm font-medium text-txt-secondary hover:bg-surface-overlay"
+              className="touch-target inline-flex min-h-11 items-center justify-center gap-2 border border-border-subtle px-3 py-2 text-sm font-medium text-txt-secondary hover:bg-surface-overlay"
             >
               <CircleHelp aria-hidden="true" className="h-4 w-4" />
               {t('Beginner guide')}
             </button>
+            <a
+              href="https://github.com/LthreeC/pyruns"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex flex-1 items-center gap-3 border border-accent/30 bg-accent/5 px-3 py-2.5 transition-colors hover:border-accent/60 hover:bg-accent/10 dark:bg-accent/10 dark:hover:bg-accent/20"
+            >
+              <Github aria-hidden="true" className="h-6 w-6 flex-none" />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1 text-sm font-semibold">
+                  {t('Pyruns on GitHub')}
+                  <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5 text-accent-ink" />
+                </span>
+                <span className="block text-xs text-txt-secondary">{t('Enjoying Pyruns? Give us a star!')}</span>
+              </span>
+              <Star aria-hidden="true" className="h-5 w-5 flex-none fill-amber-300 text-amber-600 dark:text-amber-300" />
+            </a>
           </section>
           <section className="mb-5 border-b border-border-subtle pb-5">
             <label className="flex min-h-11 items-center justify-between gap-3 text-sm">
@@ -157,15 +173,6 @@ export default function PreferencesDialog() {
               }} className="touch-target min-h-11 rounded-lg px-3 py-2 text-xs font-medium text-txt-secondary transition-colors hover:bg-surface-overlay sm:min-h-9">{t('Reset search settings')}</button>
             </div>
           </section>
-          <a
-            href="https://github.com/LthreeC/pyruns"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="touch-target mt-3 inline-flex min-h-11 items-center gap-1.5 rounded text-xs text-txt-secondary underline-offset-4 hover:text-txt-primary hover:underline focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-9"
-          >
-            {t('GitHub repository')}
-            <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
-          </a>
         </div>
 
         <footer className="flex flex-none items-center justify-between gap-3 border-t border-border-subtle bg-surface-base/60 px-5 py-3 sm:px-6">
