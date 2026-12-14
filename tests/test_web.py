@@ -2195,6 +2195,33 @@ def test_main_explicit_browser_overrides_tmux_default(monkeypatch):
     assert captured["browser_url"] == "http://127.0.0.1:8099/?token=test-token"
 
 
+def test_results_refresh_sees_external_runs_during_ui_cooldown(tmp_path):
+    workspace = _make_workspace(tmp_path, "main")
+    _add_task(workspace, "first", status="completed")
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    client = TestClient(create_app(runtime))
+    assert client.get("/api/results").json()["total"] == 1
+    _add_task(workspace, "second", status="completed")
+    update_task_info(str(workspace / TASKS_DIR / "second"), lambda info: info.update(
+        run_index=1, records=[{"score": 0.91}], run_statuses=["completed"],
+    ))
+    # Simulate a fast CLI job finishing before the shared polling cache expires.
+    manager = runtime.task_manager
+    manager._last_ui_refresh_time = time.monotonic() + 60
+    manager._last_payload_refresh_time = None
+    with patch.object(manager, "refresh_from_disk", wraps=manager.refresh_from_disk) as scan:
+        assert client.get("/api/results?brief=true").json()["total"] == 1
+        scan.assert_not_called()
+        assert client.get("/api/results?limit=1").json()["total"] == 2
+        page = client.get("/api/results?offset=1&limit=1").json()
+        assert [(row["task"], row["record"]) for row in page["items"]] == [("second", {"score": 0.91})]
+        scan.assert_called_once()
+        assert scan.call_args.kwargs["check_payload"] is False
+        assert manager._last_payload_refresh_time is None
+    runtime.list_tasks(summary=True)
+    assert manager._last_payload_refresh_time is not None
+
+
 def test_result_pages_fetch_run_fields_without_tracks_and_csv_streams_raw_data(tmp_path, monkeypatch):
     import csv
     from pyruns.utils import track_store

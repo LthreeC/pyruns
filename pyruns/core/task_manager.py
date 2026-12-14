@@ -1921,6 +1921,7 @@ class TaskManager:
         min_interval: float = 4.0,
         payload_interval: float = 4.0,
         force: bool = False,
+        check_payload: bool = True,
         background: bool = False,
         wait_timeout: float | None = None,
     ) -> bool | None:
@@ -1945,8 +1946,11 @@ class TaskManager:
                 state_due = force or self._last_ui_refresh_time is None or (
                     now - self._last_ui_refresh_time >= min_interval
                 )
-                payload_due = force or self._last_payload_refresh_time is None or (
-                    now - self._last_payload_refresh_time >= payload_interval
+                # A results refresh needs fresh run metadata, not a rehash of
+                # every unchanged script. Leave the normal payload deadline intact.
+                payload_due = check_payload and (
+                    force or self._last_payload_refresh_time is None
+                    or now - self._last_payload_refresh_time >= payload_interval
                 )
                 active_due = background and (
                     force or self._last_active_refresh_time is None

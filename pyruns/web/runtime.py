@@ -1379,7 +1379,9 @@ class PyrunsRuntime:
         if manager is not None:
             manager.invalidate_ui_snapshot(task_names)
 
-    def ensure_tasks_loaded(self, *, full_refresh: bool = False, force_refresh: bool = False) -> TaskManager:
+    def ensure_tasks_loaded(
+        self, *, full_refresh: bool = False, force_refresh: bool = False, check_payload: bool = True,
+    ) -> TaskManager:
         """Load task metadata on demand for faster startup."""
         bound = self._operation_manager()
         with self._workspace_lock:
@@ -1390,7 +1392,9 @@ class PyrunsRuntime:
         manager = self.task_manager
         if not loaded or full_refresh or force_refresh:
             try:
-                manager.refresh_ui_snapshot(force=force_refresh or not loaded, wait_timeout=WORKSPACE_IO_JOIN_SECONDS)
+                manager.refresh_ui_snapshot(
+                    force=force_refresh or not loaded, check_payload=check_payload, wait_timeout=WORKSPACE_IO_JOIN_SECONDS,
+                )
             except TimeoutError as exc:
                 raise WorkspaceBusyError(str(exc)) from exc
         with self._workspace_lock:
@@ -1748,7 +1752,11 @@ class PyrunsRuntime:
         """Page by task so a refresh never splits a task's history across pages."""
         from pyruns.utils.metric_values import checkpoint_rows
 
-        manager = self.ensure_tasks_loaded(full_refresh=offset == 0)
+        # Opening or refreshing Results must see CLI runs that finished inside
+        # the polling cooldown. Alerts and subsequent pages share the snapshot.
+        manager = self.ensure_tasks_loaded(
+            full_refresh=offset == 0, force_refresh=offset == 0 and not brief, check_payload=False,
+        )
         tasks, total = manager.result_page(offset, limit, sources=sources, brief=brief)
         rows = []
         for task in tasks:
