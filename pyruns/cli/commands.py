@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 import psutil
 import yaml
@@ -78,7 +78,7 @@ from pyruns.utils.info_io import (
     validate_tasks_root,
     validate_workspace_directory,
 )
-from pyruns.utils.log_io import log_file_identity, safe_read_log
+from pyruns.utils.log_io import LogFileState, read_log_block, stat_log_file
 from pyruns.utils.log_utils import configure_project_root_logger
 from pyruns.utils.parse_utils import resolve_config_path
 from pyruns.utils.process_utils import (
@@ -386,11 +386,8 @@ def _resolve_exact_tasks(manager: TaskManager, names: list[str]) -> list[dict[st
     if missing:
         message = "task not found: " + ", ".join(missing)
         if len(missing) == 1:
-            available_names = [
-                str(task.get("name", "") or "")
-                for task in _refresh_tasks(manager)
-                if str(task.get("name", "") or "")
-            ]
+            # A spelling suggestion only needs names, not every task's YAML.
+            _, available_names = manager._scan_task_dir_names()
             suggestion = _closest_name(missing[0], available_names)
             if suggestion:
                 message += f"\nDid you mean '{suggestion}'?"
@@ -540,18 +537,15 @@ def _resolve_log_reference(
     """Resolve a log path together with the run identity it actually represents."""
 
     task_dir = str(task.get("dir", "") or "")
-    current_info = info if info is not None else (load_task_metadata(task_dir) or task)
-    status = str(
-        current_info.get("status", task.get("status", "")) or ""
-    ).lower()
-    selected_run = run_index or _latest_run_index(task, current_info)
-    if selected_run <= 0:
-        selected_run = 1
-    filename = (
-        QUEUE_LOG_FILENAME
-        if run_index is None and status == "queued"
-        else f"run{selected_run}.log"
-    )
+    if run_index is None:
+        current_info = info if info is not None else (load_task_metadata(task_dir) or task)
+        status = str(current_info.get("status", task.get("status", "")) or "").lower()
+        selected_run = max(1, _latest_run_index(task, current_info))
+        filename = QUEUE_LOG_FILENAME if status == "queued" else f"run{selected_run}.log"
+    else:
+        # A bound run cannot change paths when the task is queued again.
+        selected_run = max(1, run_index)
+        filename = f"run{selected_run}.log"
     try:
         run_path = validate_task_log_path(task_dir, filename)
     except ValueError as exc:
@@ -1085,36 +1079,31 @@ class _QueueProgressOutput:
             self._rows = []
 
 
-def _log_tail_offset(path: str, lines: int) -> int:
-    """Find a line-aligned starting offset using bounded reverse reads."""
-    try:
-        with open(path, "rb", opener=regular_file_opener) as handle:
-            position = os.fstat(handle.fileno()).st_size
-            if lines == 0:
-                return position
-            needed = lines
-            first = True
-            while position:
-                read_size = min(position, 65536)
-                position -= read_size
-                handle.seek(position)
-                chunk = handle.read(read_size)
-                if len(chunk) != read_size:
-                    # The log was truncated after the size snapshot; restart safely.
-                    return 0
-                if first:
-                    needed += int(chunk.endswith(b"\n"))
-                    first = False
-                breaks = chunk.count(b"\n")
-                if breaks >= needed:
-                    end = len(chunk)
-                    for _ in range(needed):
-                        end = chunk.rfind(b"\n", 0, end)
-                    return position + end + 1
-                needed -= breaks
-        return 0
-    except (OSError, ValueError) as exc:
-        raise CliError(f"cannot read log tail: {exc}") from exc
+def _log_tail_offset(handle: BinaryIO, position: int, lines: int) -> int:
+    """Find a line-aligned starting offset in the same snapshot that will be printed."""
+    if lines == 0:
+        return position
+    needed = lines
+    first = True
+    while position:
+        read_size = min(position, 65536)
+        position -= read_size
+        handle.seek(position)
+        chunk = handle.read(read_size)
+        if len(chunk) != read_size:
+            # The log was truncated after the size snapshot; restart safely.
+            return 0
+        if first:
+            needed += int(chunk.endswith(b"\n"))
+            first = False
+        breaks = chunk.count(b"\n")
+        if breaks >= needed:
+            end = len(chunk)
+            for _ in range(needed):
+                end = chunk.rfind(b"\n", 0, end)
+            return position + end + 1
+        needed -= breaks
+    return 0
 
 
 def _print_log_chunk(content: str, progress: _QueueProgressOutput | None) -> None:
@@ -1129,27 +1118,59 @@ def _print_log_chunk(content: str, progress: _QueueProgressOutput | None) -> Non
     sys.stdout.flush()
 
 
-def _write_available_log(path: str, offset: int, progress: _QueueProgressOutput | None = None) -> int:
+@dataclass
+class _LogCursor:
+    """Apply --tail once. Only the descriptor we actually read can advance the cursor."""
+    tail: int | None = None
+    path: str = ""
+    state: LogFileState = LogFileState()
+
+    def chunks(self, path: str, offset: int, strict: bool) -> Iterator[tuple[str, int]]:
+        tail, self.tail = self.tail, None
+        same_path = self.path == path
+        if same_path and offset == self.state.size and stat_log_file(path) == self.state:
+            return
+        try:
+            with open(path, "rb", opener=regular_file_opener) as handle:
+                state = LogFileState.from_stat(os.fstat(handle.fileno()))
+                if tail is not None:
+                    offset = _log_tail_offset(handle, state.size, tail)
+                elif offset > state.size or (same_path and (
+                    state.identity != self.state.identity or state.invalidates(self.state.revision)
+                )):
+                    offset = 0
+                self.path, self.state = path, state
+                yield "", offset
+                # A busy writer cannot move this poll's end beyond the snapshot.
+                while offset < state.size:
+                    content, end = read_log_block(handle, offset, state.size, 65536, prefer_lines=False)
+                    if end == offset:
+                        break
+                    offset = end
+                    yield content, offset
+        except (OSError, ValueError) as exc:
+            # A live log may not exist yet or be temporarily unreadable.
+            if strict:
+                raise CliError(f"cannot read log: {exc}") from exc
+
+
+def _write_available_log(
+    path: str, offset: int, progress: _QueueProgressOutput | None = None, *,
+    strict: bool = False, cursor: _LogCursor | None = None,
+) -> int:
     pending_cr = ""
-    while True:
-        content, next_offset = safe_read_log(path, offset, max_bytes=65536)
-        if next_offset < offset:
-            offset = 0
-            pending_cr = ""
-            continue
-        if next_offset == offset:
-            if pending_cr:
-                _print_log_chunk(pending_cr, progress)
-            return offset
+    for content, next_offset in (cursor or _LogCursor()).chunks(path, offset, strict):
+        offset = next_offset
         if not content:
-            offset = next_offset
             continue
         content = pending_cr + content
         pending_cr = "\r" if content.endswith("\r") else ""
         if pending_cr:
             content = content[:-1]
         _print_log_chunk(content.replace("\r\n", "\n"), progress)
-        offset = next_offset
+    if pending_cr:
+        _print_log_chunk(pending_cr, progress)
+    return offset
 
 
 def _follow_task(
@@ -1161,24 +1182,13 @@ def _follow_task(
     manager: TaskManager | None = None,
 ) -> dict[str, Any]:
     progress = _QueueProgressOutput() if sys.stdout.isatty() else None
-    first_read = True
-    previous_path = ""
-    previous_identity = ""
+    cursor = _LogCursor(tail)
 
     def write_log(path: str, position: int) -> int:
-        nonlocal first_read, previous_path, previous_identity
-        current_identity = log_file_identity(path)
-        if path == previous_path and current_identity and previous_identity != current_identity:
-            position = 0
-        if first_read and tail is not None:
-            position = _log_tail_offset(path, tail)
-        first_read = False
-        previous_path, previous_identity = path, current_identity
-        if progress is not None:
-            if os.path.basename(path) == QUEUE_LOG_FILENAME:
-                return _write_available_log(path, position, progress)
+        queue = os.path.basename(path) == QUEUE_LOG_FILENAME
+        if progress is not None and not queue:
             progress.finish()
-        return _write_available_log(path, position)
+        return _write_available_log(path, position, progress if queue else None, cursor=cursor)
 
     try:
         return _follow_task_logs(task, identity, initial_queue_offset, write_log, manager)
@@ -1203,20 +1213,25 @@ def _follow_task_logs(
         previous_path = current_path
         previous_offset = offset
         latest_record = read_record(task, identity)
+        waiting_for_run = ""
         if latest_record["status"] != "queued":
             reference = _resolve_log_reference(
                 task,
                 run_index=identity.run_index,
             )
             next_path = reference.path
-            if not os.path.isfile(next_path):
+            if current_path != next_path and identity.started_queued and not os.path.isfile(next_path):
+                waiting_for_run = next_path
                 if current_path:
                     next_path = current_path
-                elif identity.started_queued and latest_record["status"] in _FINAL_STATUSES:
-                    next_path = latest_record.get("latest_log") or next_path
+                elif latest_record["status"] in _FINAL_STATUSES:
+                    # A cancelled rerun can still advertise the previous run's log.
+                    fallback = latest_record.get("latest_log") or ""
+                    if os.path.basename(fallback) in {QUEUE_LOG_FILENAME, ERROR_LOG_FILENAME}:
+                        next_path = fallback
             next_offset = 0
         else:
-            next_path = _resolve_log_reference(task).path
+            next_path = _resolve_log_reference(task, info=latest_record).path
             next_offset = initial_queue_offset
         if next_path != current_path:
             current_path = next_path
@@ -1226,6 +1241,9 @@ def _follow_task_logs(
             stable_reads = 0
             deadline = time.monotonic() + 0.5
             while stable_reads < 3 and time.monotonic() < deadline:
+                # The terminal status can be visible before the run log on a shared volume.
+                if waiting_for_run and current_path != waiting_for_run and os.path.isfile(waiting_for_run):
+                    current_path, offset, stable_reads = waiting_for_run, 0, 0
                 next_offset = write_log(current_path, offset)
                 if next_offset == offset:
                     stable_reads += 1
@@ -2110,13 +2128,48 @@ def cmd_show(context: Any, args: Any, manager: TaskManager) -> int:
 
 
 def cmd_diff(context: Any, args: Any, manager: TaskManager) -> int:
-    inputs = []
+    from pyruns.utils.metric_values import comparison_metric_rows
+
+    metadata: dict[str, dict[str, Any]] = {}
+    runs = []
     for reference in (args.left, args.right):
-        task, run_index = _resolve_task_run_reference(manager, reference)
+        name, run_index = _parse_task_run_reference(reference)
         if run_index is None:
             raise CliUsageError("diff requires two TASK@RUN references")
-        _validate_selected_run(task, run_index, load_task_metadata(task["dir"], raise_error=True))
-        inputs.append(load_run_input(task["dir"], run_index))
+        if error := validate_task_name(name):
+            raise CliUsageError(error)
+        directory = manager.task_directory(name)
+        if name not in metadata:
+            try:
+                metadata[name] = load_task_metadata(directory, raise_error=True)
+            except FileNotFoundError as exc:
+                raise CliError(f"task not found: {name}") from exc
+        info = metadata[name]
+        _validate_selected_run({"name": name}, run_index, info)
+        runs.append((directory, run_index, info))
+    if args.results:
+        def record(index: int, info: dict[str, Any]) -> Any:
+            values = info.get("records") or []
+            return values[index - 1] if index <= len(values) else None
+
+        left, right = (record(index, info) for _, index, info in runs)
+        rows = comparison_metric_rows(left, right)
+        if context.json_output:
+            _json_dump({
+                "schema_version": 1, "left": args.left, "right": args.right, "available": bool(rows),
+                "metric_rows": rows, "changed_fields": [row["key"] for row in rows if row["changed"]],
+            })
+        elif not rows:
+            print("Neither run has results. Record parameters and scores with pyr.record(lr=lr, score=score).")
+        else:
+            print(f"{args.left} -> {args.right}  (delta = right - left)")
+            for row in rows:
+                delta = f"  (delta {row['delta']})" if row["changed"] and row["delta"] is not None else ""
+                print(f"{row['key']}: {row['left']} -> {row['right']}{delta}" if row["changed"]
+                      else f"{row['key']}: {row['left']}")
+        return 0 if rows else 1
+
+    inputs = [load_run_input(directory, index) for directory, index, _ in runs]
     result = compare_run_inputs(inputs[0], inputs[1], left_label=args.left, right_label=args.right)
     if context.json_output:
         _json_dump(result)
@@ -2125,7 +2178,7 @@ def cmd_diff(context: Any, args: Any, manager: TaskManager) -> int:
             side["reference"] for side in (result["left"], result["right"]) if not side["available"]
         ))
         print("Diff requires two input snapshots. New shell runs share a task script. "
-              "Use 'show TASK@RUN --json' to inspect recorded results.")
+              "Add --results to compare recorded parameters and scores.")
     elif result["equal"]:
         print("Run inputs are identical.")
     else:
@@ -2158,12 +2211,15 @@ def cmd_log(context: Any, args: Any, manager: TaskManager) -> int:
         log_info = load_task_metadata(task["dir"], raise_error=True)
         _validate_selected_run(task, selected_run, log_info)
     identity: _TaskRunIdentity | None = None
+    waiting_for_log = False
     if args.follow:
         identity = _capture_task_run_identity(task)
-        if _bound_task_record(task, identity)["status"] == "pending":
+        status = _bound_task_record(task, identity)["status"]
+        if status == "pending":
             raise CliError(f"cannot follow pending task: {task['name']}")
+        waiting_for_log = status in _ACTIVE_STATUSES
     reference = _resolve_log_reference(task, run_index=selected_run, info=log_info)
-    if not os.path.isfile(reference.path):
+    if not waiting_for_log and not os.path.isfile(reference.path):
         raise CliError(f"log does not exist: {_normalized_path(reference.path)}")
     if args.path:
         payload = {
@@ -2179,8 +2235,7 @@ def cmd_log(context: Any, args: Any, manager: TaskManager) -> int:
         return 0
 
     if not args.follow:
-        offset = _log_tail_offset(reference.path, args.tail) if args.tail is not None else 0
-        _write_available_log(reference.path, offset)
+        _write_available_log(reference.path, 0, strict=True, cursor=_LogCursor(args.tail))
         return 0
 
     assert identity is not None
@@ -2968,7 +3023,10 @@ def dispatch(context: Any, args: Any) -> int:
     if handler == "run" and args.dry_run:
         return cmd_run_dry_run(context, args, workspace)
 
-    lazy_scan = None if handler in {"run", "stop"} else False
+    # Exact reads load just their named tasks. List operations perform their own
+    # scan in _refresh_tasks, so an eager scan here would read everything twice.
+    read_only = handler in {"ls", "status", "show", "log", "diff", "wait", "stop", "export"}
+    lazy_scan = None if read_only or handler == "run" else False
     with _task_manager(
         workspace,
         lazy_scan=lazy_scan,
@@ -2976,7 +3034,7 @@ def dispatch(context: Any, args: Any) -> int:
         # performs the ownership check and reconciles an expired local runner so
         # it can return the expected cancellation result.
         reconcile_unowned_running=handler != "stop",
-        read_only_refresh=handler in {"ls", "status", "show", "log", "diff", "wait", "stop", "export"},
+        read_only_refresh=read_only,
     ) as manager:
         if handler == "add":
             return cmd_add(context, args, manager, workspace)

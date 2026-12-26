@@ -372,10 +372,13 @@ def validate_task_directory(task_dir: str, *, _resolved_paths: dict[str, str | N
 
     absolute = _workspace_abspath(task_dir)
     validate_tasks_root(os.path.dirname(absolute))
-    exists = os.path.lexists(absolute)
-    if exists and not _path_is_within(absolute, os.path.dirname(absolute), _resolved_paths=_resolved_paths):
+    try:
+        info = os.lstat(absolute)
+    except FileNotFoundError:
+        return
+    if not _path_is_within(absolute, os.path.dirname(absolute), _resolved_paths=_resolved_paths):
         raise ValueError(f"Task directory resolves outside the tasks directory: {task_dir}")
-    if exists and _path_is_link_or_reparse(absolute):
+    if _stat_is_link_or_reparse(info):
         raise ValueError(
             f"Task directory must not be a symlink, junction, or reparse point: {task_dir}"
         )

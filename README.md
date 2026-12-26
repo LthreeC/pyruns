@@ -139,6 +139,7 @@ pyr exec -n check -c "python -V"  # -c 后是完整命令字符串
 | `ls` | 稳定过滤和排序任务 |
 | `status` | 查看 workspace 状态汇总 |
 | `show` | 查看任务元数据和路径 |
+| `diff` | 比较两轮输入快照，或用 `--results` 比较记录的参数和成绩 |
 | `log` | 打印、跟随或定位日志 |
 | `wait` | 等待已提交任务，返回其最终结果 |
 | `stop` | 向拥有任务的 runner 请求停止；正常停止记为 `cancelled`，失联任务可记为 `failed` |
@@ -146,7 +147,8 @@ pyr exec -n check -c "python -V"  # -c 后是完整命令字符串
 | `mv` / `pin` | 管理任务名称与置顶状态 |
 | `export` | 导出 CSV 或 JSON 记录 |
 | `config` | 查看或修改项目设置 |
-| `metrics` | 输出一次 CPU、内存和 GPU 快照 |
+| `metrics` | 查看系统资源，或用 `--record` 手动开始记录 |
+| `doctor` | 检查依赖、Shell、搜索工具和可选 GPU 支持 |
 | `ui` / `dev` | 显式启动 Web UI |
 | `help` | 查看总帮助或子命令帮助 |
 
@@ -399,7 +401,9 @@ pyruns.record("训练完成，最终损失", loss, final_loss=loss, seed=cfg.tra
 
 在 **日志监控 → 图表** 中按需加载 `track()` 曲线。悬停查看步数和指标值，开启平滑后可对照同一步的原值和平滑值。图表设置支持叠加训练和验证指标、切换对数轴或直方图。拖动分隔线调整布局，点击图例显隐曲线，框选放大后可导出 PNG。
 
-**比较运行** 默认按 `loss` 等指标键叠加曲线，`title` 只设置图名。不同脚本使用不同键时，在 **图表设置 → 对比指标** 中手选对应曲线。还可查看不同 seed 在共同训练步的均值与标准差。每次运行用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，在 **参数与结果** 中查看表格、筛选差异。共有数值字段足够且有变化时，还可切换到散点图或平行坐标图并导出 SVG。参见 [图表指南](docs/ui-guide.md#实时图表) 和 [CPU 示例](examples/README.md#8_live_metrics)，或运行 `pyr help track`。
+**比较运行** 默认按 `loss` 等指标键叠加曲线，`title` 只设置图名。不同脚本使用不同键时，在 **图表设置 → 对比指标** 中手选对应曲线。可以联动查看同一步的多个指标，或比较不同 seed 在共同训练步的均值与标准差。
+
+用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，在 **任务管理 → 运行结果** 按列筛选，按 Enter 固定条件，导出筛选后的 CSV。勾选 2～6 轮打开 **参数与结果**，切换基准、只看差异或绘制散点图和平行坐标图。参见 [图表指南](docs/ui-guide.md#实时图表) 和 [CPU 示例](examples/README.md#8_live_metrics)，或运行 `pyr help track`。
 
 在 [examples/8_live_metrics](examples/8_live_metrics/README.md) 目录运行 `python run_examples.py`，再用 `pyr ui shell` 查看 5 个 CPU 示例任务，试用多轮笔记、异名指标对比和两万点长曲线。
 
@@ -431,6 +435,7 @@ pyr -w train show baseline
 pyr -w train show baseline@2
 pyr -w train show baseline --run 2
 pyr -w train diff baseline@1 baseline@2
+pyr -w shell diff baseline@1 candidate@1 --results
 pyr -w train log baseline -f
 pyr -w train log baseline --tail 100 -f
 pyr -w train log baseline@2
@@ -445,7 +450,9 @@ pyr -w train restore baseline-lr1e3
 
 `ls` 会用 `PIN` 标记置顶任务并始终将其排在普通任务之前；`--reverse` 只反转两组各自内部的顺序。JSON 列表和 `show` 都包含明确的 `pinned` 字段。
 
-`log --tail N` 只看最后 N 行，可配合 `-f` 继续跟随；`--tail 0 -f` 仅输出新增内容。省略 `--tail` 则打印完整日志。
+`diff` 默认对比保存的输入。`diff --results` 直接对比两轮的 `pyr.record` 命名字段，差值为右侧减左侧。Shell 任务也可用。加 `--json` 可读取 `metric_rows` 和 `changed_fields`。
+
+`log --tail N` 只看最后 N 行，可配合 `-f` 继续跟随。`--tail 0 -f` 仅输出新增内容。省略 `--tail` 则打印完整日志。
 
 `rm` 会立即执行，不询问确认，但它只是可恢复的软删除。
 

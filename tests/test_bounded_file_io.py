@@ -16,6 +16,20 @@ from pyruns.utils import file_boundary
 from pyruns.utils.file_io import read_bounded_bytes
 
 
+def test_atomic_create_keeps_one_complete_winner(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    if os.name == "nt":
+        monkeypatch.setattr(os, "link", lambda *args: pytest.fail("Windows must not require hard links"))
+    target = str(tmp_path / "new document.yaml")
+    payloads = [bytes([i]) * (64 * 1024 + i) for i in range(16)]
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        created = list(workers.map(lambda data: file_io.atomic_create_bytes(target, data), payloads))
+    assert sum(created) == 1
+    assert Path(target).read_bytes() == payloads[created.index(True)]
+    assert not list(tmp_path.glob(".pyruns-write-*.tmp"))
+
+
 @pytest.mark.parametrize("path_query", [True, pytest.param(False, marks=pytest.mark.skipif(os.name == "nt", reason="POSIX fallback"))])
 def test_open_file_validation_checks_the_descriptor_without_reading(tmp_path, monkeypatch, path_query):
     root = tmp_path / "task"

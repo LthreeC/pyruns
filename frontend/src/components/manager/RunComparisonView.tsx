@@ -4,14 +4,9 @@ import * as api from '@/api'
 import { useWorkspaceStore } from '@/store'
 import type { RunComparison, RunSummary } from '@/types'
 import { errorMessage } from '@/utils/errors'
-import { comparisonValue, metricRows, runDuration } from '@/utils/runComparison'
+import { comparisonValue, metricRows, runDuration, signedDelta } from '@/utils/runComparison'
 import ActionButton from '@/components/shared/ActionButton'
 import CopyButton from '@/components/shared/CopyButton'
-
-function signedDelta(value: string | number): string {
-  const text = typeof value === 'string' ? value : String(Number(value.toPrecision(8)))
-  return text.startsWith('-') || text === '0' ? text : `+${text}`
-}
 
 function ComparisonTable({ comparison, rows }: {
   comparison: RunComparison

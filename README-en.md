@@ -141,6 +141,7 @@ Commands:
 | `ls` | filter and sort tasks deterministically |
 | `status` | summarize one workspace |
 | `show` | show task metadata and paths |
+| `diff` | compare saved inputs or use `--results` to compare recorded fields |
 | `log` | print, follow, or locate logs |
 | `wait` | wait for already active tasks |
 | `stop` | ask the owning runner to stop tasks; normal stops become `cancelled`, while stale tasks may become `failed` |
@@ -148,7 +149,8 @@ Commands:
 | `mv` / `pin` | manage task names and pinned state |
 | `export` | export CSV or JSON records |
 | `config` | inspect and update project settings |
-| `metrics` | print one CPU, memory, and GPU snapshot |
+| `metrics` | inspect system resources or start collecting samples with `--record` |
+| `doctor` | check dependencies, shell, search tools and optional GPU support |
 | `ui` / `dev` | start the Web UI explicitly |
 | `help` | show top-level or command help |
 
@@ -350,7 +352,9 @@ pyruns.record("Training finished. Final loss:", loss, final_loss=loss, seed=cfg.
 
 Open **Monitor → Charts** to load `track()` data on demand. Hover to see the step and metric value together. With smoothing enabled, the tooltip shows raw and smoothed values at the same step. Overlay training and validation curves, use log scales, or switch to a histogram. Drag dividers to resize the layout, click a legend entry to hide a curve, and drag to zoom. Save the current view as a PNG.
 
-**Compare runs** matches metric keys across tasks and past runs. The optional `title` sets the default chart name. For different keys, choose the corresponding curve in **Chart settings → Compare metrics**. You can plot the mean and standard deviation across seeds at shared steps. Record parameters and results with `pyruns.record(lr=lr, score=score)` in each run. Open **Parameters & results** to compare fields in a table. If the runs share at least two numeric fields and at least one varies, switch the table to a scatter plot or parallel coordinates and export an SVG. Try the [CPU example](examples/README.md#8_live_metrics) or run `pyr help track`.
+**Compare runs** matches metric keys across tasks and past runs. The optional `title` sets the default chart name. For different keys, choose the corresponding curve in **Chart settings → Compare metrics**. Inspect several charts at the same step or plot the mean and standard deviation across seeds at shared steps.
+
+Record parameters and scores with `pyruns.record(lr=lr, score=score)`. Open **Task Manager → Results**, press Enter to keep each filter and download the matching rows as CSV. Select 2–6 runs and open **Parameters & results** to change the baseline or show only differences. If the runs share at least two numeric fields and at least one varies, switch to a scatter plot or parallel coordinates and export an SVG. Try the [CPU example](examples/README.md#8_live_metrics) or run `pyr help track`.
 
 Run `python run_examples.py` in [examples/8_live_metrics](examples/README.md#8_live_metrics), then open `pyr ui shell`. The five CPU tasks demonstrate multi-run notes, comparisons across metric names and a 20,000-point curve.
 
@@ -381,7 +385,10 @@ pyr -w train status
 pyr -w train show baseline
 pyr -w train show baseline@2
 pyr -w train show baseline --run 2
+pyr -w train diff baseline@1 baseline@2
+pyr -w shell diff baseline@1 candidate@1 --results
 pyr -w train log baseline -f
+pyr -w train log baseline --tail 100 -f
 pyr -w train log baseline@2
 pyr -w train wait baseline --timeout 600
 pyr -w train stop baseline
@@ -393,6 +400,10 @@ pyr -w train restore baseline-lr1e3
 ```
 
 `ls` marks pinned tasks with `PIN` and keeps them ahead of normal tasks for every sort. `--reverse` changes order inside each group. JSON listings and `show` expose an explicit `pinned` field.
+
+`diff` compares saved inputs by default. Use `diff --results` for the named fields saved by `pyr.record`, including Shell runs. Numeric deltas are right minus left. Add `--json` to read `metric_rows` and `changed_fields`.
+
+`log --tail 100 -f` prints the last 100 lines and follows the captured run. Use `--tail 0 -f` for new output only. Ctrl+C ends the log viewer and leaves the task running.
 
 `rm` executes immediately without confirmation, but remains a recoverable soft delete.
 

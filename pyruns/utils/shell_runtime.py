@@ -131,11 +131,11 @@ def _resolve_candidate_path(candidate: str) -> str:
     normalized = str(candidate or "").strip()
     if not normalized:
         return ""
-    if os.path.isabs(normalized):
-        return normalized if os.path.exists(normalized) else ""
-    resolved = shutil.which(normalized)
+    resolved = normalized if os.path.isabs(normalized) else shutil.which(normalized)
     if resolved and os.path.exists(resolved):
-        return resolved
+        # A drive-less Windows path can work in the submitting terminal but
+        # point to a different drive once the detached runner switches cwd.
+        return os.path.abspath(resolved) if os.name == "nt" else resolved
     return ""
 
 

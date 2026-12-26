@@ -92,6 +92,7 @@ from pyruns.utils.settings import load_settings
 from pyruns.utils.env_utils import normalize_environment
 from pyruns.utils.events import event_sys
 from pyruns.utils.config_utils import to_container
+from pyruns.utils.search_query import SearchBudget, SearchQuery
 from pyruns.utils.sort_utils import TASK_SORT_MODES, sort_tasks_for_manager, task_sort_key, task_status_matches
 from pyruns.utils.task_files import (
     TaskPayloadSignature,
@@ -206,6 +207,7 @@ class TaskManager:
         self._tasks_by_name: Dict[str, Dict[str, Any]] = {}
         self._search_view_cache: dict[str, tuple[tuple, Mapping[str, Any]]] = {}
         self._task_page_cache: OrderedDict[tuple[str, str, frozenset[str] | None], list[Dict[str, Any]]] = OrderedDict()
+        self._result_order: tuple[list[dict], str] | None = None
         self._task_page_populations: OrderedDict[
             frozenset[str] | None, tuple[list[Dict[str, Any]], Dict[str, int]]
         ] = OrderedDict()
@@ -778,6 +780,7 @@ class TaskManager:
         summary: bool = False,
         compact: bool = False,
         sources: set[str] | None = None,
+        literal_name: tuple[SearchQuery, SearchBudget] | None = None,
     ) -> tuple[List[Dict[str, Any]], int, Dict[str, int]]:
         """Select a page under the lock, copying payloads only for its tasks."""
         safe_offset = max(0, int(offset))
@@ -788,28 +791,55 @@ class TaskManager:
                 sources=frozenset(sources) if sources is not None else None,
                 include_payload=not summary or search_field in {"config", "script"},
             )
-            total = len(ordered)
-            selected = (
-                ordered[safe_offset:safe_offset + safe_limit]
-                if safe_limit else ordered[safe_offset:]
-            )
+            matches: list[tuple[str, int]] = []
+            if literal_name:
+                # Only a literal substring on bounded names runs here. Reuse the
+                # list index and leave notes, configs and regexes out of the lock.
+                matcher, budget = literal_name
+                needle, = matcher.needles
+                total = 0
+                selected = []
+                for task in ordered:
+                    if matcher.cancelled is not None and matcher.cancelled.is_set():
+                        raise CancelledError()
+                    name = str(task.get("display_name") or task["name"])
+                    count = matcher.normalize(name).count(needle)
+                    if not count:
+                        continue
+                    count = budget.take(count)
+                    if total >= safe_offset and (not safe_limit or len(selected) < safe_limit):
+                        selected.append(task)
+                        matches.append((name, count))
+                    total += 1
+                    if budget.limit_hit:
+                        break
+            else:
+                total = len(ordered)
+                selected = (
+                    ordered[safe_offset:safe_offset + safe_limit]
+                    if safe_limit else ordered[safe_offset:]
+                )
             snapshots = [
                 self._snapshot_task_for_api(task, summary=summary, compact=compact)
                 for task in selected
             ]
-        return (
-            [
-                self.serialize_task(snapshot, summary=True, compact=compact)
-                if summary else self._finalize_full_task_snapshot(snapshot)
-                for snapshot in snapshots
-            ],
-            total,
-            status_counts,
-        )
+        items = [
+            self.serialize_task(snapshot, summary=True, compact=compact)
+            if summary else self._finalize_full_task_snapshot(snapshot)
+            for snapshot in snapshots
+        ]
+        if literal_name:
+            for item, (name, count) in zip(items, matches, strict=True):
+                result = build_task_search_result(
+                    {"name": name}, query, search_field="name", matcher=literal_name[0], max_count=count,
+                )
+                item["search_matches"] = result["matches"]
+                item["search_match_count"] = result["match_count"]
+        return items, total, status_counts
 
     def result_page(
         self, offset: int, limit: int, *, sources: set[str] | None, brief: bool,
-    ) -> tuple[list[dict], int]:
+    ) -> tuple[list[dict], int, str]:
         """Copy just the result fields. Never load config, logs, or track points."""
         fields = ("name", "status", "run_index", "metric_warnings", "_load_error")
         if not brief:
@@ -820,15 +850,21 @@ class TaskManager:
                 "name_asc", "All", sources=frozenset(sources) if sources is not None else None,
                 include_payload=False,
             )
+            # Offsets can silently shift after a pin or a same-size replacement.
+            # Compute once per ordered index. Routine status updates keep the same token.
+            if self._result_order is None or self._result_order[0] is not ordered:
+                stamp = hash(tuple((t["name"], t.get("task_identity")) for t in ordered))
+                self._result_order = ordered, str(stamp)
             # Manager updates replace these fields, never mutate nested record values.
             return [
                 {key: task[key] for key in fields if key in task}
                 for task in ordered[offset:offset + limit]
-            ], len(ordered)
+            ], len(ordered), self._result_order[1]
 
     def _invalidate_task_page_cache_locked(self) -> None:
         """Discard only derived list indexes; callers hold the registry lock."""
         self._task_page_cache.clear()
+        self._result_order = None
         self._task_page_populations.clear()
         self._task_page_source = self.tasks
         self._task_page_source_size = len(self.tasks)
@@ -1090,7 +1126,13 @@ class TaskManager:
             local = os.path.join(self._task_roots[-1], name)
             if os.path.isdir(local):
                 return local
-        return os.path.join(self.tasks_dir, name)
+        shared = os.path.join(self.tasks_dir, name)
+        if not self._disk_scan_complete and name.endswith(")") and not os.path.isdir(shared):
+            # Only a disambiguated label, e.g. "train (shared)", needs the
+            # directory index on a cold lookup. Never load other task payloads.
+            self._scan_task_dir_names()
+            return self._scanned_paths.get(name, shared)
+        return shared
 
     def _load_task_dirs(
         self,
@@ -2181,11 +2223,6 @@ class TaskManager:
             revision = before.get("_registry_revision", 0) if before else 0
 
         task = self._load_task_dir(task_name)
-        if task is None and self._include_other_devices and not self._disk_scan_complete and task_name.endswith(")"):
-            # A bookmarked disambiguated name needs the directory index on a cold server.
-            self._scan_task_dir_names()
-            if task_name in self._scanned_paths:
-                task = self._load_task_dir(task_name)
 
         with self._lock:
             existing = self._tasks_by_name.get(task_name)
@@ -6423,7 +6460,7 @@ class TaskManager:
     @staticmethod
     def _task_page_order_signature(task: Dict[str, Any]) -> tuple:
         return (
-            task.get("name"), task.get("status", "pending"), bool(task.get("pinned")),
+            task.get("name"), task.get("task_identity"), task.get("status", "pending"), bool(task.get("pinned")),
             task.get("task_order"), task_sort_key(task)[1],
         )
 

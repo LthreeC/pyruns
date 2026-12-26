@@ -1,12 +1,13 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import { ChartColumn, ChartLine, Check, Plus, X } from 'lucide-react'
 import { compareRuns, getTasks } from '@/api'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
+import CopyButton from '@/components/shared/CopyButton'
 import { useTranslation } from '@/i18n'
 import type { RunComparison, Task } from '@/types'
 import { errorMessage } from '@/utils/errors'
 import { useThemeStore } from '@/store'
-import { metricRows } from '@/utils/runComparison'
+import { metricRows, signedDelta } from '@/utils/runComparison'
 import RecordPlot from './RecordPlot'
 import { lineColor } from './trackPlot'
 import { metricNames } from './trackSeries'
@@ -18,11 +19,12 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
   const { t } = useTranslation()
   const [draft, set] = useState(card)
   const extra = draft.extra ?? []
-  const columns = runs[0].traces
+  const columns = (runs.find(r => r.traces.has(card.metric)) ?? runs[0]).traces
   const primary = columns.get(card.metric)
   const axes = [...columns].filter(([key, s]) => key !== card.metric && s.ordered && s.count === primary?.count)
   const grouping = runs.length > 1 && draft.mean
-  const comparisons = runs.slice(1)
+  const comparisons = runs[0].traces.has(card.metric) ? runs.slice(1) : runs
+  const overlays = metrics.filter(name => name !== card.metric && runs[0].traces.has(name))
   const needsChoice = comparisons.some(run => !run.traces.has(card.metric) || comparisonMetric(card, run) !== card.metric)
   return (
     <ConfirmDialog open title={t('Chart settings') + ' · ' + (card.title || primary?.title || card.metric)} confirmLabel={t('Apply')}
@@ -64,10 +66,10 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
             <input type="checkbox" checked={!!draft.mean} onChange={e => set({ ...draft, mean: e.target.checked })} />
             {t('Mean ± SD at shared steps')} · {runs.length} {t('runs')}
           </label>}
-          {!grouping && metrics.length > 1 && <fieldset>
+          {!grouping && overlays.length > 0 && <fieldset>
             <legend>{t('Overlay metrics')}</legend>
             <div className="track-checks">
-              {metrics.filter(name => name !== card.metric).map(name => {
+              {overlays.map(name => {
                 const on = extra.includes(name)
                 return <label className="track-check" key={name} title={name}>
                   <input type="checkbox" checked={on} disabled={!on && extra.length + runs.length >= MAX_LINES}
@@ -109,6 +111,48 @@ export function TrackOptions({ card, runs, metrics, close, apply }: {
   )
 }
 
+export function RunSummaryComparison({ refs }: { refs: RunRef[] }) {
+  const { t } = useTranslation()
+  const [baseline, setBaseline] = useState('')
+  const ordered = useMemo(() => {
+    const first = refs.find(r => runLabel(r) === baseline)
+    return first ? [first, ...refs.filter(r => r !== first)] : refs
+  }, [baseline, refs])
+  return <>
+    <label className="track-baseline">{t('Baseline')}
+      <select aria-label={t('Baseline')} value={runLabel(ordered[0])} onChange={e => setBaseline(e.target.value)}>
+        {refs.map(r => <option key={runLabel(r)} value={runLabel(r)}>{runLabel(r)}</option>)}
+      </select>
+    </label>
+    <Summary refs={ordered} key={JSON.stringify(ordered.map(runLabel))} />
+  </>
+}
+
+function resultCells(key: string, cells: string[]) {
+  if (key !== 'checkpoint' && !key.endsWith('/checkpoint')) return cells
+  const paths = cells.map(cell => {
+    if (!cell.startsWith('"')) return undefined
+    try {
+      const path: unknown = JSON.parse(cell)
+      return typeof path === 'string' && path ? path : undefined
+    } catch { return undefined }
+  })
+  const parts = paths.map(path => path?.split(/[\\/]/))
+  // Keep the first differing directory. Shortening every path to run1/best.pt
+  // makes distinct checkpoints look identical.
+  const first = parts.find(p => p !== undefined)
+  if (!first) return cells
+  let common = 0
+  while (common < first.length - 2 && parts.every(p => !p || (common < p.length - 2 && p[common] === first[common]))) common++
+  return cells.map((cell, i) => {
+    const path = paths[i]
+    return path ? <div className="flex min-w-0 items-center gap-2">
+      <span className="min-w-0 [overflow-wrap:anywhere]" title={path}>{parts[i]!.slice(common).join('/')}</span>
+      <CopyButton label="Copy path" size="xs" value={path} />
+    </div> : cell
+  })
+}
+
 const Summary = memo(function Summary({ refs }: { refs: RunRef[] }) {
   const { t } = useTranslation()
   const [view, setView] = useState('table')
@@ -124,9 +168,11 @@ const Summary = memo(function Summary({ refs }: { refs: RunRef[] }) {
       .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
     return () => controller.abort()
   }, [refs])
-  if (!data) return <p role="status">{error || t('Loading…')}</p>
+  if (error) return <p role="alert">{error}</p>
+  if (!data) return <p role="status">{t('Loading…')}</p>
   // Use the server's exact text. JSON.parse can silently round integer seeds.
   const rows = data.map(item => item.metric_rows ?? metricRows(item.left.record ?? {}, item.right.record ?? {}))
+  const deltas = rows.map(list => new Map(list.map(r => [r.key, r.delta])))
   const records = [new Map(rows[0].map(r => [r.key, r.left])), ...rows.map(list => new Map(list.map(r => [r.key, r.right])))]
   const keys = [...new Set(records.flatMap(r => [...r.keys()]))].sort()
   const fields = keys.map(key => ({
@@ -153,8 +199,14 @@ const Summary = memo(function Summary({ refs }: { refs: RunRef[] }) {
       <div className="track-results">
         {shown.length ? <table>
           <thead><tr><th scope="col">{t('Field')}</th>{refs.map(r => <th key={runLabel(r)} scope="col">{runLabel(r)}</th>)}</tr></thead>
-          <tbody>{shown.map(({ key, cells }) => <tr key={key}><th scope="row">{key}</th>{cells.map((cell, i) =>
-            <td className={cell !== cells[0] ? 'changed' : ''} key={i}>{cell}</td>)}</tr>)}</tbody>
+          <tbody>{shown.map(({ key, cells }) => <tr key={key}><th scope="row">{key}</th>{resultCells(key, cells).map((cell, i) => {
+            const delta = deltas[i - 1]?.get(key)
+            const changed = cells[i] !== cells[0]
+            return <td className={changed ? 'changed' : ''} key={i}>{cell}
+              {changed && delta != null && <small title={t('Δ = selected run − baseline. Metric direction depends on the experiment.')}>
+                Δ {signedDelta(delta)}</small>}
+            </td>
+          })}</tr>)}</tbody>
         </table> : <p>{t('No recorded fields.')}</p>}
         {data.some(item => item.input_diff.available) && data.map(({ input_diff: diff, right }) => {
             if (!diff.available || diff.equal) return <p key={right.reference}>
@@ -209,7 +261,7 @@ export function CompareTracks({ runs, limit, close, apply }: {
           {t('Parameters & results')}
         </button>
       </div>
-      {summary ? <Summary refs={selected} /> : <>
+      {summary ? <RunSummaryComparison refs={selected} /> : <>
         <div className="track-selected">
           {selected.map((item, i) => <div key={runLabel(item)} title={runLabel(item)}>
             <i style={{ background: lineColor(i, dark) }} />

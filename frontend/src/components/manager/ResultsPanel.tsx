@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowDown, ArrowLeft, ArrowUp, ChartLine, ChevronRight, Columns3, FolderTree, RefreshCw, Search, TriangleAlert, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowUp, ChartLine, ChevronRight, Columns3, Download, FolderTree, Plus, RefreshCw, Search, TriangleAlert, X } from 'lucide-react'
 import { fetchRunResults, type RunResult } from '@/api'
 import { useTranslation } from '@/i18n'
 import { STATUS_LABELS, type TaskStatus } from '@/theme/tokens'
@@ -12,8 +12,9 @@ import Pagination from '@/components/shared/Pagination'
 import TrackPanel from '@/components/monitor/TrackPanel'
 import { CurveDownload } from '@/components/monitor/TrackSummary'
 import { MAX_LINES, runLabel, type RunRef } from '@/components/monitor/trackView'
-import { formatValue } from '@/components/monitor/trackPlot'
-import { fieldValue, formatField, groupResults, matchesField, resultKeys, sortResults, type Order, type ResultGroup } from './runResults'
+import { downloadChartFile, formatValue } from '@/components/monitor/trackPlot'
+import { RunSummaryComparison } from '@/components/monitor/TrackOptions'
+import { fieldValue, filterResults, formatField, groupResults, resultKeys, resultsCsv, sortResults, type Criterion, type Order, type ResultGroup } from './runResults'
 import './results.css'
 
 const PAGE = 40
@@ -45,17 +46,20 @@ export default function ResultsPanel({ workspace, sources, close }: {
   const { t } = useTranslation()
   const [rows, setRows] = useState<RunResult[]>([])
   const [busy, setBusy] = useState(true)
+  const [progress, setProgress] = useState('')
   const [error, setError] = useState('')
   const [refresh, setRefresh] = useState(0)
   const [order, setOrder] = useState<Order>(recent)
   const [query, setQuery] = useState('')
   const [field, setField] = useState('')
+  const [criteria, setCriteria] = useState<Criterion[]>([])
   const [status, setStatus] = useState('completed')
   const [group, setGroup] = useState<string[]>([])
   const [menu, setMenu] = useState<'columns' | 'group'>()
   const [offset, setOffset] = useState(0)
   const [selection, setSelection] = useState<RunRef[]>([])
   const [compare, setCompare] = useState<RunRef[]>()
+  const [summary, setSummary] = useState(false)
   const [detail, setDetail] = useState<ResultGroup>()
   const [visible, setVisible] = useState(!document.hidden)
   const columnKey = 'pyruns.results.' + workspace
@@ -74,10 +78,16 @@ export default function ResultsPanel({ workspace, sources, close }: {
     const controller = new AbortController()
     setBusy(true)
     setError('')
-    fetchRunResults(false, sources, controller.signal).then(next => {
+    setProgress('')
+    fetchRunResults(false, sources, controller.signal, (done, total, first) => {
+      if (controller.signal.aborted) return
+      setProgress(done + ' / ' + total)
+      if (first && !refresh) setRows(first)
+    }).then(next => {
       if (controller.signal.aborted) return
       setRows(next)
-      setDetail(undefined)
+      setProgress('')
+      if (refresh) setDetail(undefined)
       setSelection(prev => prev.filter(ref => next.some(r => r.task === ref.task && r.run === ref.run)))
     }).catch(err => {
       if (!controller.signal.aborted) setError(errorMessage(err))
@@ -86,13 +96,32 @@ export default function ResultsPanel({ workspace, sources, close }: {
   }, [refresh, sources])
 
   const { keys, numeric } = useMemo(() => resultKeys(rows), [rows])
-  const shown = useMemo(() => chosen ? keys.filter(k => chosen.includes(k)) :
-    keys.filter(k => k !== 'checkpoint' && !k.endsWith('/checkpoint')).slice(0, 8), [chosen, keys])
+  const shown = useMemo(() => {
+    const known = chosen && keys.filter(k => chosen.includes(k))
+    if (known && (known.length || chosen?.length === 0)) return known
+    return keys.filter(k => k !== 'checkpoint' && !k.endsWith('/checkpoint')).slice(0, 8)
+  }, [chosen, keys])
   const fields = useMemo(() => group.length ? shown.filter(k => numeric.has(k) && !group.includes(k)) : shown,
     [shown, group, numeric])
-  const filtered = useMemo(() => rows.filter(r => (!status || r.status === status) &&
-    matchesField(field ? fieldValue(r, field) : r.task, query)), [rows, query, field, status])
-  const items = useMemo(() => sortResults(groupResults(filtered, group, fields), order, group), [group, filtered, fields, order])
+  const filtered = useMemo(() => filterResults(rows, status, [...criteria, { field, query }]), [rows, status, criteria, field, query])
+  const grouped = useMemo(() => groupResults(filtered, group, fields), [filtered, group, fields])
+  const items = useMemo(() => sortResults(grouped, order, group), [group, grouped, order])
+  const addFilter = () => {
+    const text = query.trim()
+    if (!text) return
+    if (!criteria.some(c => c.field === field && c.query === text)) setCriteria([...criteria, { field, query: text }])
+    setQuery('')
+    setOffset(0)
+  }
+  const clearFilters = () => {
+    setCriteria([])
+    setQuery('')
+    setField('')
+    setStatus('')
+    setOffset(0)
+  }
+  const download = () => downloadChartFile(new Blob(['\uFEFF', resultsCsv(items, group, fields)],
+    { type: 'text/csv;charset=utf-8' }), group.length ? 'pyruns-groups' : 'pyruns-results', 'csv')
   const start = offset < items.length ? offset : 0
   const current = items.slice(start, start + PAGE)
   const header = (key: string, label: string, record = false) => {
@@ -141,7 +170,9 @@ export default function ResultsPanel({ workspace, sources, close }: {
   </>
   return <DataDialog title={t('Results')} className={compare ? 'results-dialog comparing' : 'results-dialog'} close={close}
     actions={compare ? <button className="result-action" onClick={() => setCompare(undefined)}><ArrowLeft size={15} />{t('Back to results')}</button> :
-      <><button aria-label={t('Refresh results')} title={t('Refresh results')} className="result-action" disabled={busy}
+      <><button className="result-action" title={t('Export filtered rows and visible columns')} disabled={busy || !!error || !items.length} onClick={download}>
+          <Download size={15} />CSV</button>
+        <button aria-label={t('Refresh results')} title={t('Refresh results')} className="result-action" disabled={busy}
         onClick={() => setRefresh(v => v + 1)}><RefreshCw size={15} className={busy ? 'motion-safe:animate-spin' : ''} /></button>
         {compareButton}</>}>
     {compare ? <div className="flex min-h-0 flex-1 flex-col">
@@ -150,7 +181,7 @@ export default function ResultsPanel({ workspace, sources, close }: {
       <div className="result-tools">
         <select aria-label={t('Run status')} value={status} onChange={e => { setStatus(e.target.value); setOffset(0) }}>
           <option value="">{t('All runs')}</option>
-          {['completed', 'running', 'failed', 'cancelled', 'unavailable'].map(key => <option key={key} value={key}>{statusText(key)}</option>)}
+          {['completed', 'running', 'failed', 'cancelled', 'unavailable', 'unknown'].map(key => <option key={key} value={key}>{statusText(key)}</option>)}
         </select>
         <div className="result-search">
           <select aria-label={t('Filter field')} value={field} onChange={e => { setField(e.target.value); setOffset(0) }}>
@@ -159,16 +190,25 @@ export default function ResultsPanel({ workspace, sources, close }: {
           </select>
           <Search size={15} />
           <input aria-label={t('Filter results')} type="search" placeholder={field && numeric.has(field) ? t('e.g. >= 0.8') : t('Filter results')}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) addFilter() }}
             value={query} onChange={e => { setQuery(e.target.value); setOffset(0) }} />
+          <button type="button" aria-label={t('Add filter')} title={t('Add filter') + ' · Enter'} disabled={!query.trim()} onClick={addFilter}><Plus size={16} /></button>
         </div>
-        <button className="result-action" aria-expanded={editingGroup} disabled={!keys.length}
+        <button className="result-action" aria-expanded={editingGroup} disabled={!keys.length || busy || !!error}
           onClick={() => setMenu(editingGroup ? undefined : 'group')}><FolderTree size={15} />{t('Group by')}{group.length > 0 && ' · ' + group.length}</button>
-        <button className="result-action" disabled={!keys.length} aria-expanded={menu === 'columns'}
+        <button className="result-action" disabled={!keys.length || busy} aria-expanded={menu === 'columns'}
           onClick={() => setMenu(menu === 'columns' ? undefined : 'columns')}><Columns3 size={15} />{t('Columns')}</button>
       </div>
+      {criteria.length > 0 && <div className="result-filters">
+        {criteria.map(({ field, query }, i) => <button key={i} title={query} onClick={() => {
+          setCriteria(criteria.filter((_, n) => n !== i))
+          setOffset(0)
+        }}><span className="truncate">{field || t('Task name')} · {query}</span><X size={13} /></button>)}
+        <button onClick={clearFilters}>{t('Clear filters')}</button>
+      </div>}
       {menu && <div className="result-fields">
         {keys.map(key => {
-          const selection = editingGroup ? group : chosen ?? shown
+          const selection = editingGroup ? group : shown
           const selected = selection.includes(key)
           return <label key={key}><input type="checkbox" checked={selected} onChange={() => {
             const next = selected ? selection.filter(k => k !== key) : [...selection, key]
@@ -179,7 +219,7 @@ export default function ResultsPanel({ workspace, sources, close }: {
         <button className="result-action" onClick={() => editingGroup ? changeGroup([]) : setColumns(null)}>{t('Reset')}</button>
         <button className="result-action" onClick={() => setMenu(undefined)} aria-label={t('Close')}><X size={15} /></button>
       </div>}
-      {error && <p role="alert" className="mx-4 my-2">{error}</p>}
+      {error && <p role="alert" className="mx-4 my-2">{t('Results incomplete. Refresh to retry.')} {t(error)}</p>}
       {current.length ? <div className="result-table" data-grouped={group.length > 0 || undefined} key={start}>
         <table>
           <thead><tr>{group.length ? <>
@@ -205,12 +245,17 @@ export default function ResultsPanel({ workspace, sources, close }: {
           })}</tbody>
         </table>
       </div> : <div className="m-auto py-12 text-txt-secondary">{busy ? t('Loading…') : !rows.length ? t('No runs yet.') :
-        <button className="result-action" onClick={() => { setQuery(''); setStatus('') }}>{t('No matching runs. Show all')}</button>}</div>}
+        <button className="result-action" onClick={clearFilters}>{t('No matching runs. Show all')}</button>}</div>}
       <div className="result-footer">
-        <span>{t('{{count}} runs', { count: filtered.length })}{group.length > 0 && ' · ' + t('Mean ± population SD')}</span>
+        <span>{t('{{count}} runs', { count: filtered.length })}{group.length > 0 && ' · ' + t('Mean ± population SD')}
+          {progress && <span className="result-progress">{t('Tasks')} {progress}</span>}</span>
+        {selection.length >= 2 && <button className="result-action" onClick={() => setSummary(true)}>{t('Parameters & results')}</button>}
         {selection.length > 0 && <button className="result-action" onClick={() => setSelection([])}>{t('Clear selection')}</button>}
         <Pagination showTotal={false} total={items.length} offset={start} limit={PAGE} onOffsetChange={setOffset} />
       </div>
+      {summary && selection.length >= 2 && <DataDialog className="result-detail result-comparison" title={t('Parameters & results')} close={() => setSummary(false)}>
+        <div className="track-form overflow-auto p-4"><RunSummaryComparison refs={selection} /></div>
+      </DataDialog>}
       {detail && <DataDialog className="result-detail" title={detailRow ? runLabel(detailRow) :
         group.map(key => key + ' = ' + formatField(fieldValue(detail.rows[0], key))).join(' · ')}
         close={() => setDetail(undefined)} actions={detailRow ?

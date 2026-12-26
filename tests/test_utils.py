@@ -415,6 +415,8 @@ def test_task_file_helpers_cover_shell_and_config_payload_edges(tmp_path, monkey
     assert config == {}
     assert "Write-Host hi" in text
     assert error == ""
+    _, view, view_text, error = read_task_payload(str(task_dir), {"task_kind": TASK_KIND_SHELL}, config_view=True)
+    assert type(view) is dict and view == {} and view_text == text and not error
 
     def fail_open(*args, **kwargs):
         raise OSError("cannot read")
@@ -1566,7 +1568,8 @@ def test_ensure_settings_file(tmp_path):
 
 def test_ensure_settings_file_publishes_only_complete_content(tmp_path, monkeypatch):
     path = tmp_path / SETTINGS_FILENAME
-    real_link = os.link
+    publish = "rename" if os.name == "nt" else "link"
+    real_publish = getattr(os, publish)
     observed = []
 
     def inspect_atomic_publish(source, destination):
@@ -1574,14 +1577,14 @@ def test_ensure_settings_file_publishes_only_complete_content(tmp_path, monkeypa
         assert not path.exists()
         assert Path(source).read_text(encoding="utf-8") == settings.SETTINGS_TEMPLATE
         observed.append(Path(source))
-        return real_link(source, destination)
+        return real_publish(source, destination)
 
-    monkeypatch.setattr(settings.os, "link", inspect_atomic_publish)
+    monkeypatch.setattr(settings.os, publish, inspect_atomic_publish)
 
     assert settings.ensure_settings_file(str(tmp_path)) == str(path)
     assert observed
     assert path.read_text(encoding="utf-8") == settings.SETTINGS_TEMPLATE
-    assert not list(tmp_path.glob(f".{SETTINGS_FILENAME}.*.tmp"))
+    assert not list(tmp_path.glob(".pyruns-write-*.tmp"))
 
 
 def test_ensure_settings_file_preserves_concurrent_winner(tmp_path, monkeypatch):
@@ -1592,18 +1595,19 @@ def test_ensure_settings_file_preserves_concurrent_winner(tmp_path, monkeypatch)
         Path(destination).write_text(winner, encoding="utf-8")
         raise FileExistsError(destination)
 
-    monkeypatch.setattr(settings.os, "link", publish_competing_file)
+    monkeypatch.setattr(settings.os, "rename" if os.name == "nt" else "link", publish_competing_file)
 
     assert settings.ensure_settings_file(str(tmp_path)) == str(path)
     assert path.read_text(encoding="utf-8") == winner
-    assert not list(tmp_path.glob(f".{SETTINGS_FILENAME}.*.tmp"))
+    assert not list(tmp_path.glob(".pyruns-write-*.tmp"))
 
 
 def test_ensure_config_default_publishes_only_complete_content(tmp_path, monkeypatch):
     import pyruns
 
     path = tmp_path / CONFIG_DEFAULT_FILENAME
-    real_link = os.link
+    publish = "rename" if os.name == "nt" else "link"
+    real_publish = getattr(os, publish)
     observed = []
 
     def inspect_atomic_publish(source, destination):
@@ -1611,14 +1615,14 @@ def test_ensure_config_default_publishes_only_complete_content(tmp_path, monkeyp
         assert not path.exists()
         assert Path(source).read_text(encoding="utf-8") == "# task config here"
         observed.append(Path(source))
-        return real_link(source, destination)
+        return real_publish(source, destination)
 
-    monkeypatch.setattr(pyruns.os, "link", inspect_atomic_publish)
+    monkeypatch.setattr(pyruns.os, publish, inspect_atomic_publish)
 
     assert pyruns.ensure_config_default(str(tmp_path)) == str(path)
     assert observed
     assert path.read_text(encoding="utf-8") == "# task config here"
-    assert not list(tmp_path.glob(f".{CONFIG_DEFAULT_FILENAME}.*.tmp"))
+    assert not list(tmp_path.glob(".pyruns-write-*.tmp"))
 
 
 def test_ensure_config_default_cleans_up_when_sync_fails(tmp_path, monkeypatch):
@@ -1635,7 +1639,7 @@ def test_ensure_config_default_cleans_up_when_sync_fails(tmp_path, monkeypatch):
         pyruns.ensure_config_default(str(tmp_path))
 
     assert not path.exists()
-    assert not list(tmp_path.glob(f".{CONFIG_DEFAULT_FILENAME}.*.tmp"))
+    assert not list(tmp_path.glob(".pyruns-write-*.tmp"))
 
 
 def test_load_settings(tmp_path):
@@ -3562,6 +3566,10 @@ def test_shell_runtime_resolves_classifies_and_probes_edges(tmp_path, monkeypatc
     assert shell_runtime.classify_shell_executable("unknown-shell") == ("unknown", "unknown-shell")
     assert shell_runtime._resolve_candidate_path("") == ""
     assert shell_runtime._resolve_candidate_path(str(tmp_path / "missing.exe")) == ""
+    if os.name == "nt":
+        monkeypatch.chdir(tmp_path)
+        without_drive = os.path.splitdrive(str(executable))[1]
+        assert shell_runtime._resolve_candidate_path(without_drive) == str(executable)
 
     monkeypatch.setattr(shell_runtime.shutil, "which", lambda value: str(executable) if value == "pwsh" else None)
     assert shell_runtime._resolve_candidate_path("pwsh") == str(executable)

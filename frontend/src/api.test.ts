@@ -8,6 +8,7 @@ import {
   createLogStream,
   createTaskEventStream,
   exportTasksCsv,
+  fetchRunResults,
   getDashboard,
   getTaskLogs,
   getTasks,
@@ -27,6 +28,42 @@ afterEach(() => {
   setWorkspaceContext('')
   vi.useRealTimers()
   vi.unstubAllGlobals()
+})
+
+it('previews one page and fetches the rest of a 10k task table in large batches', async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    const params = new URL(url, 'http://localhost').searchParams
+    const offset = Number(params.get('offset'))
+    const next = Math.min(10_000, offset + Number(params.get('limit')))
+    return Response.json({ total: 10_000, next, items: Array.from({ length: next - offset }, (_, i) => ({ task: 'job' + (offset + i), run: 1 })) })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const progress = vi.fn()
+  const rows = await fetchRunResults(false, ['local'], new AbortController().signal, progress)
+  expect(rows).toHaveLength(10_000)
+  expect(progress.mock.calls.filter(call => call[2])).toHaveLength(1)
+  expect(progress.mock.calls[0][2]).toHaveLength(100)
+  expect(fetchMock).toHaveBeenCalledTimes(11)
+  expect(fetchMock.mock.calls.every(([url]) => url.includes('sources=local'))).toBe(true)
+})
+
+it('does not merge shifted pages or continue after closing the results dialog', async () => {
+  const controller = new AbortController()
+  const first = () => Response.json({ total: 2, next: 1, items: [{ task: 'a', run: 1 }] })
+  const fetchMock = vi.fn().mockResolvedValueOnce(first())
+    .mockResolvedValueOnce(Response.json({ total: 2, next: 2, items: [{ task: 'a', run: 1 }] }))
+    .mockResolvedValueOnce(first())
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(fetchRunResults(false, null, controller.signal)).rejects.toMatchObject({ status: 409 })
+  await expect(fetchRunResults(false, null, controller.signal, () => controller.abort())).rejects.toMatchObject({ name: 'AbortError' })
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+})
+
+it('rejects a reordered result set with identical total and no duplicate rows', async () => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ total: 2, next: 1, order: 'a,b', items: [{ task: 'a', run: 1 }] }))
+    .mockResolvedValueOnce(Response.json({ total: 2, next: 2, order: 'b,c', items: [{ task: 'c', run: 1 }] })))
+  await expect(fetchRunResults(false, null, new AbortController().signal)).rejects.toMatchObject({ status: 409 })
 })
 
 it('Home requests only dashboard data and preserves cancellation', async () => {

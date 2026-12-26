@@ -49,11 +49,16 @@ def _opened_file_path(fd: int) -> str | None:
     return None
 
 
-def extended_io_path(path: str) -> str:
+def extended_io_path(path: str | os.PathLike[str]) -> str:
     """Use the Win32 extended namespace for filesystem operations."""
+    path = os.fspath(path)
     if os.name != "nt" or path.startswith("\\\\?\\"):
         return path
     absolute = os.path.abspath(path)
+    # abspath("nul") is a DOS device, not a share. Leave its identity
+    # intact so regular_file_opener can reject it by descriptor.
+    if absolute.startswith("\\\\.\\"):
+        return absolute
     return "\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute
 
 

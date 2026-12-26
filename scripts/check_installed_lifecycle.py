@@ -410,6 +410,10 @@ def _verify(project, report, identities):
     assert second["status"] == "completed" and second["run_index"] == 2
     assert second["exit_codes"] == [42, 0] and second["config"] == config
     assert json.loads(cli("-w", "train", "diff", "recovery@1", "recovery@2", "--json"))["equal"]
+    results = json.loads(cli("-w", "train", "diff", "recovery@1", "recovery@2", "--results", "--json"))
+    assert results["changed_fields"] == ["attempt", "run_attempt_id"]
+    assert next(row for row in results["metric_rows"] if row["key"] == "attempt")["delta"] == "1"
+    report["checks"].append("CLI compares recorded results independently of identical input snapshots")
     metadata = json.loads((Path(second["directory"]) / "task_info.json").read_text(encoding="utf-8"))
     attempt_ids = metadata["run_attempt_ids"]
     assert len(attempt_ids) == 2 and len(set(attempt_ids)) == 2, attempt_ids

@@ -48,6 +48,58 @@ test('notifications stay idle until enabled and observe a transition once', asyn
 })
 
 
+test('Results previews a page, combines filters and exports all matching rows without loading curves', async ({ page, isMobile }, info) => {
+  test.skip(isMobile, 'Desktop results workspace')
+  await page.setViewportSize({ width: 1360, height: 820 })
+  const rows = Array.from({ length: 240 }, (_, i) => ({
+    task: 'transfer-' + String(i + 1).padStart(3, '0'), run: 1, status: 'completed', warnings: [], checkpoints: [],
+    duration_seconds: 140 + i, start_time: '2026-12-14_12-00-00',
+    record: { method: i % 2 ? 'LoRA' : 'Baseline', score: i / 250, seed: i + 7, lr: 0.001 },
+  }))
+  const offsets: number[] = []
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/api/results?*', async route => {
+    const params = new URL(route.request().url()).searchParams
+    const offset = Number(params.get('offset'))
+    offsets.push(offset)
+    if (offset) await gate
+    const next = Math.min(rows.length, offset + Number(params.get('limit')))
+    await route.fulfill({ json: { items: rows.slice(offset, next), total: rows.length, next } })
+  })
+  let reads = 0
+  page.on('request', r => { if (r.url().includes('/tracks?')) reads++ })
+  await page.goto('/manager?token=pyruns-e2e-access-token')
+  await page.getByRole('button', { name: 'Results', exact: true }).click()
+  const panel = page.locator('.results-dialog')
+  const csv = panel.getByRole('button', { name: 'CSV', exact: true })
+  try {
+    await expect(panel.locator('tbody tr')).toHaveCount(40)
+    await expect(panel.locator('.result-progress')).toContainText('100 / 240')
+    await expect(csv).toBeDisabled()
+  } finally { release() }
+  await expect(csv).toBeEnabled()
+  const filter = panel.getByLabel('Filter results')
+  await panel.getByLabel('Filter field').selectOption('method')
+  await filter.fill('=LoRA')
+  await filter.press('Enter')
+  await panel.getByLabel('Filter field').selectOption('score')
+  await filter.fill('>= 0.5')
+  await panel.getByRole('button', { name: 'score', exact: true }).click()
+  await expect(panel.locator('.result-footer')).toContainText('58 runs')
+  const download = page.waitForEvent('download')
+  await csv.click()
+  const text = await readFile(await (await download).path(), 'utf8')
+  expect(text.trim().split('\n')).toHaveLength(59)
+  expect(text.split('\n')[1]).toContain('transfer-240')
+  expect(text).not.toContain('Baseline')
+  expect(offsets).toEqual([0, 100])
+  expect(reads).toBe(0)
+  await page.screenshot({ path: info.outputPath('filtered.png') })
+  await panel.getByRole('button', { name: 'Clear filters' }).click()
+  await expect(panel.locator('.result-footer')).toContainText('240 runs')
+})
+
 test('long results tables scroll independently, with chart requests only on demand', async ({ page, isMobile }) => {
   test.skip(isMobile, 'Desktop results workspace')
   await page.setViewportSize({ width: 1120, height: 680 })
@@ -82,6 +134,43 @@ test('long results tables scroll independently, with chart requests only on dema
   await expect(table.locator('tbody tr')).toHaveCount(3)
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
+})
+
+test('a later run can supply the chart and a failed refresh keeps its last good samples', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Desktop results workspace')
+  await page.clock.install()
+  const items = ['empty', 'peer'].map(task => ({ task, run: 1, status: 'completed', record: {}, checkpoints: [], warnings: [] }))
+  await page.route('**/api/results?*', route => route.fulfill({ json: { items, next: 2, total: 2 } }))
+  let reads = 0, emptyReads = 0
+  await page.route('**/runs/*/tracks?*', route => {
+    if (route.request().url().includes('/empty/')) {
+      emptyReads++
+      return route.fulfill({ json: { cursor: 'empty', reset: true, more: false, live: false, series: {} } })
+    }
+    reads++
+    if (reads === 2) return route.fulfill({ status: 503, json: { detail: 'Temporarily offline' } })
+    return route.fulfill({ json: {
+      cursor: 'v' + reads, reset: reads === 1, more: false, live: reads === 1,
+      series: reads === 1 ? { step: [1, 2], score: [3, 5] } : { step: [3], score: [7] },
+    } })
+  })
+  await page.goto('/manager?token=pyruns-e2e-access-token')
+  await page.getByRole('button', { name: 'Results', exact: true }).click()
+  const panel = page.locator('.results-dialog')
+  for (const { task } of items) await panel.getByLabel(task + ' #1', { exact: true }).check()
+  await panel.getByRole('button', { name: 'Compare runs' }).click()
+  const card = panel.locator('.track-card')
+  await expect(card.locator('select')).toHaveValue('score')
+  await expect(card.locator('.track-position')).toHaveText('step 2')
+  await page.clock.fastForward(1500)
+  await expect(panel.locator('.track-controls')).toContainText('Temporarily offline')
+  await expect(card.locator('.track-position')).toHaveText('step 2')
+  await expect(card.locator('canvas')).toBeVisible()
+  await page.clock.fastForward(4100)
+  await expect(card.locator('.track-position')).toHaveText('step 3')
+  await expect(panel.locator('.track-controls')).not.toContainText('Temporarily offline')
+  await page.clock.fastForward(10_000)
+  expect([emptyReads, reads]).toEqual([1, 3])
 })
 
 test('elapsed time is opt-in, respects pause and never invents times for imported samples', async ({ page, isMobile }) => {
@@ -211,12 +300,33 @@ p.record("finished", checkpoint=path, step=240, score=[0.8,0.82,0.89,0.91][i])
     await expect(detail).toHaveCount(0)
     await panel.getByLabel('adapted-42 #1', { exact: true }).check()
     await panel.getByLabel('baseline-42 #1', { exact: true }).check()
+    await panel.getByRole('button', { name: 'Parameters & results' }).click()
+    const summary = panel.locator('.result-comparison')
+    await expect(summary.locator('tbody tr').filter({ hasText: 'score' })).toContainText('Δ -0.09')
+    await summary.getByRole('combobox', { name: 'Baseline', exact: true }).selectOption('baseline-42 #1', { timeout: 5000 })
+    await expect(summary.locator('tbody tr').filter({ hasText: 'score' })).toContainText('Δ +0.09')
+    await summary.getByLabel('Show differences only').check()
+    await expect(summary.getByRole('rowheader', { name: 'seed', exact: true })).toHaveCount(0)
+    const checkpoints = summary.locator('tbody tr').filter({ hasText: 'checkpoint' })
+    await expect(checkpoints).toContainText('baseline-42/artifacts/run1/best.json')
+    await expect(checkpoints).toContainText('adapted-42/artifacts/run1/best.json')
+    await page.screenshot({ path: info.outputPath('baseline.png') })
+    await page.keyboard.press('Escape')
+    await expect(summary).toHaveCount(0)
+    expect(curves).toBe(0)
     await panel.getByRole('button', { name: 'Compare runs' }).click()
     const loss = panel.locator('.track-card').first()
     await expect(loss.locator('.track-legend button')).toHaveCount(2)
     await expect(loss.locator('canvas')).toBeVisible()
     expect(curves).toBe(2)
     await page.screenshot({ path: info.outputPath('compare.png') })
+    const lossPlot = loss.locator('canvas')
+    const chartArea = (await lossPlot.boundingBox())!
+    await page.mouse.move(chartArea.x + chartArea.width * 0.57, chartArea.y + chartArea.height * 0.6)
+    await expect(panel.locator('.track-guide')).toHaveCount(2)
+    await expect(panel.locator('.track-tooltip')).toHaveCount(1)
+    await page.screenshot({ path: info.outputPath('linked.png') })
+    expect(curves).toBe(2)
     await loss.getByLabel('Statistics and export').click()
     const stats = loss.locator('.track-summary')
     await expect(stats.locator('tbody tr')).toHaveCount(2)

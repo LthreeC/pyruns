@@ -2222,6 +2222,24 @@ def test_results_refresh_sees_external_runs_during_ui_cooldown(tmp_path):
     assert manager._last_payload_refresh_time is not None
 
 
+def test_results_bound_long_pages_and_preserve_large_seed_values(tmp_path):
+    workspace = _make_workspace(tmp_path, "main")
+    seed = 2**63 + 1
+    for name in ("a", "b", "c"):
+        _add_task(workspace, name, status="completed")
+        directory = str(workspace / TASKS_DIR / name)
+        update_task_info(directory, lambda info: info.update(
+            run_index=1000, records=[{"seed": seed, "args": [seed, -seed, 42]}],
+            run_statuses=["completed"] * 1000,
+        ))
+    client = TestClient(create_app(_build_runtime(workspace)))
+    first = client.get("/api/results").json()
+    assert first["total"] == 3 and first["next"] == 2 and len(first["items"]) == 2000
+    assert first["items"][0]["record"] == {"seed": str(seed), "args": [str(seed), str(-seed), 42]}
+    assert client.get("/api/results?offset=2").json()["next"] == 3
+    assert client.get("/api/results?brief=true").json()["next"] == 3
+
+
 def test_result_pages_fetch_run_fields_without_tracks_and_csv_streams_raw_data(tmp_path, monkeypatch):
     import csv
     from pyruns.utils import track_store
@@ -3060,6 +3078,27 @@ def test_root_serves_react_frontend_shell(tmp_path):
     assert "assets/" in response.text
 
 
+def test_web_files_do_not_require_the_windows_mime_registry(tmp_path, monkeypatch):
+    import starlette.responses
+
+    def denied(*args, **kwargs):
+        raise PermissionError("registry access denied")
+
+    monkeypatch.setattr(starlette.responses, "guess_type", denied, raising=False)
+    monkeypatch.setattr(starlette.responses, "guess_file_type", denied, raising=False)
+    dist = tmp_path / "static"
+    (dist / "assets").mkdir(parents=True)
+    monkeypatch.setattr("pyruns.web.app._frontend_dist_dir", lambda: dist)
+    client = TestClient(create_app(_build_runtime(_make_workspace(tmp_path, "main"))))
+    for key, mime in (("index.html", "text/html"), ("theme-init.js", "text/javascript"),
+                      ("assets/v-12345678.js", "text/javascript"), ("assets/v-12345678.css", "text/css"),
+                      ("pyruns.svg", "image/svg+xml")):
+        (dist / key).write_text(key, encoding="utf-8")
+        response = client.get("/manager" if key == "index.html" else "/" + key)
+        assert response.status_code == 200 and response.text == key
+        assert response.headers["content-type"].split(";")[0] == mime
+
+
 def test_cached_bundles_follow_the_current_interface_after_an_update(tmp_path, monkeypatch):
     dist = tmp_path / "static"
     assets = dist / "assets"
@@ -3895,8 +3934,10 @@ def test_search_stream_publishes_metadata_before_logs_and_keeps_pagination(tmp_p
         runtime.shutdown()
 
 
-def test_metadata_search_rejects_results_after_workspace_switch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_regex", [False, True])
+def test_metadata_search_rejects_results_after_workspace_switch(tmp_path, monkeypatch, use_regex):
     from concurrent.futures import ThreadPoolExecutor
+    from pyruns.core import task_manager as manager_module
     from pyruns.web import runtime as runtime_module
 
     first = _make_workspace(tmp_path, "first")
@@ -3906,21 +3947,24 @@ def test_metadata_search_rejects_results_after_workspace_switch(tmp_path, monkey
     runtime = _build_runtime(first, owns_task_lifecycle=False)
     entered = threading.Event()
     release = threading.Event()
-    original = runtime_module.task_search_found
+    module, function = ((runtime_module, "task_search_found") if use_regex
+                        else (manager_module, "build_task_search_result"))
+    original = getattr(module, function)
 
     def blocked_match(*args, **kwargs):
         entered.set()
         assert release.wait(5)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(runtime_module, "task_search_found", blocked_match)
+    monkeypatch.setattr(module, function, blocked_match)
     try:
         with ThreadPoolExecutor(2) as pool:
-            pending = pool.submit(runtime.search_tasks, query="needle", search_field="name", cancelled=threading.Event())
+            pending = pool.submit(runtime.search_tasks, query="needle", search_field="name",
+                                  use_regex=use_regex, cancelled=threading.Event())
             try:
                 assert entered.wait(5)
                 retired = runtime.task_manager
-                assert retired._search_view_cache
+                assert bool(retired._search_view_cache) is use_regex
                 pool.submit(runtime.change_run_root, str(second)).result(timeout=5)
                 assert not retired._search_view_cache
             finally:
@@ -3929,6 +3973,41 @@ def test_metadata_search_rejects_results_after_workspace_switch(tmp_path, monkey
                 pending.result(timeout=5)
     finally:
         release.set()
+        runtime.shutdown()
+
+
+def test_literal_name_search_copies_only_the_page_and_preserves_match_budget(tmp_path, monkeypatch):
+    from concurrent.futures import CancelledError
+    from unittest.mock import patch
+
+    workspace = _make_workspace(tmp_path, "main")
+    for name in ("abc1", "abc2", "abc3", "other"):
+        _add_task(workspace, name)
+    runtime = _build_runtime(workspace, owns_task_lifecycle=False)
+    cancelled = threading.Event()
+    try:
+        manager = runtime.ensure_tasks_loaded()
+        for index in (1, 2, 3):
+            manager._tasks_by_name[f"abc{index}"]["display_name"] = f"测试AbC{index}测试aBc"
+        options = dict(query="测试ABC", search_field="name", status="pending", refresh=False,
+                       sort_mode="name_asc", sources={"shared"}, offset=1, limit=1, cancelled=cancelled)
+        with patch.object(manager, "_snapshot_task_for_api", wraps=manager._snapshot_task_for_api) as snapshot:
+            page = runtime.search_tasks(**options)
+            assert snapshot.call_count == 1
+            assert not manager._search_view_cache
+        assert page.total == 3 and page.has_more and page.status_counts["pending"] == 4
+        assert page.items[0]["name"] == "abc2"
+        assert page.items[0]["search_match_count"] == 2
+        assert page.items[0]["search_matches"] == runtime.search_tasks(**options, use_regex=True).items[0]["search_matches"]
+        capped = runtime.search_tasks(**options, max_results=3)
+        assert capped.total == 2 and not capped.has_more and capped.search_limit_hit
+        assert not capped.search_complete and capped.items[0]["search_match_count"] == 1
+        assert capped.items[0]["search_matches"] == page.items[0]["search_matches"][:1]
+        assert runtime.search_tasks(**{**options, "sources": {"local"}}).total == 0
+        cancelled.set()
+        with pytest.raises(CancelledError):
+            runtime.search_tasks(**options)
+    finally:
         runtime.shutdown()
 
 

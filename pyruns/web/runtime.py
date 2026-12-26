@@ -135,39 +135,15 @@ _GPU_SCHEDULER_PAYLOAD_KEYS = {
 }
 
 
-def _comparison_metric_rows(left: Any, right: Any) -> List[Dict[str, Any]]:
-    """Format metrics before JSON transport can round large integers in browsers."""
-    def fields(value: Any) -> Dict[str, Any]:
-        if value is None:
-            return {}
-        return value if isinstance(value, dict) else {"Record": value}
-
-    missing = object()
-
-    def display(value: Any) -> str:
-        if value is missing:
-            return "Not recorded"
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
-
-    before, after = fields(left), fields(right)
-    rows = []
-    for key in sorted(before.keys() | after.keys()):
-        a, b = before.get(key, missing), after.get(key, missing)
-        left_text, right_text = display(a), display(b)
-        delta = None
-        if type(a) is int and type(b) is int:
-            delta = str(b - a)
-        elif type(a) in (int, float) and type(b) in (int, float):
-            # Mixing a float with an unsafe integer loses precision or overflows.
-            if not any(type(value) is int and abs(value) > 2**53 - 1 for value in (a, b)):
-                difference = b - a
-                if math.isfinite(difference):
-                    delta = format(difference, ".8g")
-        rows.append({
-            "key": key, "left": left_text, "right": right_text,
-            "changed": left_text != right_text, "delta": delta,
-        })
-    return rows
+def _result_value(value: Any) -> Any:
+    """Keep integer identifiers exact in the browser, including nested record values."""
+    if type(value) is int and abs(value) >= 2**53:
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _result_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_result_value(item) for item in value]
+    return value
 
 
 class WorkspaceChangedError(RuntimeError):
@@ -1546,8 +1522,22 @@ class PyrunsRuntime:
                 self._check_expected_workspace()
                 epoch = self._workspace_epoch
             manager = self.ensure_tasks_loaded(full_refresh=refresh, force_refresh=force_refresh)
-            views = manager._get_task_search_views()
             task_sources = manager.task_sources()
+            budget = SearchBudget(max_results if max_results and max_results > 0 else None)
+            if search_field == "name" and matcher.plain and matcher.needles and limit > 0:
+                items, total, counts = manager.get_task_page(
+                    status=status, sort_mode=sort_mode, sources=sources, offset=offset, limit=limit,
+                    summary=summary, compact=compact, literal_name=(matcher, budget),
+                )
+                with self._search_workspace_lock(cancelled):
+                    if epoch != self._workspace_epoch:
+                        raise WorkspaceChangedError("Workspace changed during search; search again.")
+                return TaskPage(
+                    _cap_summary_task_payloads(items) if summary else items, total, offset, limit,
+                    offset + len(items) < total, counts, search_limit_hit=budget.limit_hit,
+                    search_complete=not budget.limit_hit, task_sources=task_sources,
+                )
+            views = manager._get_task_search_views()
             tasks = [task for task in views.values() if sources is None or task_source(task["dir"]) in sources]
             counts = dict.fromkeys(("pending", "queued", "running", "completed", "failed", "cancelled"), 0)
             for task in tasks:
@@ -1570,7 +1560,6 @@ class PyrunsRuntime:
             total = 0
             items = []
             errors = []
-            budget = SearchBudget(max_results if max_results and max_results > 0 else None)
             empty_logs: LogSearchResult = {"matches": [], "match_count": 0, "found": set(), "errors": []}
 
             def page(complete, batch_items=(), batch_total=0, batch_errors=()):
@@ -1757,9 +1746,14 @@ class PyrunsRuntime:
         manager = self.ensure_tasks_loaded(
             full_refresh=offset == 0, force_refresh=offset == 0 and not brief, check_payload=False,
         )
-        tasks, total = manager.result_page(offset, limit, sources=sources, brief=brief)
+        tasks, total, order = manager.result_page(offset, limit, sources=sources, brief=brief)
         rows = []
+        next_offset = offset
         for task in tasks:
+            # Bound long histories without splitting the runs of a single task.
+            if not brief and len(rows) >= 2000:
+                break
+            next_offset += 1
             warnings = task.get("metric_warnings") or {}
             latest = task.get("run_index") or 0
             status = "unavailable" if task.get("_load_error") else task["status"]
@@ -1777,11 +1771,11 @@ class PyrunsRuntime:
                                else run_history_status(task, i + 1) or "unknown"),
                     "start_time": starts[i] if i < len(starts) and isinstance(starts[i], str) else None,
                     "duration_seconds": durations[i] if i < len(durations) else None,
-                    "record": records[i] if i < len(records) and isinstance(records[i], dict) else {},
-                    "checkpoints": checkpoint_rows(task, i + 1),
+                    "record": _result_value(records[i]) if i < len(records) and isinstance(records[i], dict) else {},
+                    "checkpoints": _result_value(checkpoint_rows(task, i + 1)),
                     "warnings": warnings.get(str(i + 1), []),
                 })
-        return {"items": rows, "next": offset + len(tasks), "total": total}
+        return {"items": rows, "next": next_offset, "total": total, "order": order}
 
     def _run_track_source(self, task_name: str, run_index: int) -> tuple[str, dict]:
         error = validate_task_name(task_name)
@@ -1843,6 +1837,7 @@ class PyrunsRuntime:
     ) -> Dict[str, Any]:
         """Read two run summaries and their saved inputs without payloads or curves."""
         from pyruns.core.run_inputs import compare_run_inputs, load_run_input
+        from pyruns.utils.metric_values import comparison_metric_rows
 
         metadata: Dict[str, Dict[str, Any]] = {}
         manager = self.task_manager
@@ -1881,7 +1876,7 @@ class PyrunsRuntime:
         right, right_input = read(task_name, run_index)
         return {
             "schema_version": 1, "left": left, "right": right,
-            "metric_rows": _comparison_metric_rows(left["record"], right["record"]),
+            "metric_rows": comparison_metric_rows(left["record"], right["record"]),
             "input_diff": compare_run_inputs(
                 left_input, right_input, left_label=left["reference"], right_label=right["reference"],
             ),

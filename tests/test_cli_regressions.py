@@ -36,6 +36,27 @@ from pyruns.utils.info_io import ensure_run_slot, load_task_info, save_task_info
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_long_submission_paths_publish_read_and_remove_all_control_files(tmp_path):
+    from pyruns.cli.submission_protocol import abort_requested, remove_control_file
+    from pyruns.utils.file_boundary import extended_io_path
+
+    tasks = str(tmp_path / ("workspace-" + "x" * 96) / ("subproject-" + "y" * 96) / TASKS_DIR)
+    token = "a" * 32
+    receipt, abort = submission_control_paths(tasks, token)
+    payload = submission_payload_path(tasks, token)
+    write_submission_payload(payload, token=token, names=["trial"], run_indices=[1])
+    assert read_submission_payload(payload, token=token).names == ("trial",)
+    write_submission_receipt(receipt, token=token, runner_pid=42, status="accepted",
+                             names=["trial"], run_indices=[1], claimed=["trial"])
+    result = read_submission_receipt(receipt, token=token, names=["trial"], run_indices=[1])
+    assert result and result.claimed == ("trial",)
+    write_abort_request(abort, token=token, reason="test")
+    assert abort_requested(abort, token=token)
+    for path in (receipt, abort, payload):
+        remove_control_file(path)
+    assert os.listdir(extended_io_path(tasks)) == []
+
+
 def test_cli_and_runner_ignore_retired_installation_state(tmp_path):
     workspace = Path(bootstrap_shell_workspace(str(tmp_path / "_pyruns_")))
     old_state = tmp_path / ".pyruns-update"
@@ -369,7 +390,7 @@ def test_log_follow_never_switches_to_a_newer_run_log(monkeypatch):
     monkeypatch.setattr(
         commands,
         "_write_available_log",
-        lambda path, offset: reads.append(path) or offset,
+        lambda path, offset, _progress, *, cursor: reads.append(path) or offset,
     )
     monkeypatch.setattr(commands.time, "sleep", lambda _seconds: None)
 

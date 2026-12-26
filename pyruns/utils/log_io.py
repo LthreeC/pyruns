@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable
-from typing import NamedTuple, Tuple
+from typing import BinaryIO, NamedTuple, Tuple
 
 
 logger = logging.getLogger(__name__)
@@ -503,32 +503,34 @@ def _complete_log_character(handle, chunk: bytes, remaining: int) -> bytes:
     return chunk
 
 
+def read_log_block(
+    handle: BinaryIO, offset: int, file_size: int, max_bytes: int, *, prefer_lines: bool = True,
+) -> tuple[str, int]:
+    """Read up to the snapshot end, leaving any incomplete character for the next read."""
+    if offset >= file_size:
+        return "", file_size
+    handle.seek(offset)
+    chunk = handle.read(min(max_bytes, file_size - offset))
+    if not chunk:
+        return "", offset
+    if prefer_lines and offset + len(chunk) < file_size:
+        last_newline = chunk.rfind(b"\n")
+        if last_newline != -1:
+            chunk = chunk[:last_newline + 1]
+    chunk = _complete_log_character(handle, chunk, file_size - offset - len(chunk))
+    return normalize_log_newlines(decode_log_bytes(chunk)), offset + len(chunk)
+
+
 def safe_read_log(filepath: str, offset: int, max_bytes: int = 50000, *, strict: bool = False) -> Tuple[str, int]:
     """Read a bounded chunk, allowing up to three extra bytes for one character."""
 
     try:
-        if not strict and not os.path.exists(filepath):
-            return "", offset
-
         file_size = os.path.getsize(filepath)
         if offset >= file_size:
             return "", file_size
 
         with open(filepath, "rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(max_bytes)
-
-            if not chunk:
-                return "", offset
-
-            if offset + len(chunk) < file_size:
-                last_newline = chunk.rfind(b"\n")
-                if last_newline != -1:
-                    chunk = chunk[: last_newline + 1]
-
-            chunk = _complete_log_character(handle, chunk, max(0, file_size - offset - len(chunk)))
-
-            return normalize_log_newlines(decode_log_bytes(chunk)), offset + len(chunk)
+            return read_log_block(handle, offset, file_size, max_bytes)
     except OSError:
         if strict:
             raise

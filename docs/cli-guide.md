@@ -555,9 +555,18 @@ pyr -w train diff baseline@1 baseline@2
 pyr -w train diff baseline@1 candidate@1 --json
 ```
 
-`diff` 要求两轮都有输入快照，成功比较返回 `0`（包含有差异的情况），缺少快照返回 `1`。新 Shell 任务各轮共用当前脚本，即使用了 `--stdin` 也没有逐轮正文快照。对比每轮的结果可用 `pyr -w shell export demo -f json`。
-展示最多 256 KiB 或 4000 行；截断时终端会提示，JSON 返回 `truncated=true`，完整输入仍可通过 `show TASK@RUN --json` 读取。
+`diff` 默认比较两轮的输入快照。成功比较返回 `0`（包含有差异的情况），缺少快照返回 `1`。新 Shell 任务各轮共用当前脚本，即使用了 `--stdin` 也没有逐轮正文快照。
+输入差异最多展示 256 KiB 或 4000 行。截断时终端会提示，JSON 返回 `truncated=true`，完整输入仍可通过 `show TASK@RUN --json` 读取。
 快照不复制外部脚本、数据集或全部继承环境；`-c "bash train.sh"` 记录该命令，`--stdin < train.sh` 才保存脚本正文。
+
+要对比参数和成绩，在脚本中写 `pyr.record(lr=lr, score=score)`，再运行以下命令。Shell 和 Python 任务都支持，也可以对比同一任务的两轮。
+
+```bash
+pyr -w shell diff baseline@1 candidate@1 --results
+pyr -w shell diff baseline@1 candidate@1 --results --json
+```
+
+`--results` 读取两轮摘要中出现过的所有字段，跳过输入快照和曲线。数值差值为右侧减左侧。两轮都没有命名字段时返回 `1`，只有一轮缺失时仍可比较。JSON 中的 `metric_rows` 按字段列出两边的显示文本和差值，`Not recorded` 表示未记录，`null` 表示记录了空值。`changed_fields` 列出有变化的字段名。
 
 ## 9. 日志：`log`
 
@@ -575,8 +584,9 @@ pyr -w train log baseline --tail 100 -f
 pyr -w train log baseline --tail 0 -f
 ```
 
-`--tail N` 只显示最后 N 行；配合 `-f` 会接着输出新增内容，`--tail 0 -f` 仅看新增内容。
-默认仍输出完整日志。历史 run 也支持 `--tail`，但不能与 `--path` 组合。
+默认输出完整日志。`--tail N` 从最后 N 行开始，`--tail 0 -f` 只看新增内容。历史运行也支持 `--tail`，但不能与 `--path` 组合。
+
+已排队或正在运行的任务还没有产生日志时，`-f` 会等待文件出现。排队结束后自动接到本轮运行日志。检测到文件被替换、截短或等长重写时，从头读取当前文件。按 Ctrl+C 只停止跟随，任务继续运行。
 
 查看历史 run 或只获取路径：
 
@@ -590,7 +600,7 @@ pyr -w train log baseline --path --json
 
 `TASK@RUN` 是 `show` 和 `log` 的历史运行短语法，等价于 `TASK --run RUN`。`RUN` 必须是已有的正整数运行编号；`TASK@RUN` 不能再和 `--run` 组合，历史日志也不能 `--follow`。`@` 因此是保留分隔符，不能用于新任务名。
 
-`log` 没有全屏交互查看器。`log -f` 只是持续向 stdout 输出字节，并不是交互终端。按 Ctrl+C 只停止跟随并返回 `130`，任务继续运行。原始日志模式不能与 `--json` 混用；需要机器可读数据时先取 `--path`。日志尚不存在时 `log --path` 也返回失败，不会输出一个虚构的未来文件路径。
+`log -f` 持续向标准输出写入日志，按 Ctrl+C 返回 `130`。原始日志模式不能与 `--json` 混用。需要机器可读数据时先取 `--path`。日志尚不存在时 `log --path` 返回失败。
 
 ## 10. 等待和停止：`wait`、`stop`
 

@@ -8,9 +8,14 @@ import { dashes, drawPlot, formatValue, lineColor, savePlot } from './trackPlot'
 import { ELAPSED, buildView, comparisonLabel, comparisonMetric, pointAt, type Card, type RunData, type Zoom } from './trackView'
 import { TrackOptions } from './TrackOptions'
 
-export default function TrackChart({ card, index, metrics, runs, revision, caption, resizing, focused, paused, toggleFocus, change, remove }: {
+// A panel shares only the cursor coordinate. Pointer movement never changes
+// the chart data, invalidates its canvas or triggers a network request.
+export type ChartGuides = Map<number, (axis: string, x: number | null) => void>
+
+export default function TrackChart({ card, index, guides, metrics, runs, revision, caption, resizing, focused, paused, toggleFocus, change, remove }: {
   card: Card
   index: number
+  guides: ChartGuides
   metrics: string[]
   runs: RunData[]
   revision: number
@@ -30,11 +35,12 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   const [zoom, setZoom] = useState<Zoom>()
   const [summary, setSummary] = useState(false)
   const [pin, setPin] = useState<{ slot: number; point: TrackPoint; owner: RunData[]; source?: object }>()
-  const [hover, updateHover] = useState<number | null>(null)
+  const [pointer, updateHover] = useState<number | null>(null)
+  const [linked, setLinked] = useState<number | null>(null)
   function setHover(x: number | null) { setPin(undefined); updateHover(x) }
   const [editing, setEditing] = useState(false)
   const [box, setBox] = useState<{ x: number; y: number; toX: number; toY: number }>()
-  const defaultTitle = runs[0].traces.get(card.metric)?.title
+  const defaultTitle = runs.find(r => r.traces.has(card.metric))?.traces.get(card.metric)?.title
   const named = card.title || defaultTitle
   const title = named || card.metric
   const cache = useMemo(() => ({}), [card, runs, zoom])
@@ -57,6 +63,14 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
     setHover(null)
   }
   const histogram = !!card.histogram
+  useLayoutEffect(() => {
+    setLinked(null)
+    if (histogram || !axisName) return
+    guides.set(index, (axis, x) => { if (axis === axisName) setLinked(x) })
+    return () => { guides.delete(index) }
+  }, [guides, index, axisName, histogram])
+  const hover = pointer ?? (linked !== null && lines.some(({ series: s }) =>
+    linked >= axisValue(s, s.points[0]) && linked <= axisValue(s, s.points[s.points.length - 1])) ? linked : null)
   const axis = axisName === ELAPSED ? t('Elapsed time (s)') : axisName || t('Sample')
   const palette = runs.length > 1 && !aggregating ? 0 : index
   const color = lineColor(palette, dark)
@@ -79,6 +93,15 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
   const focus = pinned ? pin!.point : series && hover !== null ? pointAt(primary, hover) :
     histogram && points.length ? points.reduce((best, p) => p.y > best.y ? p : best) : points[points.length - 1]
   const x = focus ? axisValue(series, focus) : 0
+  const guide = pointer !== null && focus && axisName && !histogram ? x : null
+  useLayoutEffect(() => {
+    if (guide === null) return
+    function broadcast(at: number | null) {
+      guides.forEach((show, peer) => { if (peer !== index) show(axisName, at) })
+    }
+    broadcast(guide)
+    return () => broadcast(null)
+  }, [guides, index, axisName, guide])
   const labels = all.map(line => {
     const p = line === primary ? focus : !histogram && hover === null ?
       line.series.points[line.series.points.length - 1] : pointAt(line, x)
@@ -284,7 +307,7 @@ export default function TrackChart({ card, index, metrics, runs, revision, capti
                 top: plot.y(p.y) - 9, left: plot.x(at) - guideX - 5 }} />)}
             </div>
           )}
-          {!resizing && hover !== null && plot && (
+          {!resizing && pointer !== null && plot && (
             <div className="track-tooltip" style={{
               width: tipWidth, left: `clamp(0px, ${tipLeft}px, 100% - ${tipWidth}px)`,
               top: `min(max(0px, ${tipTop}px), 100% - ${tipHeight}px)`,

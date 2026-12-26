@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from pyruns.utils.file_boundary import extended_io_path
 from pyruns.utils.file_io import read_bounded_bytes, regular_file_opener
 from pyruns.utils.gpu_wait import parse_gpu_wait_rule
 
@@ -80,7 +81,8 @@ def submission_payload_path(tasks_dir: str, token: str) -> str:
 def atomic_write_json(path: str, payload: dict[str, Any]) -> None:
     """Durably replace one small JSON control file."""
 
-    target = os.path.abspath(path)
+    # The temporary suffix can exceed MAX_PATH even when the final file fits.
+    target = extended_io_path(os.path.abspath(path))
     os.makedirs(os.path.dirname(target), exist_ok=True)
     temporary = f"{target}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
@@ -175,7 +177,7 @@ def read_submission_receipt(
     """Read a receipt only when its identity and task partition are exact."""
 
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(extended_io_path(path), "r", encoding="utf-8", opener=regular_file_opener) as handle:
             payload = json.load(handle)
     except (FileNotFoundError, OSError, ValueError, TypeError):
         return None
@@ -276,7 +278,7 @@ def abort_requested(path: str, *, token: str) -> bool:
     """Return whether a well-formed abort belongs to this submission."""
 
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(extended_io_path(path), "r", encoding="utf-8", opener=regular_file_opener) as handle:
             payload = json.load(handle)
     except (FileNotFoundError, OSError, ValueError, TypeError):
         return False
@@ -291,7 +293,7 @@ def abort_requested(path: str, *, token: str) -> bool:
 
 def remove_control_file(path: str) -> None:
     try:
-        os.remove(path)
+        os.remove(extended_io_path(path))
     except FileNotFoundError:
         pass
     except OSError:
@@ -356,7 +358,7 @@ def read_submission_payload(path: str, *, token: str) -> SubmissionPayload:
     """Read and strictly validate one bounded task submission payload."""
 
     expected_token = validate_submission_token(token)
-    with open(path, "rb", opener=regular_file_opener) as handle:
+    with open(extended_io_path(path), "rb", opener=regular_file_opener) as handle:
         raw = read_bounded_bytes(handle, MAX_SUBMISSION_PAYLOAD_BYTES + 1)
     if len(raw) > MAX_SUBMISSION_PAYLOAD_BYTES:
         raise ValueError(

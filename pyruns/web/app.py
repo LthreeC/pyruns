@@ -32,6 +32,8 @@ from fastapi.staticfiles import StaticFiles
 from omegaconf.errors import OmegaConfBaseException
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
+from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 from starlette.websockets import WebSocketState
 
@@ -515,8 +517,27 @@ def _frontend_dist_dir() -> Path | None:
     return None
 
 
+def _frontend_media_type(path: str | os.PathLike[str]) -> str:
+    # The UI is a known Vite bundle. Windows MIME registry reads can be denied
+    # in a sandbox and locally registered JS types can break module loading.
+    return {
+        ".html": "text/html", ".css": "text/css", ".js": "text/javascript",
+        ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
+        ".json": "application/json", ".woff2": "font/woff2",
+    }.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
 class _FrontendAssets(StaticFiles):
     """Vite changes the filename when a bundled script or stylesheet changes."""
+
+    def file_response(
+        self, full_path: str | os.PathLike[str], stat_result: os.stat_result, scope: Scope, status_code: int = 200,
+    ) -> Response:
+        response = FileResponse(full_path, stat_result=stat_result, status_code=status_code,
+                                media_type=_frontend_media_type(full_path))
+        if self.is_not_modified(response.headers, Headers(scope=scope)):
+            return NotModifiedResponse(response.headers)
+        return response
 
     async def get_response(self, path: str, scope: Scope) -> Response:
         response = await super().get_response(path, scope)
@@ -2510,12 +2531,12 @@ def create_app(
                 and inside_static
                 and requested is not None
                 and requested != dist_dir / "index.html"
-                and requested.exists()
                 and requested.is_file()
             ):
-                return FileResponse(requested)
+                return FileResponse(requested, media_type=_frontend_media_type(requested))
             return FileResponse(
                 dist_dir / "index.html",
+                media_type="text/html",
                 headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
             )
 

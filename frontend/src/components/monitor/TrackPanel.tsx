@@ -1,12 +1,12 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ChevronUp, ChevronsDownUp, ChevronsUpDown, GitCompareArrows, Pause, Play, Plus, RefreshCw, TriangleAlert } from 'lucide-react'
-import { getRunTracks } from '@/api'
+import { ApiError, getRunTracks } from '@/api'
 import { useTranslation } from '@/i18n'
 import { errorMessage } from '@/utils/errors'
 import { metricWarning } from '@/utils/metricWarnings'
 import { appendPage, appendTimes, metricNames, SERIES_LIMIT } from './trackSeries'
 import { ELAPSED, MAX_LINES, readCards, runLabel, type Card, type RunData, type RunRef } from './trackView'
-import TrackChart from './TrackChart'
+import TrackChart, { type ChartGuides } from './TrackChart'
 import { CurveDownload } from './TrackSummary'
 import { CompareTracks } from './TrackOptions'
 import TrackDivider from './TrackDivider'
@@ -78,11 +78,13 @@ function TrackReader({ data, enabled, live, refresh, changed, timed }: {
     const { signal } = controller
     let timer: number | undefined
     let lastPaint = 0
+    let retries = 0
     async function load() {
       try {
         const page = await getRunTracks(data.task, data.run, timed && !data.timeline ? '' : data.cursor, signal, timed)
         if (signal.aborted) return
         lastRefresh.current = refresh
+        retries = 0
         const follow = live ?? page.live ?? data.live
         const dirty = page.reset || data.cursor !== page.cursor || !!data.error || data.more !== page.more ||
           data.live !== follow || data.warnings?.join() !== page.warnings?.join()
@@ -106,7 +108,10 @@ function TrackReader({ data, enabled, live, refresh, changed, timed }: {
         data.error = errorMessage(err)
         data.more = false
         changed()
-        if (live ?? data.live) timer = window.setTimeout(load, 4000)
+        const temporary = !(err instanceof ApiError) || err.status >= 500 || [408, 429].includes(err.status)
+        // A first request may fail before a comparison has reported its live flag.
+        // Give transient failures one retry even on finished runs. Never retry a missing run forever.
+        if (temporary && ((live ?? data.live) || retries++ === 0)) timer = window.setTimeout(load, 4000)
       }
     }
     void load()
@@ -138,6 +143,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
   const [paused, setPaused] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [runs, setRuns] = useState(() => (initialRuns ?? [{ task, run }]).map(newRun))
+  const guides = useMemo<ChartGuides>(() => new Map(), [runs])
   const [comparing, setComparing] = useState(false)
   const [revision, setRevision] = useState(0)
   const changed = useCallback(() => setRevision(value => value + 1), [])
@@ -173,7 +179,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
     if (!following) setPaused(false)
   }, [following])
 
-  const metrics = useMemo(() => metricNames(runs[0].traces), [runs, revision])
+  const metrics = useMemo(() => [...new Set(runs.flatMap(r => metricNames(r.traces)))], [runs, revision])
   const layout: Card[] = useMemo(() => cards ?? metrics.slice(0, 2).map(metric => ({ metric, title: '' })), [cards, metrics])
   const limit = MAX_LINES - Math.max(0, ...layout.map(c => c.extra?.length ?? 0))
   const save = (next: Card[]) => {
@@ -183,7 +189,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
     }
   }
   const available = metrics.find(metric => !layout.some(card => card.metric === metric))
-  const label = run ? t('Run #{{run}}', { run }) : t('Charts')
+  const label = runs.length > 1 ? t('{{count}} runs', { count: runs.length }) : run ? t('Run #{{run}}', { run }) : t('Charts')
   const empty = !layout.length
   const action = following ? (paused ? t('Resume charts') : t('Pause charts')) : t('Refresh charts')
   const focused = focus !== null && layout[focus.index] !== undefined
@@ -226,7 +232,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
         </span>}
         <span className="truncate">
           {error || (paused ? t('Paused') : catchingUp ? t('Loading history…') :
-            runs[0].traces.size >= SERIES_LIMIT ? t('Showing the first {{limit}} series', { limit: SERIES_LIMIT }) :
+            runs.some(r => r.traces.size >= SERIES_LIMIT) ? t('Showing the first {{limit}} series', { limit: SERIES_LIMIT }) :
               t('{{count}} metrics', { count: metrics.length }))}
         </span>
         <button className="track-add" title={t('Compare runs')} aria-pressed={runs.length > 1} aria-label={t('Compare runs')}
@@ -276,7 +282,7 @@ export default memo(function TrackPanel({ workspace, task, run, visible, live, o
               const divider = !focused && index + 1 < layout.length
               return (
                 <Fragment key={keys.current[index]}>
-                  <TrackChart card={card} metrics={metrics} index={index} resizing={resizing} focused={focused}
+                  <TrackChart card={card} metrics={metrics} index={index} guides={guides} resizing={resizing} focused={focused}
                     toggleFocus={layout.length > 1 ? () => toggleFocus(index) : undefined}
                     runs={runs} revision={revision} caption={task + ' · ' + label}
                     paused={paused} change={next => save(layout.map((old, i) => i === index ? next : old))}

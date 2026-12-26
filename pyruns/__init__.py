@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import time
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -321,39 +320,14 @@ def ensure_config_default(root_dir: str | None = None):
     if root_dir is None:
         root_dir = ROOT_DIR
     path = os.path.join(root_dir, CONFIG_DEFAULT_FILENAME)
+    from .utils.file_io import atomic_create_bytes
     from .utils.info_io import _path_is_link_or_reparse, validate_workspace_directory
 
     validate_workspace_directory(root_dir)
     os.makedirs(root_dir, exist_ok=True)
     validate_workspace_directory(root_dir)
-    if os.path.lexists(path):
-        if _path_is_link_or_reparse(path) or not os.path.isfile(path):
-            raise ValueError(
-                f"{CONFIG_DEFAULT_FILENAME} must be a regular file, not a link or directory: {path}"
-            )
-        return path
-
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{CONFIG_DEFAULT_FILENAME}.",
-        suffix=".tmp",
-        dir=root_dir,
-        text=True,
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write("# task config here")
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(tmp_path, path)
-        except FileExistsError:
-            pass
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
+    if not os.path.lexists(path):
+        atomic_create_bytes(path, b"# task config here")
     if os.path.lexists(path):
         if _path_is_link_or_reparse(path) or not os.path.isfile(path):
             raise ValueError(

@@ -177,12 +177,11 @@ class TaskGenerator:
         except ValueError:
             logger.warning("Refusing to clean through an unsafe tasks root: %s", self.root_dir)
             return False
-        root = os.path.abspath(self.root_dir)
-        target = os.path.abspath(task_dir)
+        root = extended_io_path(os.path.abspath(self.root_dir))
+        target = extended_io_path(os.path.abspath(task_dir))
         if os.path.normcase(os.path.dirname(target)) != os.path.normcase(root):
             logger.warning("Refusing to clean task path outside tasks root: %s", task_dir)
             return False
-        target = extended_io_path(target)
         if not os.path.lexists(target):
             return True
 
@@ -336,9 +335,12 @@ class TaskGenerator:
             staging_dir = ""
             staging_identity: tuple[int, int] | None = None
             try:
-                staging_dir = str(
-                    create_inherited_temp_dir(STAGED_TASK_PREFIX, parent=self.root_dir)
-                )
+                # Staging includes a random directory and temporary filenames
+                # that can exceed MAX_PATH even for a short final task name.
+                # Keep the public task path in its normal, portable spelling.
+                staging_dir = str(create_inherited_temp_dir(
+                    STAGED_TASK_PREFIX, parent=extended_io_path(self.root_dir),
+                ))
                 staging_identity = self._path_identity(staging_dir)
                 if staging_identity is None:
                     raise OSError(f"Could not verify private task directory: {staging_dir}")

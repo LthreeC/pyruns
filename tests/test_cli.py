@@ -1537,7 +1537,7 @@ def test_follow_task_retries_final_log_until_size_is_stable(monkeypatch):
         lambda _task, **_kwargs: commands._LogReference("run1.log", 1, "run"),
     )
 
-    def read_log(_path, offset):
+    def read_log(_path, offset, _progress, *, cursor):
         calls.append(offset)
         return next(offsets)
 
@@ -1579,7 +1579,7 @@ def test_follow_task_reads_only_new_queue_bytes_and_expected_run(monkeypatch):
         ),
     )
 
-    def read_log(path, offset):
+    def read_log(path, offset, _progress, *, cursor):
         reads.append((path, offset))
         return offset
 
@@ -1672,13 +1672,14 @@ def test_follow_task_redraws_complete_gpu_refresh_without_leaving_old_rows(tmp_p
                 handle.write("\rshort wait")
         return {"status": status}
 
+    def reference(_task, *, run_index=None, info=None):
+        if run_index is None:
+            assert info == {"status": "queued"}
+            return commands._LogReference(str(queue), None, "queue")
+        return commands._LogReference(str(log), run_index, "run")
+
     monkeypatch.setattr(commands, "_bound_task_record", record)
-    monkeypatch.setattr(
-        commands, "_resolve_log_reference",
-        lambda _task, run_index=None: commands._LogReference(
-            str(queue if run_index is None else log), run_index, "queue" if run_index is None else "run",
-        ),
-    )
+    monkeypatch.setattr(commands, "_resolve_log_reference", reference)
     monkeypatch.setattr(commands, "time", SimpleNamespace(sleep=lambda _seconds: None, monotonic=time.monotonic))
 
     result = commands._follow_task(

@@ -166,6 +166,20 @@ def test_cold_search_sorts_matches_only_and_shares_live_workspace_counts(manager
         assert manager._task_page_cache == {}
 
 
+def test_results_order_changes_only_when_paging_can_shift(manager):
+    def stamp(offset):
+        return manager.result_page(offset, 1, sources=None, brief=False)[2]
+
+    first = stamp(0)
+    assert stamp(1) == first
+    task = manager._tasks_by_name["task10"]
+    update_task_metadata(task["dir"], lambda info: info.update(status="completed"))
+    manager.load_task_by_name("task10")
+    assert stamp(1) == first
+    assert manager.set_task_pinned("task10", True)[0]
+    assert stamp(1) != first
+
+
 def test_first_status_filter_sorts_its_candidates_only_and_reuses_other_views(manager):
     task = manager._tasks_by_name["task2"]
     updated = update_task_metadata(task["dir"], lambda info: info.update(status="failed"))

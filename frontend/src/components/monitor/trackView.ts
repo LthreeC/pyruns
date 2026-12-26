@@ -229,7 +229,7 @@ function distribution(card: Card, runs: RunData[], cache: ViewCache) {
   let low = Infinity, high = -Infinity
   runs.forEach((run, slot) => {
     const series = run.traces.get(comparisonMetric(card, run))
-    if (!series?.points.length || run.error) { issues.add('missing'); return }
+    if (!series?.points.length) { issues.add('missing'); return }
     if (!series.raw) { issues.add('limit'); return }
     for (const p of series.points) {
       low = Math.min(low, p.y)
@@ -283,7 +283,7 @@ export function buildView(card: Card, runs: RunData[], zoom?: Zoom, cache: ViewC
   const extras = aggregating ? [] : card.extra ?? []
   function add(run: RunData, metric: string, slot: number, label: string) {
     const data = run.traces.get(metric)
-    if (!data?.points.length || run.error) { issues.add('missing'); return }
+    if (!data?.points.length || (aggregating && run.error)) { issues.add('missing'); return }
     const name = card.axis === undefined ? data.axis : card.axis || ''
     const axis = name === ELAPSED ? run.timeline?.axes.get(metric) : name ? run.traces.get(name) : undefined
     if (name && (!axis || axis.count !== data.count || !axis.ordered)) {

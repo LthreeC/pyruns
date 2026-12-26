@@ -357,23 +357,41 @@ export interface RunResult extends RunStatus {
   start_time?: string
   duration_seconds?: number
   record: Record<string, unknown>
-  checkpoints: { key: string; path: string; metrics: Record<string, number> }[]
+  checkpoints: { key: string; path: string; metrics: Record<string, number | string> }[]
 }
 
 export async function fetchRunResults<B extends boolean>(
   brief: B, sources: string[] | null, signal: AbortSignal,
+  progress?: (done: number, total: number, preview?: (B extends true ? RunStatus : RunResult)[]) => void,
 ) {
   type Item = B extends true ? RunStatus : RunResult
   const rows = new Map<string, Item>()
   const query = new URLSearchParams({ brief: String(brief), limit: brief ? '2000' : '100' })
   if (sources !== null) query.set('sources', sources.join(','))
+  const root = workspaceContext.root
+  let total: number | undefined
+  let order: string | undefined
   let offset = 0
   for (;;) {
-    const page = await request<{ items: Item[]; next: number; total: number }>(
+    signal.throwIfAborted()
+    const page = await request<{ items: Item[]; next: number; total: number; order?: string }>(
       `/api/results?${query}&offset=${offset}`, { signal },
     )
+    signal.throwIfAborted()
+    // A shifted offset can silently omit runs. Never offer a mixed table for export.
+    if (workspaceContext.root !== root || (total !== undefined && (page.total !== total || page.order !== order))
+        || (page.next <= offset && offset < page.total)) {
+      throw new ApiError(409, 'The task list changed. Refresh results.', null)
+    }
+    total = page.total
+    order = page.order
+    const before = rows.size
     for (const row of page.items) rows.set(brief ? row.task : row.task + '@' + row.run, row)
-    if (page.next >= page.total || page.next <= offset) return Array.from(rows.values())
+    if (rows.size !== before + page.items.length) throw new ApiError(409, 'The task list changed. Refresh results.', null)
+    if (page.next >= page.total) return Array.from(rows.values())
+    // Paint once, then use larger pages. Do not copy and re-sort the whole table per response.
+    progress?.(page.next, page.total, offset === 0 ? page.items : undefined)
+    if (!brief) query.set('limit', '1000')
     offset = page.next
   }
 }

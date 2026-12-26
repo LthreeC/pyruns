@@ -66,7 +66,13 @@ def atomic_create_bytes(path: str, data: bytes) -> bool:
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            os.link(temporary, path)
+            # Windows rename refuses to replace an existing destination and
+            # also works on volumes that do not allow hard links. POSIX rename
+            # would overwrite the winner of a concurrent create.
+            if os.name == "nt":
+                os.rename(temporary, path)
+            else:
+                os.link(temporary, path)
         except FileExistsError:
             return False
         return True

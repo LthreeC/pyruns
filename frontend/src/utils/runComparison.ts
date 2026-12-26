@@ -1,6 +1,11 @@
 import type { RunSummary } from '@/types'
 import { parseTaskTimestampMillis } from './taskRuntime'
 
+export function signedDelta(value: string | number): string {
+  const text = typeof value === 'string' ? value : String(Number(value.toPrecision(8)))
+  return text.startsWith('-') || text === '0' ? text : '+' + text
+}
+
 export function comparisonValue(value: unknown, quoteStrings = false): string {
   if (value === undefined) return 'Not recorded'
   if (value === null) return 'null'
@@ -16,8 +21,8 @@ export function metricRows(left: unknown, right: unknown) {
   const a = left && typeof left === 'object' && !Array.isArray(left) ? left as Record<string, unknown> : { Record: left }
   const b = right && typeof right === 'object' && !Array.isArray(right) ? right as Record<string, unknown> : { Record: right }
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].sort().map(key => {
-    const before = comparisonValue(a[key], true)
-    const after = comparisonValue(b[key], true)
+    const before = comparisonValue(Object.prototype.hasOwnProperty.call(a, key) ? a[key] : undefined, true)
+    const after = comparisonValue(Object.prototype.hasOwnProperty.call(b, key) ? b[key] : undefined, true)
     const delta = typeof a[key] === 'number' && typeof b[key] === 'number'
       ? (b[key] as number) - (a[key] as number) : null
     return {

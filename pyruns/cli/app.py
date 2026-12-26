@@ -840,15 +840,15 @@ def build_parser(
 
     diff = command(
         "diff",
-        help_text="compare two saved input snapshots",
-        description="Compare saved configuration, task environment overrides, interpreter and working directory.",
+        help_text="compare run inputs or recorded results",
+        description="Compare saved inputs, or use --results to compare pyr.record() fields for any two runs.",
         epilog=_example_block(
-            program, "-w train diff baseline@1 baseline@2", "-w train diff baseline@1 candidate@1 --json",
+            program, "-w train diff baseline@1 baseline@2", "-w shell diff baseline@1 candidate@1 --results --json",
             notes=(
                 "Both references require @RUN and belong to the selected workspace.",
                 "Python configuration runs save input snapshots. New shell runs share one task script.",
-                "For shell results use 'export TASK -f json' or 'show TASK@RUN --json'.",
-                "Returns 0 for a successful comparison (including differences), 1 if an input is unavailable.",
+                "--results shows the union of recorded fields. Numeric delta = right minus left.",
+                "Returns 0 for a comparison, 1 for a missing input or if neither run recorded fields.",
                 "Snapshots contain task inputs, not external files or all inherited environment variables.",
                 "Large diffs are shortened (256 KiB / 4000 lines); --json reports truncated.",
                 "Check selected_run.input in 'show TASK@RUN --json'. A null value means no snapshot.",
@@ -857,6 +857,7 @@ def build_parser(
     )
     diff.add_argument("left", metavar="TASK@RUN", help="first run")
     diff.add_argument("right", metavar="TASK@RUN", help="second run")
+    diff.add_argument("--results", action="store_true", help="compare recorded parameters and scores instead of inputs")
 
     logs = command(
         "log",
@@ -1451,6 +1452,7 @@ def _main(
                     "In JSON, notes includes My notes and Script records across runs. "
                     "selected_run.record contains this run's summary. Repeating a field replaces its value "
                     "within the run. Use record() for key parameters and results. "
+                    f"Compare two runs with '{program} -w shell diff example@1 candidate@1 --results'. "
                     f"Use '{program} help track' for curves.\n\n"
                     "Use A_score and B_score for separate summaries. To link a saved model "
                     "to its score, give all fields the same prefix in one call. "

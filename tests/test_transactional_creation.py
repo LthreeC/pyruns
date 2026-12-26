@@ -68,7 +68,7 @@ def test_create_task_is_complete_before_atomic_publish(tmp_path, monkeypatch):
         source_path = Path(source)
         destination_path = Path(destination)
         if source_path.name.startswith(".pyruns-task-"):
-            assert source_path.parent == tasks_root
+            assert source_path.parent.samefile(tasks_root)
             assert destination_path == tasks_root / "alpha"
             assert not destination_path.exists()
             assert (source_path / "task_info.json").is_file()
@@ -92,6 +92,19 @@ def test_create_task_is_complete_before_atomic_publish(tmp_path, monkeypatch):
     )
     assert saved_info["name"] == "alpha"
     assert list(tasks_root.iterdir()) == [Path(task["dir"])]
+
+
+def test_nested_device_tasks_keep_short_public_paths_and_publish_both_payloads(tmp_path):
+    # Only the temporary staging files exceed the traditional 260 characters.
+    root = tmp_path / ("x" * max(1, 166 - len(str(tmp_path)))) / "_pyruns_" / "_shell_" / "tasks-workstation-123456789abc"
+    generator = TaskGenerator(root_dir=str(root))
+    shell = generator.create_shell_task("shell", "echo hello", exact_name=True)
+    config = generator.create_task("config", {"seed": 42}, exact_name=True)
+    assert shell["dir"] == str(root / "shell")
+    assert config["dir"] == str(root / "config")
+    assert (root / "shell" / shell["config_file"]).read_text(encoding="utf-8") == "echo hello"
+    assert yaml.safe_load((root / "config" / CONFIG_FILENAME).read_text(encoding="utf-8")) == {"seed": 42}
+    assert {p.name for p in root.iterdir()} == {"shell", "config"}
 
 
 def test_concurrent_creators_choose_distinct_names_at_publish(tmp_path, monkeypatch):

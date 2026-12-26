@@ -85,6 +85,7 @@ pyr.record(split="validation", acc=92.0)
 - 以上两次调用留下一个笔记段落，本轮摘要为 `{"split": "validation", "acc": 92.0}`。再次传文本会追加新段落；同名摘要字段取本轮最后一次写入的值。
 - 文本和手写笔记共同保存在任务目录 `task_info.json` 的 `notes` 字段中。Notes 总容量为 100 万字符，空间不足时保留原文、跳过整段并提示，同行的有效摘要字段仍会写入。适合实验结论和阶段备注，持续输出请用运行日志。
 - 第 N 轮的摘要在 `records[N-1]`。Manager 或 Monitor 的任务详情 → Info → 运行历史可查看该轮的 Record；Notes 页上方可编辑「我的笔记」，下方按轮次查看脚本记录。在终端用 `pyr show TASK@1` 查看，或用 `pyr export TASK -f csv` 将各轮摘要导成表。
+- 用 `pyr -w shell diff demo@1 demo@2 --results` 对比两轮的摘要。要让某个参数参与对比，请把它作为命名字段传给 `record`，例如 `pyr.record("训练完成", lr=lr, score=score)`。文本消息只写入笔记。
 - 在非 Pyruns 环境下会静默返回
 - 持久化失败会在任务日志中输出一次去重 warning，但不会终止用户实验
 

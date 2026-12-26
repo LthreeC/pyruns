@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { RunResult } from '@/api'
-import { fieldValue, groupResults, matchesField, resultKeys, sortResults } from './runResults'
+import { fieldValue, filterResults, groupResults, matchesField, resultKeys, resultsCsv, sortResults } from './runResults'
 
 function row(task: string, record: RunResult['record']): RunResult {
   return { task, record, run: 1, status: 'completed', warnings: [], checkpoints: [] }
@@ -12,6 +12,33 @@ const rows = [
   row('task4', { method: 'A', set: 'dev', score: null }),
   row('task5', { method: 'B', set: 'dev', score: '5' }),
 ]
+it('combines criteria, keeps data types distinct and exports the visible fields in order', () => {
+  const matched = filterResults(rows, 'completed', [
+    { field: 'set', query: '=dev' }, { field: 'score', query: '>= 2' }, { field: '', query: 'TASK' },
+  ])
+  expect(matched).toEqual(rows.slice(0, 2))
+  const view = sortResults(groupResults(matched, [], []), { key: 'score', field: true, desc: true }, [])
+  expect(resultsCsv(view, [], ['score'])).toBe(
+    'task,run,status,start_time,duration_seconds,record.score\r\ntask2,1,completed,,,4\r\ntask1,1,completed,,,2\r\n')
+  const groups = groupResults(rows, ['set'], ['score'])
+  expect(resultsCsv(groups, ['set'], ['score'])).toBe(
+    'runs,group.set,mean.score,sd.score,n.score\r\n4,dev,3,1,2\r\n1,test,1,0,1\r\n')
+  expect(groupResults([undefined, null, '—', '1', 1].map((v, i) => row(String(i), { v })), ['v'], [])).toHaveLength(5)
+})
+it('protects spreadsheet formulas, quotes and newlines without changing numeric negatives', () => {
+  const items = groupResults([row('=1+2', { name: '  @test', score: -3, note: 'a,\n"b"', task: 'other' })], [], [])
+  const text = resultsCsv(items, [], ['name', 'score', 'note', 'task'])
+  expect(text).toContain('record.name,record.score,record.note,record.task\r\n')
+  expect(text).toContain("'=1+2,1,completed,,,'  @test,-3,\"a,\n\"\"b\"\"\",other\r\n")
+})
+it('avoids overflow in population statistics and breaks equal values by task then run', () => {
+  const big = Number.MAX_VALUE
+  const data = [row('a', { score: big }), row('b', { score: -big })]
+  expect(groupResults(data, ['method'], ['score'])[0].stats.get('score')).toEqual({ count: 2, mean: 0, sd: big })
+  const ties = [row('t2', {}), row('t10', {}), { ...row('t2', {}), run: 2 }]
+  expect(sortResults(groupResults(ties, [], []), { key: 'start_time', desc: true }, []).map(x => x.id))
+    .toEqual(['t10@1', 't2@2', 't2@1'])
+})
 it('includes missing runs in group sizes without treating nulls or strings as numbers', () => {
   const group = ['method', 'set']
   const grouped = groupResults(rows, group, ['score'])

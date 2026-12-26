@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -120,6 +121,41 @@ def metric_fields(data: dict[str, Any], operation: str, prefix: str = "") -> dic
             fields = data.copy()
         fields[prefix + key] = _scalar(value, operation, key)
     return fields
+
+
+def comparison_metric_rows(left: Any, right: Any) -> list[dict[str, Any]]:
+    """Format metrics before JSON transport can round large integers in browsers."""
+    def fields(value: Any) -> dict[str, Any]:
+        if value is None:
+            return {}
+        return value if isinstance(value, dict) else {"Record": value}
+
+    missing = object()
+
+    def display(value: Any) -> str:
+        if value is missing:
+            return "Not recorded"
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+
+    before, after = fields(left), fields(right)
+    rows = []
+    for key in sorted(before.keys() | after.keys()):
+        a, b = before.get(key, missing), after.get(key, missing)
+        left_text, right_text = display(a), display(b)
+        delta = None
+        if type(a) is int and type(b) is int:
+            delta = str(b - a)
+        elif type(a) in (int, float) and type(b) in (int, float):
+            # Mixing a float with an unsafe integer loses precision or overflows.
+            if not any(type(value) is int and abs(value) > 2**53 - 1 for value in (a, b)):
+                difference = b - a
+                if math.isfinite(difference):
+                    delta = format(difference, ".8g")
+        rows.append({
+            "key": key, "left": left_text, "right": right_text,
+            "changed": left_text != right_text, "delta": delta,
+        })
+    return rows
 
 
 def _checkpoint_order(item: Any) -> list:

@@ -213,21 +213,24 @@ def read_task_payload_snapshot(
     resolved_paths: dict[str, str | None] = {} if _resolved_paths is None else _resolved_paths
     try:
         config_path = resolve_task_payload_path(task_dir, config_file, _resolved_paths=resolved_paths)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         return TaskPayloadSnapshot(task_kind, _empty_config(), "", str(exc), None)
 
-    if not os.path.exists(config_path):
-        return TaskPayloadSnapshot(task_kind, _empty_config(), "", f"{config_file} is missing", None)
-
-    signature = None
     try:
         raw, signature = _read_payload_bytes(
             config_path, MAX_TASK_PAYLOAD_BYTES, _boundary=resolved_paths[_workspace_abspath(task_dir)],
         )
+    except FileNotFoundError:
+        return TaskPayloadSnapshot(task_kind, _empty_config(), "", f"{config_file} is missing", None)
+    except (OSError, ValueError) as exc:
+        return TaskPayloadSnapshot(task_kind, _empty_config(), "", str(exc), None)
+    try:
         text = _decode_payload_text(raw, config_path, MAX_TASK_PAYLOAD_BYTES)
         del raw
         if task_kind == TASK_KIND_SHELL:
-            return TaskPayloadSnapshot(task_kind, _empty_config(), text, "", signature)
+            # A read-only Shell preview has no YAML. Avoid constructing an
+            # empty OmegaConf tree for every script in a large workspace.
+            return TaskPayloadSnapshot(task_kind, {} if config_view else _empty_config(), text, "", signature)
         parse = load_config_view_text if config_view else load_config_text
         parsed = parse(text)
         if not isinstance(parsed, DictConfig) and not (config_view and isinstance(parsed, dict)):
