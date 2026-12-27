@@ -523,6 +523,20 @@ export const updateEnv = (name: string, env: Record<string, any>, expectedEnv: R
     body: JSON.stringify({ env, expected_env: expectedEnv, expected_task_identity: expectedTaskIdentity ?? undefined }),
   })
 
+export const updateGpuQueue = (
+  name: string,
+  rule: string | null,
+  expectedRule: string | null,
+  expectedTaskIdentity?: string | null,
+) => request<{ ok: boolean; task: Task }>(`/api/tasks/${encodeURIComponent(name)}/gpu-queue?include_tracks=false`, {
+  method: 'PATCH',
+  body: JSON.stringify({
+    rule,
+    expected_rule: expectedRule,
+    expected_task_identity: expectedTaskIdentity ?? undefined,
+  }),
+})
+
 export const renameTask = (name: string, newName: string) =>
   request<{ ok: boolean; task: Task }>(`/api/tasks/${encodeURIComponent(name)}/rename?include_tracks=false`, {
     method: 'POST',

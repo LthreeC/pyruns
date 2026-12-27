@@ -13,7 +13,7 @@ import {
 } from 'react'
 import {
   X, FileText, Settings, StickyNote, Variable, Save, Pencil, Check, Plus, Loader2, AlertCircle, CheckCircle2,
-  ChevronDown,
+  ChevronDown, Gauge, Globe2, SlidersHorizontal,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { stringify as yamlStringify } from 'yaml'
@@ -42,9 +42,11 @@ interface Props {
   onRefresh: () => void
 }
 
-type Tab = 'info' | 'config' | 'notes' | 'env'
+type Tab = 'info' | 'config' | 'notes' | 'env' | 'queue'
 type EnvPair = { id: string; key: string; value: string }
 type EnvSaveStatus = 'idle' | 'saved' | 'error'
+type GpuQueueMode = 'inherit' | 'custom'
+type GpuQueueSaveStatus = 'idle' | 'saved' | 'error'
 
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
@@ -99,6 +101,11 @@ function copyEnv(env: Record<string, string> = {}) {
   return Object.fromEntries(
     Object.entries(env || {}).map(([key, value]) => [key, String(value)])
   )
+}
+
+function getGpuQueueMode(rule: string | null | undefined): GpuQueueMode {
+  if (!rule) return 'inherit'
+  return 'custom'
 }
 
 function getDuplicateEnvKeys(envPairs: EnvPair[]): Set<string> {
@@ -180,6 +187,12 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
   const [envSaveStatus, setEnvSaveStatus] = useState<EnvSaveStatus>('idle')
   const [envSaveError, setEnvSaveError] = useState('')
   const [pendingEnvFocusId, setPendingEnvFocusId] = useState<string | null>(null)
+  const [gpuQueueMode, setGpuQueueMode] = useState<GpuQueueMode>(() => getGpuQueueMode(task.gpu_queue))
+  const [gpuQueueRule, setGpuQueueRule] = useState(() => task.gpu_queue || '')
+  const [gpuQueueDirty, setGpuQueueDirty] = useState(false)
+  const [gpuQueueConflict, setGpuQueueConflict] = useState(false)
+  const [gpuQueueSaveStatus, setGpuQueueSaveStatus] = useState<GpuQueueSaveStatus>('idle')
+  const [gpuQueueSaveError, setGpuQueueSaveError] = useState('')
   const [panelWidth, setPanelWidth] = useState(readStoredPanelWidth)
   const [resizingPanel, setResizingPanel] = useState(false)
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false)
@@ -198,10 +211,13 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
   const notesDraftRevisionRef = useRef(0)
   const notesSaveIdRef = useRef<string | undefined>(undefined)
   const envDraftRevisionRef = useRef(0)
+  const gpuQueueDraftRevisionRef = useRef(0)
   const envBaseRef = useRef(copyEnv(task.env || {}))
+  const gpuQueueBaseRef = useRef<string | null>(task.gpu_queue ?? null)
   const notesBaseRef = useRef(manual)
   const notesRevisionRef = useRef(task.notes_revision ?? '')
   const envTaskIdentityRef = useRef(task.task_identity)
+  const gpuQueueTaskIdentityRef = useRef(task.task_identity)
   const notesTaskIdentityRef = useRef(task.task_identity)
   const notify = useToastStore(state => state.notify)
   const setTaskDetailDraftDirty = useTaskDetailDraftStore(state => state.setDirty)
@@ -251,6 +267,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     notesDraftRevisionRef.current += 1
     notesSaveIdRef.current = undefined
     envDraftRevisionRef.current += 1
+    gpuQueueDraftRevisionRef.current += 1
     setTab('info')
     setNotes(manual)
     setEnvPairs(buildEnvPairs(task))
@@ -266,12 +283,20 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setEnvSaveStatus('idle')
     setEnvSaveError('')
     setPendingEnvFocusId(null)
+    setGpuQueueMode(getGpuQueueMode(task.gpu_queue))
+    setGpuQueueRule(task.gpu_queue || '')
+    setGpuQueueDirty(false)
+    setGpuQueueConflict(false)
+    setGpuQueueSaveStatus('idle')
+    setGpuQueueSaveError('')
     setDiscardConfirmOpen(false)
     notesBaseRef.current = manual
     notesRevisionRef.current = task.notes_revision ?? ''
     envBaseRef.current = copyEnv(task.env || {})
+    gpuQueueBaseRef.current = task.gpu_queue ?? null
     notesTaskIdentityRef.current = task.task_identity
     envTaskIdentityRef.current = task.task_identity
+    gpuQueueTaskIdentityRef.current = task.task_identity
   }, [task.name, displayName])
 
   useEffect(() => () => {
@@ -301,6 +326,18 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setEnvConflict(false)
     setEnvPairs(buildEnvPairs(task))
   }, [task.name, task.env, task.task_identity, envDirty])
+
+  useEffect(() => {
+    if (gpuQueueDirty || previousTaskNameRef.current !== task.name) {
+      return
+    }
+    gpuQueueBaseRef.current = task.gpu_queue ?? null
+    gpuQueueTaskIdentityRef.current = task.task_identity
+    setGpuQueueMode(getGpuQueueMode(task.gpu_queue))
+    setGpuQueueRule(task.gpu_queue || '')
+    setGpuQueueConflict(false)
+    setGpuQueueSaveError('')
+  }, [task.name, task.gpu_queue, task.task_identity, gpuQueueDirty])
 
   useEffect(() => {
     if (!pendingEnvFocusId) {
@@ -388,6 +425,14 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setEnvDirty(true)
     setEnvSaveStatus('idle')
     setEnvSaveError('')
+  }, [])
+
+  const markGpuQueueDirty = useCallback(() => {
+    gpuQueueDraftRevisionRef.current += 1
+    setGpuQueueDirty(true)
+    setGpuQueueConflict(false)
+    setGpuQueueSaveStatus('idle')
+    setGpuQueueSaveError('')
   }, [])
 
   const handleSaveNotes = useCallback(async () => {
@@ -547,6 +592,74 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     }
   }, [task.name, task.task_identity, envPairs, onTaskUpdated, onRefresh])
 
+  const handleSaveGpuQueue = useCallback(async () => {
+    const nextRule = gpuQueueMode === 'inherit' ? null : gpuQueueRule.trim()
+    if (gpuQueueMode === 'custom' && !nextRule) {
+      setGpuQueueSaveStatus('error')
+      setGpuQueueSaveError(t('Enter a GPU Queue rule or type off.'))
+      return
+    }
+
+    const requestId = ++taskRequestSeqRef.current
+    const taskName = task.name
+    const taskIdentity = task.task_identity
+    const requestIsCurrent = () => requestId === taskRequestSeqRef.current
+      && currentTaskNameRef.current === taskName && currentTaskIdentityRef.current === taskIdentity
+    const draftRule = nextRule
+    const draftRevision = gpuQueueDraftRevisionRef.current
+    const expectedRule = gpuQueueBaseRef.current
+    const expectedIdentity = gpuQueueTaskIdentityRef.current
+    setSaving(true)
+    setGpuQueueSaveStatus('idle')
+    setGpuQueueSaveError('')
+    try {
+      const response = await api.updateGpuQueue(taskName, draftRule, expectedRule, expectedIdentity)
+      if (!requestIsCurrent()) return
+      const savedRule = response.task.gpu_queue ?? null
+      gpuQueueBaseRef.current = savedRule
+      onTaskUpdated(response.task)
+      setGpuQueueConflict(false)
+      if (gpuQueueDraftRevisionRef.current === draftRevision) {
+        setGpuQueueMode(getGpuQueueMode(savedRule))
+        setGpuQueueRule(savedRule || '')
+        setGpuQueueDirty(false)
+        setGpuQueueSaveStatus('saved')
+      }
+      onRefresh()
+    } catch (err) {
+      if (!requestIsCurrent()) return
+      if (err instanceof api.ApiError && err.status === 409 && !api.isWorkspaceChangedError(err)) {
+        try {
+          const latestTask = await api.getTask(taskName, true)
+          if (!requestIsCurrent()) return
+          if (expectedIdentity && latestTask.task_identity !== expectedIdentity) {
+            setGpuQueueSaveStatus('error')
+            setGpuQueueSaveError(t('This task was replaced. Close and reopen task details before editing the new task.'))
+            onRefresh()
+            return
+          }
+          gpuQueueBaseRef.current = latestTask.gpu_queue ?? null
+          gpuQueueTaskIdentityRef.current = latestTask.task_identity
+        } catch {
+          if (!requestIsCurrent()) return
+          setGpuQueueSaveStatus('error')
+          setGpuQueueSaveError(t('Newer GPU Queue settings exist, but the latest version could not be loaded. Retry Save before replacing anything.'))
+          onRefresh()
+          return
+        }
+        setGpuQueueConflict(true)
+        setGpuQueueSaveStatus('error')
+        setGpuQueueSaveError('')
+        onRefresh()
+        return
+      }
+      setGpuQueueSaveStatus('error')
+      setGpuQueueSaveError(errorMessage(err))
+    } finally {
+      if (requestId === taskRequestSeqRef.current) setSaving(false)
+    }
+  }, [gpuQueueDirty, gpuQueueMode, gpuQueueRule, onRefresh, onTaskUpdated, task.name, task.task_identity])
+
   function requestClose() {
     if (hasUnsavedChanges) {
       setDiscardConfirmOpen(true)
@@ -578,11 +691,11 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
       setRenaming(false)
       return
     }
-    if (notesDirty || envDirty) {
+    if (notesDirty || envDirty || gpuQueueDirty) {
       notify({
         tone: 'info',
         title: t("Save task details before renaming"),
-        detail: t("Save or discard the Notes and Env changes first."),
+        detail: t("Save or discard the Notes, Env, and GPU Queue changes first."),
       })
       return
     }
@@ -607,13 +720,14 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
         setRenaming(false)
       }
     }
-  }, [clearTaskDetailDraft, displayName, envDirty, task.name, newName, notesDirty, onRefresh, onClose, notify])
+  }, [clearTaskDetailDraft, displayName, envDirty, gpuQueueDirty, task.name, newName, notesDirty, onRefresh, onClose, notify])
 
   const tabs: { key: Tab; label: string; icon: ComponentType<{ className?: string }> }[] = [
     { key: 'info', label: 'Info', icon: FileText },
     { key: 'config', label: 'Config', icon: Settings },
     { key: 'notes', label: 'Notes', icon: StickyNote },
-    { key: 'env', label: 'Env', icon: Variable },
+    { key: 'env', label: 'Environment', icon: Variable },
+    { key: 'queue', label: 'GPU Queue', icon: Gauge },
   ]
   const duplicateEnvKeys = getDuplicateEnvKeys(envPairs)
   const envValidationMessage = getEnvValidationMessage(envPairs)
@@ -634,6 +748,20 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
       : envDirty
         ? t("Save environment variables")
         : t("No environment changes to save"))
+  const gpuQueueValidationMessage = gpuQueueMode === 'custom' && !gpuQueueRule.trim()
+    ? t('Enter a GPU Queue rule or type off.')
+    : ''
+  const gpuQueueSaveDisabled = saving || !gpuQueueDirty || Boolean(gpuQueueValidationMessage)
+  const gpuQueueSaveButtonLabel = saving
+    ? t('Saving...')
+    : gpuQueueConflict
+      ? t('Replace GPU Queue')
+      : gpuQueueSaveStatus === 'saved'
+        ? t('Saved')
+        : t('Save')
+  const gpuQueueFeedback = gpuQueueValidationMessage
+    || (gpuQueueConflict ? t('Another editor saved newer GPU Queue settings. Your draft is unchanged.') : gpuQueueSaveError)
+  const gpuQueueFeedbackIsError = gpuQueueConflict || gpuQueueSaveStatus === 'error' || Boolean(gpuQueueValidationMessage)
   const notesActionLabel = notesConflict === 'saved' ? t('Discard draft and use saved version')
     : notesConflict === 'merged' ? t('Save combined notes')
     : notesConflict === 'draft' ? t('Replace saved notes with draft')
@@ -643,7 +771,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
     setNotesConflict(version)
   }
   const renameDirty = renaming && newName.trim() !== '' && newName.trim() !== task.name
-  const hasUnsavedChanges = notesDirty || envDirty || renameDirty
+  const hasUnsavedChanges = notesDirty || envDirty || gpuQueueDirty || renameDirty
 
   useLayoutEffect(() => {
     setTaskDetailDraftDirty(task.name, hasUnsavedChanges)
@@ -956,11 +1084,127 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
               {records && <ScriptRecords records={records} />}
             </div>
           )}
+          {tab === 'queue' && (
+            <div className="space-y-4">
+              <section className="space-y-3 border-b border-border-subtle pb-4" aria-labelledby="task-gpu-queue-heading">
+                <div className="space-y-1">
+                  <h3 id="task-gpu-queue-heading" className="text-sm font-semibold text-txt-primary">{t('GPU Queue')}</h3>
+                  <p className="text-xs leading-5 text-txt-secondary">{t('Choose where this task gets its GPU Queue rule. A CLI rule still applies only to that run.')}</p>
+                </div>
+                <div role="radiogroup" aria-label={t('Task GPU Queue')} className="grid gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={gpuQueueMode === 'inherit'}
+                    onClick={() => {
+                      setGpuQueueMode('inherit')
+                      markGpuQueueDirty()
+                    }}
+                    className={clsx(
+                      'group min-h-[78px] border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
+                      gpuQueueMode === 'inherit'
+                        ? 'border-accent bg-accent/8 text-txt-primary'
+                        : 'border-border-subtle bg-surface-base text-txt-secondary hover:border-accent/50 hover:text-txt-primary',
+                    )}
+                  >
+                    <span className="flex items-start gap-2.5">
+                      <Globe2 className={clsx('mt-0.5 h-4 w-4 shrink-0', gpuQueueMode === 'inherit' ? 'text-accent' : 'text-txt-secondary')} aria-hidden="true" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold">{t('Use project default')}</span>
+                        <span className="mt-1 block text-xs leading-4 text-txt-secondary">{t('Use the rule saved in the sidebar GPU Queue settings.')}</span>
+                      </span>
+                      {gpuQueueMode === 'inherit' && <Check className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden="true" />}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={gpuQueueMode === 'custom'}
+                    onClick={() => {
+                      setGpuQueueMode('custom')
+                      markGpuQueueDirty()
+                    }}
+                    className={clsx(
+                      'group min-h-[78px] border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
+                      gpuQueueMode === 'custom'
+                        ? 'border-accent bg-accent/8 text-txt-primary'
+                        : 'border-border-subtle bg-surface-base text-txt-secondary hover:border-accent/50 hover:text-txt-primary',
+                    )}
+                  >
+                    <span className="flex items-start gap-2.5">
+                      <SlidersHorizontal className={clsx('mt-0.5 h-4 w-4 shrink-0', gpuQueueMode === 'custom' ? 'text-accent' : 'text-txt-secondary')} aria-hidden="true" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold">{t('Set a rule for this task')}</span>
+                        <span className="mt-1 block text-xs leading-4 text-txt-secondary">{t('Keep this task independent from the project default.')}</span>
+                      </span>
+                      {gpuQueueMode === 'custom' && <Check className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden="true" />}
+                    </span>
+                  </button>
+                </div>
+                {gpuQueueMode === 'custom' && (
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-txt-secondary">{t('GPU Queue rule')}</span>
+                    <input
+                      value={gpuQueueRule}
+                      onChange={event => {
+                        setGpuQueueRule(event.target.value)
+                        markGpuQueueDirty()
+                      }}
+                      placeholder="1-8-70-15-2 or off"
+                      aria-label={t('GPU Queue rule')}
+                      className={clsx(
+                        'touch-input min-h-11 w-full border bg-surface-base px-2.5 py-1.5 font-mono text-sm text-txt-primary placeholder:text-txt-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 sm:min-h-9',
+                        gpuQueueValidationMessage ? 'border-rose-400' : 'border-border',
+                      )}
+                    />
+                    <p className="text-xs leading-5 text-txt-secondary">{t('Format: GPUs-free GiB-idle %-stable seconds-timeout hours. Type off to bypass the queue.')}</p>
+                  </label>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span role="status" className="text-xs text-txt-secondary">
+                    {!gpuQueueDirty && gpuQueueMode === 'inherit'
+                      ? t('Using the project GPU Queue default.')
+                      : !gpuQueueDirty && gpuQueueRule.trim().toLowerCase() === 'off'
+                          ? t('Queue bypassed for this task.')
+                        : gpuQueueDirty
+                          ? t('Unsaved changes')
+                          : gpuQueueSaveStatus === 'saved' ? t('Saved') : ''}
+                  </span>
+                  <ActionButton
+                    onClick={() => void handleSaveGpuQueue()}
+                    disabled={gpuQueueSaveDisabled}
+                    title={gpuQueueValidationMessage || t('Save GPU Queue rule')}
+                    variant={gpuQueueSaveStatus === 'saved' && !gpuQueueDirty ? 'secondary' : 'primary'}
+                    icon={saving
+                      ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />
+                      : gpuQueueSaveStatus === 'saved'
+                        ? <CheckCircle2 className="h-3.5 w-3.5" />
+                        : <Save className="h-3.5 w-3.5" />}
+                  >
+                    {gpuQueueSaveButtonLabel}
+                  </ActionButton>
+                </div>
+                <div role={gpuQueueFeedback ? 'alert' : 'status'} className="text-xs">
+                  {gpuQueueFeedback ? (
+                    <span className={clsx(
+                      'inline-flex items-start gap-1.5 [overflow-wrap:anywhere]',
+                      gpuQueueFeedbackIsError ? 'text-rose-700 dark:text-rose-300' : 'text-txt-secondary',
+                    )}>
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      {gpuQueueFeedback}
+                    </span>
+                  ) : null}
+                </div>
+              </section>
+            </div>
+          )}
+
           {tab === 'env' && (
             <div className="flex flex-col gap-3">
+
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-txt-primary">{t("Environment Variables")}</h3>
-                <p className="text-xs leading-5 text-txt-secondary">{t("These values override Runtime Env on the next run. The script can change them.")}</p>
+                <p className="text-xs leading-5 text-txt-secondary">{t("These variables override the project defaults for future runs. The script can still change them during a run.")}</p>
               </div>
 
               {envPairs.length > 0 && (
@@ -1001,7 +1245,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                       aria-invalid={Boolean(keyHasError)}
                       aria-describedby={keyHasError ? 'task-env-feedback' : undefined}
                       className={clsx(
-                        'touch-input min-h-11 min-w-0 w-full rounded-md border bg-surface-base px-2.5 py-1.5 font-mono text-xs text-txt-primary placeholder:text-txt-secondary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 sm:min-h-9',
+                        'touch-input min-h-11 min-w-0 w-full rounded-none border bg-surface-base px-2.5 py-1.5 font-mono text-xs text-txt-primary placeholder:text-txt-secondary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 sm:min-h-9',
                         keyHasError ? 'border-rose-400' : 'border-border',
                       )}
                     />
@@ -1018,7 +1262,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                       }}
                       placeholder={t("value")}
                       aria-label={t("Environment variable value")}
-                      className="touch-input min-h-11 min-w-0 w-full rounded-md border border-border bg-surface-base px-2.5 py-1.5 font-mono text-xs text-txt-primary placeholder:text-txt-secondary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 sm:min-h-9"
+                      className="touch-input min-h-11 min-w-0 w-full rounded-none border border-border bg-surface-base px-2.5 py-1.5 font-mono text-xs text-txt-primary placeholder:text-txt-secondary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 sm:min-h-9"
                     />
                   </label>
                   <button
@@ -1027,7 +1271,7 @@ export default function TaskDetailPanel({ task, onClose, onTaskUpdated, onRefres
                       setEnvPairs(current => current.filter(envPair => envPair.id !== pair.id))
                       markEnvDirty()
                     }}
-                    className="touch-target col-start-2 row-start-1 inline-flex h-11 w-11 items-center justify-center rounded-md text-txt-secondary transition-colors hover:bg-rose-500/10 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/50 dark:hover:text-rose-300 sm:col-auto sm:row-auto sm:h-9 sm:w-9"
+                    className="touch-target col-start-2 row-start-1 inline-flex h-11 w-11 items-center justify-center rounded-none text-txt-secondary transition-colors hover:bg-rose-500/10 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/50 dark:hover:text-rose-300 sm:col-auto sm:row-auto sm:h-9 sm:w-9"
                     title={t("Remove variable")}
                     aria-label={t('Remove {{name}}', { name: pair.key.trim() || t("environment variable") })}
                   >

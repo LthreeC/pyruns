@@ -126,7 +126,7 @@ for (const field of ['notes', 'env'] as const) {
     await page.goto('/manager?token=pyruns-e2e-access-token')
     const open = page.getByRole('button', { name: 'Open details for alpha' })
     await open.click()
-    await page.getByRole('tab', { name: field === 'notes' ? 'Notes' : 'Env', exact: true }).click()
+    await page.getByRole('tab', { name: field === 'notes' ? 'Notes' : 'Environment', exact: true }).click()
     const draft = field === 'notes'
       ? page.getByRole('textbox', { name: 'Task notes' })
       : page.getByRole('textbox', { name: 'Environment variable value' })
@@ -152,7 +152,7 @@ for (const field of ['notes', 'env'] as const) {
     await page.getByRole('button', { name: 'Close task details' }).click()
     await page.getByRole('dialog', { name: 'Discard changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
     await open.click()
-    await page.getByRole('tab', { name: field === 'notes' ? 'Notes' : 'Env', exact: true }).click()
+    await page.getByRole('tab', { name: field === 'notes' ? 'Notes' : 'Environment', exact: true }).click()
     if (field === 'env') {
       await page.getByRole('button', { name: 'Add environment variable' }).click()
       await page.getByRole('textbox', { name: 'Environment variable key' }).fill('NEW')
@@ -329,7 +329,7 @@ test(`${view} run boundaries refresh records while ordinary progress updates pre
   const panel = page.getByRole('dialog', { name: 'Task details for alpha' })
   await panel.getByRole('tab', { name: 'Notes', exact: true }).click()
   await panel.getByRole('textbox', { name: 'Task notes' }).fill('keep notes')
-  await panel.getByRole('tab', { name: 'Env', exact: true }).click()
+  await panel.getByRole('tab', { name: 'Environment', exact: true }).click()
   await panel.getByRole('button', { name: 'Add environment variable' }).click()
   await panel.getByRole('textbox', { name: 'Environment variable key' }).fill('LOCAL')
   await panel.getByRole('textbox', { name: 'Environment variable value' }).fill('keep env')

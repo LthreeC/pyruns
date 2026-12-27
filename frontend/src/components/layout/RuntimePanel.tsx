@@ -1162,8 +1162,11 @@ export default function RuntimePanel({ open, left, section, onClose }: RuntimePa
 
         {activePage === 'gpu' && (
           <section className="space-y-4">
-            <div className="flex min-h-8 items-center justify-between gap-3">
-              <h3 className="text-sm font-medium text-txt-primary">{t('Enable GPU Queue')}</h3>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-sm font-medium text-txt-primary">{t('Project GPU Queue default')}</h3>
+                <p className="text-xs leading-5 text-txt-secondary">{t('Used by web tasks that choose Use project default. A task rule can override it.')}</p>
+              </div>
               <ToggleSwitch
                 checked={gpuSchedulerEnabled}
                 label={t('Enable GPU Queue')}

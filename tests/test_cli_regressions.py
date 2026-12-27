@@ -1331,7 +1331,7 @@ def test_detached_runner_exits_when_claimed_task_state_disappears(tmp_path, monk
         ):
             assert max_workers == 1
             assert expected_run_indices == {"lost": 1}
-            assert gpu_wait_rule == "off"
+            assert gpu_wait_rule is None
             return ["lost"] if names == ["lost"] else []
 
         def local_submission_status(self, *_args, **_kwargs):
@@ -1403,7 +1403,7 @@ def test_detached_runner_observes_submitted_run_after_new_rerun_starts(
             assert names == ["repeat"]
             assert max_workers == 1
             assert expected_run_indices == {"repeat": 1}
-            assert gpu_wait_rule == "off"
+            assert gpu_wait_rule is None
             return ["repeat"]
 
         def local_submission_status(self, *_args, **_kwargs):
@@ -1486,7 +1486,7 @@ def test_detached_runner_settled_task_does_not_abort_or_follow_other_attempts(
             return tasks[name]
 
         def start_batch_tasks(self, selected, **_kwargs):
-            assert _kwargs["gpu_wait_rule"] == "off"
+            assert _kwargs["gpu_wait_rule"] is None
             return selected
 
         def local_submission_status(self, *_args, **_kwargs):
@@ -1558,7 +1558,7 @@ def test_detached_runner_rejects_run_completed_before_claim(tmp_path, monkeypatc
             assert names == ["race"]
             assert max_workers == 1
             assert expected_run_indices == {"race": 1}
-            assert gpu_wait_rule == "off"
+            assert gpu_wait_rule is None
             update_task_info(task["dir"], complete_first_run)
             events.append("claim-rejected")
             return []
@@ -2473,7 +2473,7 @@ def test_detached_runner_cancels_claimed_tasks_before_reporting_partial(tmp_path
             events.append(f"claim:{name}")
             assert max_workers == 1
             assert expected_run_indices == {name: 1}
-            assert gpu_wait_rule == "off"
+            assert gpu_wait_rule is None
             if name == "batch-a":
                 states[task_a["dir"]] = {
                     "status": "queued",

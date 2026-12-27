@@ -52,6 +52,7 @@ from pyruns.core.gpu_scheduler import (
 )
 from pyruns.utils import get_logger, get_now_str
 from pyruns.utils.file_io import map_disk_reads
+from pyruns.utils.gpu_wait import parse_gpu_wait_rule
 from pyruns.utils.info_io import (
     MAX_RUN_HISTORY_SLOTS,
     RECORD_NOTES_START,
@@ -392,6 +393,7 @@ class TaskManager:
         "config_file",
         "progress",
         "env",
+        "gpu_queue",
         "pinned",
         "task_order",
         "script",
@@ -617,6 +619,7 @@ class TaskManager:
                 "log": "",
                 "progress": task.get("progress", 0.0),
                 "env": dict(task.get("env", {}) or {}),
+                "gpu_queue": task.get("gpu_queue"),
                 "pinned": task.get("pinned", False),
                 "task_order": task.get("task_order"),
                 "script": task.get("script"),
@@ -1890,6 +1893,7 @@ class TaskManager:
             "log": "",
             "progress": info.get("progress", 0.0),
             "env": info.get("env", {}),
+            "gpu_queue": self._stored_gpu_queue_rule(info),
             "pinned": info.get("pinned", False),
             "task_order": info.get("task_order"),
             "script": info.get("script"),
@@ -2590,6 +2594,10 @@ class TaskManager:
                         continue
                 self._clear_gpu_schedule_state(task)
                 gpu_config = self._task_gpu_scheduler_config(task, project_gpu_config, gpu_wait_rule)
+                # Freeze the effective policy on the attempt.  A queued task
+                # must not change behavior when project or task defaults are
+                # edited while it is waiting.
+                effective_gpu_rule = gpu_config.to_wait_rule()
                 if gpu_config.enabled:
                     wait_state = self._new_gpu_wait_state(run_index, gpu_config)
                     if self.max_workers == 1 and serial_batch:
@@ -2605,6 +2613,7 @@ class TaskManager:
                         "queued_independent": False,
                         "wait_log": True,
                         "gpu_config": gpu_config,
+                        "gpu_wait_rule": effective_gpu_rule,
                         "submit": False,
                         "counts_for_batch": True,
                     })
@@ -2615,6 +2624,8 @@ class TaskManager:
                         "run_index": run_index,
                         "expected_run_index": expected_run_index,
                         "expected_status": expected_status,
+                        "gpu_config": gpu_config,
+                        "gpu_wait_rule": effective_gpu_rule,
                         "submit": True,
                         "counts_for_batch": True,
                     })
@@ -2626,6 +2637,8 @@ class TaskManager:
                         "run_index": run_index,
                         "expected_run_index": expected_run_index,
                         "expected_status": expected_status,
+                        "gpu_config": gpu_config,
+                        "gpu_wait_rule": effective_gpu_rule,
                         "submit": False,
                         "counts_for_batch": True,
                     })
@@ -2649,7 +2662,8 @@ class TaskManager:
                 expected_run_index=item.get("expected_run_index"),
                 counts_for_batch=bool(item.get("counts_for_batch", True)),
                 gpu_wait=item.get("gpu_wait"),
-                gpu_wait_rule=gpu_wait_rule,
+                gpu_wait_rule=item.get("gpu_wait_rule"),
+                gpu_wait_config=item.get("gpu_config"),
                 attempt_id=self._submission_attempt_id if expected_run_indices is not None else None,
                 **({"expected_task_identity": expected_task_identities[task_name]}
                    if expected_task_identities is not None else {}),
@@ -2689,6 +2703,7 @@ class TaskManager:
         target_name = ""
         expected_status = ""
         wait_state: Dict[str, Any] | None = None
+        effective_gpu_rule = "off"
         gpu_config = self._gpu_scheduler_config()
         with self._lock:
             target = self._resolve_identifier_locked(task_id)
@@ -2704,6 +2719,7 @@ class TaskManager:
                 run_index = self._next_run_index(target)
                 self._clear_gpu_schedule_state(target)
                 gpu_config = self._task_gpu_scheduler_config(target, gpu_config)
+                effective_gpu_rule = gpu_config.to_wait_rule()
                 if gpu_config.enabled:
                     wait_state = self._new_gpu_wait_state(run_index, gpu_config)
                 self._recompute_processing_flag_locked()
@@ -2719,6 +2735,8 @@ class TaskManager:
                 expected_statuses={expected_status},
                 counts_for_batch=False,
                 gpu_wait=wait_state,
+                gpu_wait_rule=effective_gpu_rule,
+                gpu_wait_config=gpu_config,
             )
             if synced:
                 with self._lock:
@@ -2736,6 +2754,8 @@ class TaskManager:
             run_index=run_index,
             expected_statuses={expected_status},
             counts_for_batch=False,
+            gpu_wait_rule=effective_gpu_rule,
+            gpu_wait_config=gpu_config,
         )
         if synced:
             with self._lock:
@@ -2760,6 +2780,7 @@ class TaskManager:
         target_name = ""
         expected_status = ""
         wait_state: Dict[str, Any] | None = None
+        effective_gpu_rule = "off"
         with self._lock:
             target = self._resolve_identifier_locked(task_id)
             if not target or target["status"] not in ("completed", "failed", "cancelled"):
@@ -2773,6 +2794,7 @@ class TaskManager:
             run_index = self._next_run_index(target)
             self._clear_gpu_schedule_state(target)
             gpu_config = self._task_gpu_scheduler_config(target, gpu_config)
+            effective_gpu_rule = gpu_config.to_wait_rule()
             if gpu_config.enabled:
                 wait_state = self._new_gpu_wait_state(run_index, gpu_config)
             self._recompute_processing_flag_locked()
@@ -2784,6 +2806,8 @@ class TaskManager:
             expected_statuses={expected_status},
             counts_for_batch=True,
             gpu_wait=wait_state,
+            gpu_wait_rule=effective_gpu_rule,
+            gpu_wait_config=gpu_config,
         )
         if not synced:
             self.trigger_update()
@@ -2820,7 +2844,14 @@ class TaskManager:
                     )
                     notes_changed = current.get("notes", "") != info.get("notes", "")
                     current["record_notes_start"] = info.get(RECORD_NOTES_START)
-                    for field, default in (("pinned", False), ("task_order", None), ("notes", ""), ("notes_revision", ""), ("env", {})):
+                    for field, default in (
+                        ("pinned", False),
+                        ("task_order", None),
+                        ("notes", ""),
+                        ("notes_revision", ""),
+                        ("env", {}),
+                        ("gpu_queue", None),
+                    ):
                         current[field] = copy.deepcopy(info.get(field, default))
                     current["_info_signature"] = None
                     if notes_changed:
@@ -3100,6 +3131,58 @@ class TaskManager:
         self._apply_task_metadata_update(task_name, task_dir, target, revision, updated)
         self.trigger_update()
         return True, dict(updated.get("env", {}) or {})
+
+    def update_task_gpu_queue(
+        self,
+        task_name: str,
+        rule: str | None,
+        expected_rule: str | None,
+        *,
+        expected_task_identity: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Persist the task's GPU Queue default for future runs.
+
+        ``None`` means inherit the project Runtime rule. ``off`` explicitly
+        disables queueing for this task. A canonical five-field rule is a task
+        default and never changes an already queued or running attempt.
+        """
+        with self._lock:
+            target = self._tasks_by_name.get(task_name)
+            if not target:
+                return False, "Task not found"
+            task_dir = target["dir"]
+            revision = target.get("_registry_revision", 0)
+            expected_identity = expected_task_identity if expected_task_identity is not None else target.get("task_identity")
+
+        def normalize(value: str | None) -> str | None:
+            if value is None or not str(value).strip():
+                return None
+            return parse_gpu_wait_rule(str(value)).canonical
+
+        try:
+            normalized_rule = normalize(rule)
+            normalized_expected = normalize(expected_rule)
+        except ValueError as exc:
+            return False, str(exc)
+
+        def _apply(task_info: Dict[str, Any]) -> None:
+            self._guard_namespace_operation(task_info)
+            self._require_task_identity(task_dir, expected_identity)
+            current_rule = self._stored_gpu_queue_rule(task_info)
+            if current_rule != normalized_expected:
+                raise TaskStateConflict("Task GPU Queue changed since it was loaded.")
+            if normalized_rule is None:
+                task_info.pop("gpu_queue", None)
+            else:
+                task_info["gpu_queue"] = normalized_rule
+
+        try:
+            updated = update_task_metadata(task_dir, _apply)
+        except TaskStateConflict:
+            raise
+        self._apply_task_metadata_update(task_name, task_dir, target, revision, updated)
+        self.trigger_update()
+        return True, self._stored_gpu_queue_rule(updated)
 
     def rename_task(self, old_name: str, new_name: str) -> tuple[bool, str]:
         """Rename a task by renaming both the folder and the stored task name."""
@@ -5249,6 +5332,7 @@ class TaskManager:
         counts_for_batch: bool = True,
         gpu_wait: Dict[str, Any] | None = None,
         gpu_wait_rule: str | None = None,
+        gpu_wait_config: GpuSchedulerConfig | None = None,
         attempt_id: str | None = None,
         expected_task_identity: str | None = None,
     ) -> bool:
@@ -5299,13 +5383,18 @@ class TaskManager:
                 task_info.pop("_cancel_request_reason", None)
                 task_info["_attempt_id"] = attempt_id or uuid.uuid4().hex
             task_info["status"] = next_status
-            # CLI overrides belong to this attempt, never to future reruns.
+            # The effective GPU Queue policy belongs to this attempt, never to
+            # future reruns. This also freezes task and project defaults while
+            # a run is waiting for capacity.
             task_info.pop("gpu_wait_rule", None)
             task_info.pop("_gpu_wait_override", None)
             if gpu_wait_rule is not None and next_status in {"queued", "running"}:
-                task_info["_gpu_wait_override"] = {
+                override: Dict[str, Any] = {
                     "attempt_id": task_info["_attempt_id"], "rule": gpu_wait_rule,
                 }
+                if gpu_wait_config is not None:
+                    override["config"] = dataclasses.asdict(gpu_wait_config)
+                task_info["_gpu_wait_override"] = override
             if next_status == "running":
                 task_info["run_index"] = run_index
                 slot = ensure_run_slot(task_info, run_index)
@@ -5373,11 +5462,30 @@ class TaskManager:
     def _gpu_scheduler_config(self) -> GpuSchedulerConfig:
         """Load the current workspace GPU scheduler settings."""
 
-        return GpuSchedulerConfig.from_settings(load_settings(self._settings_root()))
+        config = GpuSchedulerConfig.from_settings(load_settings(self._settings_root()))
+        # CLI submissions have always opted out of the Web Runtime default.
+        # Keep that boundary while still allowing an explicit task GPU Queue
+        # rule to apply to CLI reruns.
+        if _cli_terminal_runtime_enabled():
+            config.enabled = False
+        return config
 
     @staticmethod
-    def _active_gpu_wait_rule(task: Dict[str, Any]) -> str | None:
-        """Read only the override attached to the current active attempt."""
+    def _stored_gpu_queue_rule(task: Dict[str, Any]) -> str | None:
+        """Return a canonical task GPU Queue default, ignoring stale metadata."""
+
+        raw = task.get("gpu_queue")
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            return parse_gpu_wait_rule(str(raw)).canonical
+        except ValueError:
+            logger.warning("Ignoring invalid task GPU Queue rule: %r", raw)
+            return None
+
+    @staticmethod
+    def _active_gpu_wait_override(task: Dict[str, Any]) -> Dict[str, Any] | None:
+        """Read the policy marker attached to the current active attempt."""
         if task.get("status") not in {"queued", "running"}:
             return None
         override = task.get("_gpu_wait_override")
@@ -5387,14 +5495,41 @@ class TaskManager:
             and override.get("attempt_id") == task.get("_attempt_id")
             and isinstance(override.get("rule"), str)
         ):
-            return override["rule"]
+            return override
         return None
+
+    @staticmethod
+    def _active_gpu_wait_rule(task: Dict[str, Any]) -> str | None:
+        """Read only the compact rule attached to the current active attempt."""
+        override = TaskManager._active_gpu_wait_override(task)
+        return override.get("rule") if override is not None else None
+
+    @staticmethod
+    def _active_gpu_wait_config(task: Dict[str, Any]) -> GpuSchedulerConfig | None:
+        """Restore the complete effective policy when it was persisted."""
+        override = TaskManager._active_gpu_wait_override(task)
+        raw = override.get("config") if override is not None else None
+        if not isinstance(raw, dict):
+            return None
+        fields = {field.name for field in dataclasses.fields(GpuSchedulerConfig)}
+        values = {name: raw[name] for name in fields if name in raw}
+        try:
+            return GpuSchedulerConfig(**values)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring invalid active GPU Queue configuration: %r", raw)
+            return None
 
     @staticmethod
     def _task_gpu_scheduler_config(
         task: Dict[str, Any], project: GpuSchedulerConfig, override: str | None = None,
     ) -> GpuSchedulerConfig:
+        if override is None:
+            active_config = TaskManager._active_gpu_wait_config(task)
+            if active_config is not None:
+                return active_config
         rule = override if override is not None else TaskManager._active_gpu_wait_rule(task)
+        if rule is None:
+            rule = TaskManager._stored_gpu_queue_rule(task)
         return GpuSchedulerConfig.from_wait_rule(rule) if rule is not None else project
 
     @staticmethod
@@ -6412,6 +6547,7 @@ class TaskManager:
             task.get("task_order"),
             task.get("task_kind"),
             task.get("config_file"),
+            task.get("gpu_queue"),
             task.get("command_mode"),
             repr(task.get("cmd")),
             task.get("workdir"),
@@ -6510,6 +6646,7 @@ class TaskManager:
                 ),
                 "progress": info.get("progress", task.get("progress", 0.0)),
                 "env": info.get("env", task.get("env", {})),
+                "gpu_queue": cls._stored_gpu_queue_rule(info),
                 "pinned": info.get("pinned", task.get("pinned", False)),
                 "task_order": info.get("task_order", task.get("task_order")),
                 "script": info.get("script", task.get("script")),

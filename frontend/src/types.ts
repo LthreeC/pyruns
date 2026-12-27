@@ -88,6 +88,8 @@ export interface Task {
   notes_revision?: string
   record_notes_start?: number | null
   env: Record<string, string>
+  /** null means inherit the project Runtime GPU Queue default. */
+  gpu_queue?: string | null
   created_at: string
   start_times: string[]
   finish_times: string[]

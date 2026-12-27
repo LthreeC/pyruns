@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from pyruns._config import DEFAULT_GPU_MIN_FREE_MEMORY_GB
 from pyruns.core.system_metrics import SystemMonitor
-from pyruns.utils.gpu_wait import parse_gpu_wait_rule
+from pyruns.utils.gpu_wait import GpuWaitRule, parse_gpu_wait_rule
 
 
 CUDA_VISIBLE_DEVICES = "CUDA_VISIBLE_DEVICES"
@@ -173,6 +173,25 @@ class GpuSchedulerConfig:
             stable_seconds=rule.stable_seconds,
             max_wait_seconds=rule.max_wait_seconds,
         )
+
+    def to_wait_rule(self) -> str:
+        """Serialize the effective admission policy for one run.
+
+        The compact rule is stored with a queued attempt so a later change to
+        project settings cannot change an already submitted run.  The rule
+        format intentionally contains only the public GPU Queue fields.
+        """
+        if not self.enabled:
+            return "off"
+        return GpuWaitRule(
+            enabled=True,
+            gpu_count=self.required_gpu_count,
+            device_ids=tuple(self.device_ids) if self.uses_specified_devices else (),
+            min_free_memory_gb=self.min_free_memory_gb,
+            min_idle_pct=100.0 - self.compute_used_pct,
+            stable_seconds=self.stable_seconds,
+            max_wait_seconds=self.max_wait_seconds,
+        ).canonical
 
     @property
     def required_gpu_count(self) -> int:

@@ -702,7 +702,8 @@ class SystemMonitor:
                 clock = time.monotonic
             process_error = self._gpu_process_error
             cache_expired = (
-                now - self._gpu_process_cache_at >= self._gpu_ttl_sec
+                self._gpu_ttl_sec <= 0
+                or now - self._gpu_process_cache_at >= self._gpu_ttl_sec
             )
             if refresh and (
                 (not self._gpu_process_cache_valid and not process_error)

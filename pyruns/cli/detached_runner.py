@@ -327,8 +327,10 @@ def main() -> int:
                 expected_run_indices={name: expected_run_index},
                 **({"expected_task_identities": {name: payload.task_identities[name]}}
                    if payload.task_identities is not None else {}),
-                # UI scheduler settings do not enable GPU waiting for CLI submissions.
-                gpu_wait_rule=payload.gpu_wait_rule or "off",
+                # CLI submissions use an explicit --gpu-queue when provided.
+                # Without it, the task default may apply while the Web Runtime
+                # project default remains disabled by the CLI runtime marker.
+                gpu_wait_rule=payload.gpu_wait_rule,
             )
             if claimed_now != [name]:
                 status = "partial" if claimed else "rejected"

@@ -90,7 +90,7 @@ pyr ui shell
 
 ## GPU Queue
 
-Pass `--gpu-queue` to `pyr exec` or `pyr run` to wait until all requested GPUs meet the memory and idle thresholds. The rule applies to this submission only.
+Pass `--gpu-queue` to `pyr exec` or `pyr run` to wait until all requested GPUs meet the memory and idle thresholds. The CLI rule overrides this submission only and does not change the task card default.
 
 ```bash
 pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
@@ -100,7 +100,7 @@ pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
 
 The five fields are **GPU count, minimum free GiB per GPU, minimum idle percentage, consecutive eligible seconds, and maximum hours in the queue**. This example requests two GPUs, each with at least 20 GiB free and 70% idle for 15 seconds. The two-hour timeout applies while waiting to start. Use `-d` to submit in the background and pass the desired rule again on a rerun.
 
-In the web sidebar, open **GPU Queue** to set the same five conditions. Enable it and save to apply the rule to future web submissions. Set `CUDA_VISIBLE_DEVICES` to restrict the candidate GPUs, or require matching models for a multi-GPU task. Monitor and `pyr show gpu-train` show what is holding the task in the queue. [Rule syntax and device selection](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
+In the web sidebar, open **GPU Queue** to set the same five conditions as the Web Runtime project default. In Manager → task Details → **GPU Queue**, choose either **Use project default** or **Set a rule for this task**. Type `off` in the task rule when that task should bypass the queue. When `--gpu-queue` is omitted, a CLI rerun uses the task rule but does not inherit the Web Runtime project default. When it is present, it has the highest priority for that run. Set `CUDA_VISIBLE_DEVICES` to restrict the candidate GPUs, or require matching models for a multi-GPU task. Monitor and `pyr show gpu-train` show what is holding the task in the queue. [Rule syntax and device selection](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
 
 ## Git-style CLI
 

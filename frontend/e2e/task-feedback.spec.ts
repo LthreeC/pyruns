@@ -138,6 +138,33 @@ test('Runtime Python settings omit the new-task storage selector', async ({ page
   await expect(panel.getByRole('combobox', { name: /Save new tasks to/ })).toHaveCount(0)
 })
 
+test('task details keep GPU Queue separate from Environment and expose two sources', async ({ page }) => {
+  const task = {
+    name: 'queue-task', status: 'pending', task_kind: 'shell', task_identity: 'queue-identity',
+    dir: '/tmp/queue-task', config_file: 'config.sh', config_text: 'echo queue', preview_text: 'echo queue',
+    created_at: '2026-11-15_12-00-00', run_index: 0, pinned: false, notes: '', env: {}, gpu_queue: null,
+    records: [], tracks: [], start_times: [], finish_times: [], pids: [], run_statuses: [],
+  }
+  await page.route('**/api/tasks?*', route => route.fulfill({ json: {
+    items: [task], total: 1, offset: 0, limit: 50, has_more: false,
+  } }))
+  await page.route('**/api/tasks/queue-task*', route => route.fulfill({ json: task }))
+  await page.goto('/manager?token=pyruns-e2e-access-token')
+  await page.getByRole('button', { name: 'Open details for queue-task' }).click()
+  const details = page.getByRole('dialog', { name: 'Task details for queue-task' })
+
+  await details.getByRole('tab', { name: 'Environment', exact: true }).click()
+  await expect(details.getByRole('tabpanel')).toContainText('Environment Variables')
+  await expect(details.getByRole('tabpanel')).not.toContainText('Use project default')
+
+  await details.getByRole('tab', { name: 'GPU Queue', exact: true }).click()
+  const choices = details.getByRole('radiogroup', { name: 'Task GPU Queue' })
+  await expect(choices.getByRole('radio')).toHaveCount(2)
+  await expect(choices).toContainText('Use project default')
+  await expect(choices).toContainText('Set a rule for this task')
+  await expect(choices).not.toContainText('Off for this task')
+})
+
 test('task source and uncertainty remain distinct from running and log connectivity', async ({ page, isMobile }, testInfo) => {
   const task = {
     name: 'remote-task', status: 'running', task_kind: 'shell', task_identity: 'remote-original',
@@ -362,7 +389,7 @@ test('source checkboxes filter both task views and allow an empty selection', as
   await details.getByRole('button', { name: 'Cancel task rename' }).click()
   await details.getByRole('tab', { name: 'Notes', exact: true }).click()
   await expect(details.getByRole('textbox', { name: 'Task notes' })).toBeEditable()
-  await details.getByRole('tab', { name: 'Env', exact: true }).click()
+  await details.getByRole('tab', { name: 'Environment', exact: true }).click()
   await expect(details.getByRole('button', { name: 'Add environment variable' })).toBeEnabled()
   await details.getByRole('button', { name: 'Close task details' }).click()
   await trigger.click()

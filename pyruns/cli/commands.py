@@ -337,23 +337,30 @@ def _task_manager(
             validate_tasks_root(tasks_dir)
     except (OSError, ValueError) as exc:
         raise CliError(f"unsafe workspace path: {exc}") from exc
+    previous_cli_marker = os.environ.get(ENV_KEY_CLI_TERMINAL_RUNTIME)
     os.environ[ENV_KEY_ROOT] = workspace
     os.environ[ENV_KEY_CLI_TERMINAL_RUNTIME] = "1"
-    if not read_only_refresh:
-        ensure_settings_file(workspace)
-    load_settings(workspace)
-    configure_project_root_logger(force=True)
-    manager = TaskManager(
-        tasks_dir=tasks_dir,
-        lazy_scan=lazy_scan,
-        owns_task_lifecycle=False,
-        reconcile_unowned_running=reconcile_unowned_running,
-        read_only_refresh=read_only_refresh,
-    )
     try:
-        yield manager
+        if not read_only_refresh:
+            ensure_settings_file(workspace)
+        load_settings(workspace)
+        configure_project_root_logger(force=True)
+        manager = TaskManager(
+            tasks_dir=tasks_dir,
+            lazy_scan=lazy_scan,
+            owns_task_lifecycle=False,
+            reconcile_unowned_running=reconcile_unowned_running,
+            read_only_refresh=read_only_refresh,
+        )
+        try:
+            yield manager
+        finally:
+            manager.shutdown()
     finally:
-        manager.shutdown()
+        if previous_cli_marker is None:
+            os.environ.pop(ENV_KEY_CLI_TERMINAL_RUNTIME, None)
+        else:
+            os.environ[ENV_KEY_CLI_TERMINAL_RUNTIME] = previous_cli_marker
 
 
 def _refresh_tasks(manager: TaskManager) -> list[dict[str, Any]]:
@@ -628,6 +635,7 @@ def _task_record(
         "payload": _normalized_path(payload_path) if payload_path else None,
         "latest_log": _normalized_path(latest_log) if latest_log and os.path.isfile(latest_log) else None,
         "load_error": task.get("_load_error"),
+        "gpu_queue": TaskManager._stored_gpu_queue_rule(info),
         "gpu_wait_rule": None if gpu_wait_rule == "off" else gpu_wait_rule,
         "gpu_wait": TaskManager._serialized_gpu_wait(info),
     }
@@ -655,6 +663,7 @@ def _task_record(
                 "records": info.get("records", task.get("records", [])) or [],
                 "tracks": info.get("tracks", task.get("tracks", [])) or [],
                 "env": info.get("env", task.get("env", {})) or {},
+                "gpu_queue": TaskManager._stored_gpu_queue_rule(info),
                 "notes": info.get("notes", task.get("notes", "")) or "",
                 "config": to_container(task.get("config", {}) or {}, resolve=False),
                 "command": command_text or None,
@@ -2058,6 +2067,8 @@ def cmd_show(context: Any, args: Any, manager: TaskManager) -> int:
     print(f"Name:       {record['name']}")
     print(f"Status:     {_activity_label(record)}")
     print(f"Storage:    {record['task_storage']}")
+    if record.get("gpu_queue") is not None:
+        print(f"GPU Queue default: {record['gpu_queue']}")
     if record.get("gpu_wait_rule") is not None:
         print(f"GPU Queue:  {record['gpu_wait_rule']}")
     if record.get("gpu_wait"):

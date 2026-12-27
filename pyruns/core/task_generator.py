@@ -109,6 +109,8 @@ def create_task_object(
         "progress": 0.0,
         "created_at": get_now_str(),
         "env": {},
+        # Empty means inherit the project Runtime GPU Queue default.
+        "gpu_queue": None,
         "pinned": False,
         "start_times": [],
         "finish_times": [],

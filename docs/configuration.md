@@ -244,7 +244,7 @@ Manager 的并发数不是持久设置。CLI 在每次批量运行时用 `run -j
 
 ### GPU 队列
 
-网页 GPU 队列的默认规则保存在项目的 `_pyruns_settings.yaml` 中，使用已有的 `gpu_scheduler_*` 键。
+网页 GPU 队列的项目默认规则保存在项目的 `_pyruns_settings.yaml` 中，使用已有的 `gpu_scheduler_*` 键。任务卡片可以在 Manager → Details → GPU Queue 中单独覆盖它。
 
 | 设置 | 作用与单位 |
 | --- | --- |
@@ -258,7 +258,11 @@ Manager 的并发数不是持久设置。CLI 在每次批量运行时用 `run -j
 | `gpu_scheduler_respect_cuda_visible_devices` | 是否尊重任务的 `CUDA_VISIBLE_DEVICES`，默认开启 |
 | `gpu_scheduler_require_same_gpu_model` | 多 GPU 任务是否要求同型号，默认关闭 |
 
-UI 保存后只影响之后从 UI 提交的任务，不回溯修改已排队或运行中的任务，也不替 CLI 的一次性 `--gpu-queue` 规则。旧配置中的利用率上限会迁移为空闲率下限；UI 不再显示 `tasks per GPU` 或 `GPU per task` 两个容易混淆的独立字段。
+UI 保存后只影响之后从 UI 提交且选择「继承项目默认」的任务，不回溯修改已排队或运行中的任务，也不替 CLI 的一次性 `--gpu-queue` 规则。任务级规则保存在任务目录的 `task_info.json` 的 `gpu_queue` 字段中。`null` 或缺少该字段表示继承项目默认，`off` 表示该任务关闭队列，规范化的五段规则表示该任务的默认规则。
+
+GPU Queue 的运行优先级是：本次 CLI `--gpu-queue` 覆盖 > 当前任务已保存的 GPU Queue 默认 > Web Runtime 项目默认 > 关闭。网页提交选择「继承项目默认」时使用项目规则，CLI 进程不会读取 Web Runtime 项目默认。普通环境变量仍按脚本或命令显式赋值 > Details Env > Runtime `global_env` > 启动 Pyruns 进程环境处理。Details Env 中的 `CUDA_VISIBLE_DEVICES` 先限制 GPU Queue 的候选范围，队列选中的卡只注入当前尝试；脚本随后显式赋值时仍按脚本语义生效。调度结果同时注入 `PYRUNS_ASSIGNED_GPUS`，不会改写任务保存的 Env。
+
+旧配置中的利用率上限会迁移为空闲率下限；UI 不再显示 `tasks per GPU` 或 `GPU per task` 两个容易混淆的独立字段。
 
 ## 8. shell 任务执行约束
 

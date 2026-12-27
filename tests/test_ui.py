@@ -672,13 +672,20 @@ def test_react_task_detail_env_editor_handles_edits_feedback_and_errors():
     assert "function requestClose" in source
     assert "const [discardConfirmOpen, setDiscardConfirmOpen]" in source
     assert "const renameDirty" in source
-    assert "const hasUnsavedChanges = notesDirty || envDirty || renameDirty" in source
+    assert "const hasUnsavedChanges = notesDirty || envDirty || gpuQueueDirty || renameDirty" in source
     assert "setDiscardConfirmOpen(true)" in source
     assert 'title={t("Discard changes?")}' in source
     assert "window.confirm('Discard unsaved changes?')" not in source
     assert "onClick={requestClose}" in source
     assert "} catch (err) {" in source
     assert "setEnvSaveError(errorMessage(err))" in source
+    assert "type Tab = 'info' | 'config' | 'notes' | 'env' | 'queue'" in source
+    assert "{ key: 'queue', label: 'GPU Queue', icon: Gauge }" in source
+    assert "{tab === 'queue' && (" in source
+    assert "{tab === 'env' && (" in source
+    assert "Set a rule for this task" in source
+    assert "Use project default" in source
+    assert "Off for this task" not in source
 
 
 def test_react_manager_cards_support_drag_pin_and_search_match_labels():

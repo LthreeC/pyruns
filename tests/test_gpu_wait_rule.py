@@ -9,7 +9,7 @@ import pytest
 
 from pyruns.core.gpu_scheduler import GpuDevice, GpuResourceScheduler, GpuSchedulerConfig
 from pyruns.core.task_generator import TaskGenerator
-from pyruns.core.task_manager import TaskManager
+from pyruns.core.task_manager import TaskManager, TaskStateConflict
 from pyruns.cli.submission_protocol import read_submission_payload, write_submission_payload
 from pyruns.utils.gpu_wait import parse_gpu_wait_rule
 from pyruns.utils.info_io import load_task_info, update_task_info
@@ -76,6 +76,123 @@ class _GpuProvider:
 
     def sample(self):
         return list(self.devices)
+
+
+def test_task_gpu_queue_default_is_persisted_and_updates_registry(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    task = TaskGenerator(root_dir=str(tasks_dir)).create_task("train", {})
+    manager = TaskManager(tasks_dir=str(tasks_dir), lazy_scan=False, owns_task_lifecycle=False)
+    try:
+        assert manager.update_task_gpu_queue("train", "2-20-70-15-2", None) == (True, "2-20-70-15-2")
+        assert load_task_info(task["dir"])["gpu_queue"] == "2-20-70-15-2"
+        assert manager.get_task("train")["gpu_queue"] == "2-20-70-15-2"
+
+        assert manager.update_task_gpu_queue("train", "off", "2-20-70-15-2") == (True, "off")
+        assert manager.get_task("train")["gpu_queue"] == "off"
+        assert manager.update_task_gpu_queue("train", None, "off") == (True, None)
+        assert "gpu_queue" not in load_task_info(task["dir"])
+        assert manager.get_task("train")["gpu_queue"] is None
+    finally:
+        manager.shutdown()
+
+
+def test_task_gpu_queue_default_rejects_stale_editor_and_invalid_rule(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    TaskGenerator(root_dir=str(tasks_dir)).create_task("train", {})
+    manager = TaskManager(tasks_dir=str(tasks_dir), lazy_scan=False, owns_task_lifecycle=False)
+    try:
+        ok, error = manager.update_task_gpu_queue("train", "1-8", None)
+        assert not ok and "invalid --gpu-queue" in str(error)
+        manager.update_task_gpu_queue("train", "1-8-70-0-1", None)
+        with pytest.raises(TaskStateConflict, match="GPU Queue changed"):
+            manager.update_task_gpu_queue("train", "2-8-70-0-1", None)
+    finally:
+        manager.shutdown()
+
+
+def test_gpu_queue_priority_keeps_cli_project_boundary(tmp_path, monkeypatch):
+    project = GpuSchedulerConfig(
+        enabled=True,
+        min_free_memory_gb=12,
+        compute_used_pct=20,
+        stable_seconds=20,
+        max_wait_seconds=3600,
+    )
+    task = {"status": "pending", "gpu_queue": "1-8-70-0-1"}
+
+    task_default = TaskManager._task_gpu_scheduler_config(task, project)
+    explicit = TaskManager._task_gpu_scheduler_config(task, project, "2-20-90-15-2")
+    active = TaskManager._task_gpu_scheduler_config(
+        {**task, "status": "queued", "_attempt_id": "a", "_gpu_wait_override": {"attempt_id": "a", "rule": "off"}},
+        project,
+    )
+    off = TaskManager._task_gpu_scheduler_config({**task, "gpu_queue": "off"}, project)
+
+    assert task_default.enabled and task_default.gpus_per_task == 1
+    assert explicit.enabled and explicit.gpus_per_task == 2
+    assert not active.enabled
+    assert not off.enabled
+
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    TaskGenerator(root_dir=str(tasks_dir)).create_task("train", {}, task_metadata=task)
+    save_settings_for_root(str(tmp_path), {"gpu_scheduler_enabled": True, "gpu_scheduler_gpus_per_task": 2})
+    monkeypatch.setenv("PYRUNS_CLI_TERMINAL_RUNTIME", "1")
+    manager = TaskManager(tasks_dir=str(tasks_dir), lazy_scan=False, owns_task_lifecycle=False)
+    try:
+        cli_project = manager._gpu_scheduler_config()
+        assert not cli_project.enabled
+        assert manager._task_gpu_scheduler_config(manager.get_task("train"), cli_project).enabled
+    finally:
+        manager.shutdown()
+
+
+def test_queued_attempt_keeps_the_effective_gpu_rule_after_defaults_change(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    TaskGenerator(root_dir=str(tasks_dir)).create_task("train", {})
+    save_settings_for_root(
+        str(tmp_path),
+        {
+            "gpu_scheduler_enabled": True,
+            "gpu_scheduler_min_free_memory_gb": 12,
+            "gpu_scheduler_min_idle_pct": 80,
+            "gpu_scheduler_stable_seconds": 4,
+            "gpu_scheduler_max_wait_seconds": 7200,
+            "gpu_scheduler_respect_cuda_visible_devices": False,
+            "gpu_scheduler_require_same_gpu_model": True,
+        },
+    )
+    manager = TaskManager(tasks_dir=str(tasks_dir), lazy_scan=False, owns_task_lifecycle=False)
+    try:
+        assert manager.start_task_now("train")
+        queued = load_task_info(manager.get_task("train")["dir"])
+        override = queued.get("_gpu_wait_override")
+        assert isinstance(override, dict)
+        assert override["rule"] == "1-12-80-4-2"
+
+        # Changing both defaults must not alter this already queued attempt.
+        save_settings_for_root(str(tmp_path), {"gpu_scheduler_enabled": False})
+        update_task_info(manager.get_task("train")["dir"], lambda info: info.update({
+            "gpu_queue": "2-40-90-0-1",
+        }))
+        manager.scan_disk()
+        project = manager._gpu_scheduler_config()
+        with manager._lock:
+            internal_task = dict(manager._tasks_by_name["train"])
+        effective = TaskManager._task_gpu_scheduler_config(internal_task, project)
+        assert effective.enabled
+        assert effective.required_gpu_count == 1
+        assert effective.min_free_memory_gb == pytest.approx(12)
+        assert effective.compute_used_pct == pytest.approx(20)
+        assert effective.stable_seconds == pytest.approx(4)
+        assert effective.max_wait_seconds == pytest.approx(7200)
+        assert effective.respect_cuda_visible_devices is False
+        assert effective.require_same_gpu_model is True
+    finally:
+        manager.shutdown()
 
 
 def test_different_idle_rules_observe_separate_continuous_stability_windows():

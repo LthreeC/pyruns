@@ -178,6 +178,10 @@ class TaskEnvConflictError(RuntimeError):
     """Raised when task environment changed after an editor loaded it."""
 
 
+class TaskGpuQueueConflictError(RuntimeError):
+    """Raised when a task GPU Queue rule changed after an editor loaded it."""
+
+
 def _workspace_read(method: Callable[..., Any]) -> Callable[..., Any]:
     """Discard a read that overlapped a workspace switch without blocking the switch."""
     @wraps(method)
@@ -2230,6 +2234,34 @@ class PyrunsRuntime:
             )
         except TaskStateConflict as exc:
             raise TaskEnvConflictError(str(exc)) from exc
+        if not ok:
+            if str(result) == "Task not found":
+                raise KeyError(task_name)
+            raise ValueError(str(result))
+        return self.require_task(task_name, refresh=True, include_tracks=include_tracks)
+
+    @_task_operation
+    def update_task_gpu_queue(
+        self,
+        task_name: str,
+        rule: str | None,
+        expected_rule: str | None,
+        *,
+        include_tracks: bool = True,
+        expected_task_identity: str | None = None,
+    ) -> Dict[str, Any]:
+        """Persist the task GPU Queue default without touching an active run."""
+        self.require_task(task_name, refresh=False, summary=True)
+        self.invalidate_cache([task_name])
+        try:
+            ok, result = self.task_manager.update_task_gpu_queue(
+                task_name,
+                rule,
+                expected_rule,
+                expected_task_identity=expected_task_identity,
+            )
+        except TaskStateConflict as exc:
+            raise TaskGpuQueueConflictError(str(exc)) from exc
         if not ok:
             if str(result) == "Task not found":
                 raise KeyError(task_name)

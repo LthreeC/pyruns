@@ -58,6 +58,7 @@ from pyruns.web.runtime import (
     OpenedTaskLog,
     PyrunsRuntime,
     TaskEnvConflictError,
+    TaskGpuQueueConflictError,
     TaskNotesConflictError,
     WorkspaceBusyError,
     WorkspaceChangedError,
@@ -431,6 +432,14 @@ class TaskEnvRequest(RequestModel):
 
     env: dict[str, Any] = Field(default_factory=dict)
     expected_env: dict[str, Any]
+    expected_task_identity: str | None = Field(default=None, max_length=128)
+
+
+class TaskGpuQueueRequest(RequestModel):
+    """Task GPU Queue default update payload."""
+
+    rule: str | None = Field(default=None, max_length=128)
+    expected_rule: str | None = Field(default=None, max_length=128)
     expected_task_identity: str | None = Field(default=None, max_length=128)
 
 
@@ -1590,6 +1599,26 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Task '{task_name}' not found") from exc
         except TaskEnvConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "task": task}
+
+    @app.patch("/api/tasks/{task_name}/gpu-queue")
+    def update_task_gpu_queue(
+        task_name: str, payload: TaskGpuQueueRequest, include_tracks: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            task = get_runtime().update_task_gpu_queue(
+                task_name,
+                payload.rule,
+                payload.expected_rule,
+                include_tracks=include_tracks,
+                expected_task_identity=payload.expected_task_identity,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Task '{exc.args[0]}' not found") from exc
+        except TaskGpuQueueConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

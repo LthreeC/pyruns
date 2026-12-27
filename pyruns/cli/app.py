@@ -163,7 +163,7 @@ def _gpu_queue_argument(value: str) -> str:
     try:
         rule = parse_gpu_wait_rule(value)
         if not rule.enabled:
-            raise ValueError("--gpu-queue requires all 5 fields; omit the option to start immediately")
+            raise ValueError("--gpu-queue requires all 5 fields; omit the option to use the task default")
         return rule.canonical
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
@@ -193,9 +193,10 @@ def _gpu_queue_help(program: str) -> str:
         "  Use device=0,1-20-70-15-2 to select exactly GPU indices 0 and 1.\n"
         "  Execution never falls back to CPU while waiting.\n"
         "  Each GPU is reserved for one task in this workspace; live metrics detect other work.\n"
-        "  This rule applies only to this invocation; it does not become a task default.\n"
-        "  Pass it again on reruns.\n"
-        "  The GPU Queue switch in the sidebar applies to future tasks submitted from the UI.\n"
+        "  --gpu-queue overrides every saved rule for this invocation only; it is not saved.\n"
+        "  Without it, a task saved in Manager > Details can use its GPU Queue default.\n"
+        "  CLI does not inherit the Web Runtime project default; a task default still applies.\n"
+        "  In the UI, choose Inherit project default, Off for this task, or a custom rule.\n"
         "  CUDA_VISIBLE_DEVICES is respected; unavailable devices remain queued until timeout.\n"
         "  GPU timeout limits queueing only, not the running command's duration.\n"
         "  Waiting output compares current values with requirements: ready/required GPU count,\n"

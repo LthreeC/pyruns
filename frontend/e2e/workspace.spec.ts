@@ -1650,7 +1650,7 @@ test('monitor task details stay stable after the full task loads', async ({ page
   await expect(notesMatch.locator('mark')).toHaveText('alpha')
   await expect(monitorSidebar.getByText('Showing 2 of 5 matches', { exact: true })).toBeVisible()
 
-  await page.getByRole('tab', { name: 'Env' }).click()
+  await page.getByRole('tab', { name: 'Environment' }).click()
   await expect(page.getByRole('textbox', { name: 'Environment variable key' })).toHaveValue('MODE')
   await expect(page.getByRole('textbox', { name: 'Environment variable value' })).toHaveValue('review')
   await page.getByRole('tab', { name: 'Info' }).click()
@@ -2331,7 +2331,7 @@ test('task detail conflicts and session recovery preserve local drafts', async (
   expect(writes[4].expected_notes).toBe('continued typing')
   expect(writes[5]).toEqual(writes[4])
 
-  await page.getByRole('tab', { name: 'Env' }).click()
+  await page.getByRole('tab', { name: 'Environment' }).click()
   await page.getByRole('button', { name: 'Add environment variable' }).click()
   const envKey = page.getByRole('textbox', { name: 'Environment variable key' })
   const envValue = page.getByRole('textbox', { name: 'Environment variable value' })
@@ -2470,7 +2470,7 @@ test('task detail only offers conflict choices after loading the newer value', a
   await expect(page.getByRole('button', { name: 'Save Notes' })).toBeDisabled()
   expect(notesWrites).toBe(2)
 
-  await page.getByRole('tab', { name: 'Env' }).click()
+  await page.getByRole('tab', { name: 'Environment' }).click()
   await page.getByRole('button', { name: 'Add environment variable' }).click()
   const envKey = page.getByRole('textbox', { name: 'Environment variable key' })
   const envValue = page.getByRole('textbox', { name: 'Environment variable value' })

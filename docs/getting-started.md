@@ -146,14 +146,14 @@ pyr exec -nt gpu-pipeline -d --gpu-queue 1-8-70-15-2 --stdin < pipeline.sh
 所需的每张卡都必须达标；显存或空闲率不达标、指标缺失或采样中断时，其连续达标时间会重置。
 指标缺失、GPU 不可见或被本工作区其他任务预留时，也会说明原因。
 
-CLI 规则仅本次运行生效，再次 `run` 时需要重新传入；不传 `--gpu-queue` 就不进行 GPU 等待。
-网页侧栏的 GPU 队列开关只影响之后从网页提交的任务。
+`--gpu-queue` 只覆盖本次运行，不会改写任务默认。省略它时，CLI 重跑使用任务卡片中保存的 GPU Queue 默认，但不会继承 Web Runtime 项目默认。
+在 Manager → Details → GPU Queue 中可以选择使用项目默认，或保存该任务自己的规则。需要跳过队列时，在自定义规则输入 `off`。网页侧栏的 GPU 队列开关只影响选择项目默认的网页提交。
 用 `pyr show gpu-train` 查看本次规则和等待状态，`pyr metrics` 查看当前 GPU 指标。
 指定卡、单位和其他细节见 [GPU 队列规则](cli-guide.md#gpu-queue) 或 `pyr exec --help`。
 
 如果要让后续从 Web UI 提交的任务使用 GPU 队列，运行 `pyr ui` 或 `pyr ui shell`，
 在侧栏打开 `GPU 队列`，启用并保存。UI 的 `GPUs required`、空闲显存、GPU 空闲率、
-稳定时间和最长等待与 CLI 的五项规则含义一致；UI 设置持续生效，CLI 的 `--gpu-queue` 仍只对当前一次运行生效。
+稳定时间和最长等待与 CLI 的五项规则含义一致。项目设置对选择继承的网页任务持续生效；CLI 的 `--gpu-queue` 仍只对当前一次运行生效，没有命令行规则时只使用任务级默认。
 
 ## 4. 使用 `-c` 执行完整命令
 

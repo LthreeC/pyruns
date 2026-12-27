@@ -88,7 +88,7 @@ pyr ui shell
 
 ## GPU 队列
 
-用 `pyr exec` 提交新任务或用 `pyr run` 重跑时，传入 `--gpu-queue`，就能等所需的卡同时达标后再启动。规则只对本次提交生效。
+用 `pyr exec` 提交新任务或用 `pyr run` 重跑时，传入 `--gpu-queue`，就能等所需的卡同时达标后再启动。命令行规则只覆盖本次提交，不会改写任务卡片默认。
 
 ```bash
 pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
@@ -98,7 +98,7 @@ pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
 
 五个数依次是 **卡数、每卡最低空闲显存（GiB）、最低空闲率（%）、连续达标秒数、最长排队小时数**。上例需要两张卡，每张至少空闲 20 GiB、空闲率至少 70%，连续满足 15 秒后启动。2 小时只限制启动前的等待。`-d` 表示后台提交，重跑时可另选规则。
 
-网页侧栏的 **GPU 队列** 使用相同的五项条件。启用并保存后，对之后从网页提交的任务生效。用 `CUDA_VISIBLE_DEVICES` 限定候选卡，也可要求多张卡型号相同。排队时在 Monitor 或 `pyr show gpu-train` 查看当前阻塞原因。[完整参数与指定卡示例](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
+网页侧栏的 **GPU 队列** 使用相同的五项条件，作为项目默认规则。任务详情的 **GPU Queue** 页只有两种来源：使用项目默认，或为这个任务保存一条自己的规则。需要让某个任务直接启动时，在任务规则输入框写 `off`。没有 `--gpu-queue` 时，CLI 重跑使用任务级规则，但不会继承 Web Runtime 项目默认；有 `--gpu-queue` 时它始终是本次运行的最高优先级。用 `CUDA_VISIBLE_DEVICES` 限定候选卡，也可要求多张卡型号相同。排队时在 Monitor 或 `pyr show gpu-train` 查看当前阻塞原因。[完整参数与指定卡示例](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
 
 ## Git 式 CLI
 

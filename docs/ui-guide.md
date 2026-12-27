@@ -167,7 +167,9 @@ GPU 队列（GPU Queue）按任务的 GPU 需求决定启动时机，适合在�
 
 ### GPU 队列
 
-在侧栏 `Runtime` 下方打开 `GPU 队列`（GPU Queue），开启 `启用 GPU 队列` 并点击 `Save`。之后从网页提交的任务会等待 GPU 满足规则。`Reset` 恢复当前已保存的调度规则。CLI 的 `pyr exec` / `pyr run` 可通过 `--gpu-queue` 为单次提交开启等待。
+在侧栏 `Runtime` 下方打开 `GPU 队列`（GPU Queue），开启 `启用 GPU 队列` 并点击 `Save`。这是网页任务的项目默认规则。`Reset` 恢复当前已保存的调度规则。CLI 的 `pyr exec` / `pyr run` 可通过 `--gpu-queue` 为单次提交覆盖所有默认规则。
+
+单个任务的规则在 Manager → 任务详情 → **GPU Queue** 页设置。这里的选择只有两种：使用项目默认，或为这个任务保存自己的规则。若该任务需要直接启动，可在任务规则输入框写 `off`。省略 CLI 的 `--gpu-queue` 时，CLI 使用任务规则，但不会读取 Web Runtime 的项目默认；已经排队或运行中的任务不会因保存设置而改变。
 
 让多个任务依次用同一张卡时，在 `Runtime → Env` 中设置 `CUDA_VISIBLE_DEVICES=1`，确认各任务的 Env 和脚本都沿用这张卡。在 Manager 同时选中这些任务，把 `Workers` 设为 `1`，点击 `逐个运行`。任务按当前页面从上到下的顺序执行。即使首项等待 GPU，后面的任务也会等它结束或取消。失败和等待超时也会让队列继续。如果每项都要用两张卡，可将 `GPUs required` 设为 `2`，并把可见范围设为 `1,3`。
 

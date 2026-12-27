@@ -315,6 +315,8 @@ export default {
   'Workspace environment variables editor': '工作区环境变量编辑器',
   'Workspace env saved': '工作区环境变量已保存',
   'GPU Queue': 'GPU 队列',
+  'Project GPU Queue default': '项目 GPU 队列默认规则',
+  'Used by web tasks that choose Use project default. A task rule can override it.': '供选择“使用项目默认规则”的网页任务使用。任务自己的规则可以覆盖它。',
   'Start tasks only when requested GPUs are ready.': '所需 GPU 就绪后才启动任务。',
   'Need {{count}} ready GPUs of the same model; the largest group has {{available}}.': '需要 {{count}} 个同型号的就绪 GPU，当前最多只有 {{available}} 个。',
   'Fixed GPU indices': '已固定 GPU 编号',

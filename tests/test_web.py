@@ -48,6 +48,7 @@ from pyruns.web.app import create_app as _create_app
 from pyruns.web.runtime import (
     PyrunsRuntime,
     TaskEnvConflictError,
+    TaskGpuQueueConflictError,
     TaskNotesConflictError,
     parse_global_env_text,
 )
@@ -1914,6 +1915,9 @@ def test_parse_main_options_handles_browser_flags_and_invalid_ports(capsys):
         ("patch", "/api/tasks/ghost/env", {"env": {}, "expected_env": {}}, None, {"update_task_env": KeyError("ghost")}, 404, "Task 'ghost' not found"),
         ("patch", "/api/tasks/alpha/env", {"env": {"BAD KEY": "x"}, "expected_env": {}}, None, {"update_task_env": ValueError("bad env")}, 400, "bad env"),
         ("patch", "/api/tasks/alpha/env", {"env": {}, "expected_env": {}}, None, {"update_task_env": TaskEnvConflictError("env changed")}, 409, "env changed"),
+        ("patch", "/api/tasks/ghost/gpu-queue", {"rule": None, "expected_rule": None}, None, {"update_task_gpu_queue": KeyError("ghost")}, 404, "Task 'ghost' not found"),
+        ("patch", "/api/tasks/alpha/gpu-queue", {"rule": "1-8-70-0-1", "expected_rule": None}, None, {"update_task_gpu_queue": ValueError("bad GPU rule")}, 400, "bad GPU rule"),
+        ("patch", "/api/tasks/alpha/gpu-queue", {"rule": None, "expected_rule": None}, None, {"update_task_gpu_queue": TaskGpuQueueConflictError("GPU rule changed")}, 409, "GPU rule changed"),
         ("post", "/api/tasks/ghost/rename", {"new_name": "beta"}, None, {"rename_task": KeyError("ghost")}, 404, "Task 'ghost' not found"),
         ("post", "/api/tasks/alpha/rename", {"new_name": "bad/name"}, None, {"rename_task": ValueError("bad name")}, 400, "bad name"),
         ("get", "/api/tasks/ghost/logs", None, None, {"get_task_logs": KeyError("ghost")}, 404, "Task 'ghost' not found"),
@@ -8127,6 +8131,10 @@ def test_pin_notes_env_and_rename_endpoints(tmp_path):
         "/api/tasks/alpha/env",
         json={"env": {"CUDA_VISIBLE_DEVICES": "0"}, "expected_env": {}},
     )
+    gpu_queue_response = client.patch(
+        "/api/tasks/alpha/gpu-queue",
+        json={"rule": "1-8-70-0-1", "expected_rule": None},
+    )
     rename_response = client.post("/api/tasks/alpha/rename", json={"new_name": "alpha-renamed"})
 
     assert pin_response.status_code == 200
@@ -8135,6 +8143,8 @@ def test_pin_notes_env_and_rename_endpoints(tmp_path):
     assert notes_response.json()["task"]["notes"] == "needs review"
     assert env_response.status_code == 200
     assert env_response.json()["task"]["env"]["CUDA_VISIBLE_DEVICES"] == "0"
+    assert gpu_queue_response.status_code == 200
+    assert gpu_queue_response.json()["task"]["gpu_queue"] == "1-8-70-0-1"
     assert rename_response.status_code == 200
     assert rename_response.json()["task"]["name"] == "alpha-renamed"
     assert client.get("/api/tasks/alpha-renamed").status_code == 200

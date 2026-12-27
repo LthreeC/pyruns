@@ -229,7 +229,8 @@ def test_exec_gpu_wait_stdin_detaches_without_changing_ui_runtime(tmp_path, outc
         assert manager.start_task_now("gpu-script")
         record = load_task_info(str(workspace / TASKS_DIR / "gpu-script"))
         assert record["status"] == "queued"
-        assert "_gpu_wait_override" not in record
+        assert record["_gpu_wait_override"]["rule"] == "device=2147483645,2147483646-8-70-0-1"
+        assert record["_gpu_wait_override"]["config"]["gpus_per_task"] == 2
         assert record["gpu_wait"]["requested_gpu_count"] == 2
         assert record["gpu_wait"]["max_wait_seconds"] == 3600
     finally:
