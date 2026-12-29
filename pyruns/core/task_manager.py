@@ -580,7 +580,12 @@ class TaskManager:
             deadline = float(raw_deadline)
         except (TypeError, ValueError, OverflowError):
             return None
-        return deadline < time.time() if math.isfinite(deadline) and deadline > 0 else None
+        # Keep the public status and scheduler ownership checks on the same
+        # boundary.  ``_lease_active`` treats an equal deadline as inactive,
+        # so the API must report it as expired too.  This avoids a transient
+        # running/expired disagreement when a heartbeat and a reader observe
+        # the lease at exactly the same timestamp.
+        return deadline <= time.time() if math.isfinite(deadline) and deadline > 0 else None
 
     @staticmethod
     @overload
@@ -5113,7 +5118,17 @@ class TaskManager:
         info["runner_host"] = self.runner_host
         record_runner_device(info)
         info["lease_heartbeat"] = now
-        info["lease_until"] = now + max(1, int(self.lease_seconds))
+        # Heartbeat scheduling uses monotonic time, but the shared deadline
+        # is wall-clock based.  Do not shorten a live lease after a clock
+        # correction.  A new owner can still replace an expired deadline.
+        extension = now + max(1, int(self.lease_seconds))
+        try:
+            previous = float(info.get("lease_until", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            previous = 0.0
+        if not math.isfinite(previous) or previous < 0:
+            previous = 0.0
+        info["lease_until"] = max(previous, extension)
 
     def _refresh_queued_runner_leases(self) -> None:
         """Keep queued and starting tasks owned while they wait for execution."""

@@ -6,6 +6,7 @@ import atexit
 import codecs
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -836,7 +837,19 @@ def _set_runner_lease(
     record_runner_device(info)
     now = time.time()
     info["lease_heartbeat"] = now
-    info["lease_until"] = now + max(1, int(lease_seconds or DEFAULT_RUNNER_LEASE_SECONDS))
+    extension = now + max(1, int(lease_seconds or DEFAULT_RUNNER_LEASE_SECONDS))
+    # A wall-clock correction must not shorten a live owner's lease.  The
+    # heartbeat scheduler uses monotonic time, while the shared timestamp is
+    # wall-clock based for other processes.  Preserve the later deadline when
+    # both clocks disagree, and still let a different runner replace it after
+    # ownership has changed.
+    try:
+        previous = float(info.get("lease_until", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        previous = 0.0
+    if not math.isfinite(previous) or previous < 0:
+        previous = 0.0
+    info["lease_until"] = max(previous, extension)
 
 
 def _clear_runner_lease(info: Dict[str, Any], runner_id: str) -> None:

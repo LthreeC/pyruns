@@ -248,10 +248,11 @@ def test_system_update_requires_idle_runtime_then_gates_task_starts():
     )
     coordinator = UiUpdateCoordinator(lambda: shutdowns.append("shutdown"))
     client = TestClient(create_app(runtime, update_coordinator=coordinator))
+    target_version = __version__
 
     response = client.post(
         "/api/system/update",
-        json={"target_version": "0.4.0"},
+        json={"target_version": target_version},
     )
     start = client.post("/api/tasks/alpha/run")
     info = client.get("/api/system/info")
@@ -263,7 +264,7 @@ def test_system_update_requires_idle_runtime_then_gates_task_starts():
     assert "new tasks are disabled" in start.json()["detail"]
     assert info.json()["update_supported"] is True
     assert info.json()["update_state"] == "restarting"
-    assert coordinator.handoff()["target_version"] == "0.4.0"
+    assert coordinator.handoff()["target_version"] == target_version
 
 
 @pytest.mark.parametrize("installed", ["0.3.0", "0.4.0"])
@@ -10600,7 +10601,7 @@ def test_runtime_launcher_picker_error_branches(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("summary,compact", [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("deadline,expired", [(900, True), (1100, False), (None, None),
+@pytest.mark.parametrize("deadline,expired", [(900, True), (1000, True), (1100, False), (None, None),
                                             ("invalid", None), (float("nan"), None),
                                             (float("inf"), None), (0, None)])
 def test_task_snapshots_expose_execution_source_without_changing_status(monkeypatch, summary, compact, deadline, expired):

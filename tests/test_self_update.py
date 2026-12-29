@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pyruns import update_release
+from pyruns import __version__, update_release
 from pyruns.web import self_update
 
 
@@ -814,6 +814,7 @@ def test_dependency_or_different_requirement_failure_keeps_configured_sources(tm
 
 
 def test_process_replacements_keep_token_out_of_command_line(monkeypatch):
+    target_version = __version__
     executions = []
     monkeypatch.setattr(self_update, "_WINDOWS_PROCESS_REPLACEMENT", False)
     # Exercise the execve path even if an earlier SDK test started its writer thread.
@@ -831,12 +832,12 @@ def test_process_replacements_keep_token_out_of_command_line(monkeypatch):
         port=8123,
         token="private-token",
         previous_version="0.3.0",
-        target_version="0.4.0",
+        target_version=target_version,
     )
     result = {
         "ok": True,
         "previous_version": "0.3.0",
-        "installed_version": "0.4.0",
+        "installed_version": target_version,
         "exit_code": 0,
     }
     self_update.relaunch_ui(port=8123, token="private-token", result=result)
@@ -852,7 +853,7 @@ def test_process_replacements_keep_token_out_of_command_line(monkeypatch):
         "--previous-version",
         "0.3.0",
         "--target-version",
-        "0.4.0",
+        target_version,
     ]
     assert "private-token" not in updater_exec[1]
     assert updater_exec[2][self_update.UI_TOKEN_ENV] == "private-token"

@@ -52,6 +52,21 @@ from pyruns.utils.info_io import (
 from pyruns.utils.config_utils import save_yaml
 
 
+def test_runner_lease_heartbeat_does_not_shorten_after_wall_clock_rollback(monkeypatch):
+    monkeypatch.setattr(executor.time, "time", lambda: 100.0)
+    info = {"runner_id": "runner", "lease_until": 150.0}
+
+    executor._set_runner_lease(
+        info,
+        runner_id="runner",
+        runner_host="host",
+        lease_seconds=30,
+    )
+
+    assert info["lease_heartbeat"] == 100.0
+    assert info["lease_until"] == 150.0
+
+
 def _write_worker_task_info(task_dir: Path, name: str) -> str:
     (task_dir / RUN_LOGS_DIR).mkdir(parents=True, exist_ok=True)
     (task_dir / TASK_INFO_FILENAME).write_text(

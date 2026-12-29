@@ -6097,6 +6097,18 @@ def test_task_manager_shutdown_retries_cleanup_before_unregistering_atexit(tmp_p
     assert unregistered == [manager._atexit_callback]
 
 
+def test_task_manager_lease_heartbeat_does_not_shorten_after_wall_clock_rollback(tmp_path, monkeypatch):
+    manager = _make_task_manager(tmp_path / "tasks", owns_task_lifecycle=False)
+    monkeypatch.setattr(task_manager_module.time, "time", lambda: 100.0)
+    info = {"runner_id": manager.runner_id, "lease_until": 250.0}
+
+    manager._set_runner_lease_fields(info)
+
+    assert info["lease_heartbeat"] == 100.0
+    assert info["lease_until"] == 250.0
+    manager.shutdown()
+
+
 def test_task_manager_shutdown_does_not_mark_in_progress_cleanup_complete(tmp_path, monkeypatch):
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
