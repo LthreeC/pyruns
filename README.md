@@ -73,7 +73,7 @@ pyr ui train.py
 pyr ui shell
 ```
 
-`pyr` 与 `pyruns` 是完全等价的正式入口；前者适合高频输入，后者更容易识别项目名。使用 `pyr --help` 查看全部命令及用途，使用 `pyr COMMAND --help` 查看参数、示例和注意事项。两者都没有需要持续操控的交互式 REPL。
+`pyr` 与 `pyruns` 是完全等价的正式入口；前者适合高频输入，后者更容易识别项目名。使用 `pyr --help` 查看全部命令及用途，使用 `pyr COMMAND --help` 查看参数、示例和注意事项。给脚本或 AI agent 使用时，先运行 `pyr help agent` 查看提交、等待和结果核验协议。两者都没有需要持续操控的交互式 REPL。
 
 ## 为什么它有用
 
@@ -197,6 +197,7 @@ pyr exec -n pipeline -c "python preprocess.py && python train.py"
 
 `-c` 只接收一个完整的命令字符串。目标程序的参数放在引号内，Pyruns 选项可以放在
 `-c "命令"` 前面或后面，例如 `pyr exec -c "python train.py --epochs 10" -n train -d`。
+不要使用 `pyr exec -- PROGRAM ARGS` 传递命令。需要完整保存多行正文时使用 `--stdin`。
 
 需要完整记录已有长脚本时，在 Bash 中运行：
 

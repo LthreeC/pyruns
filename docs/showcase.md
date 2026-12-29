@@ -2,7 +2,7 @@
 
 GPU 利用率只有 2%，现在能开一个需要 20 GiB 显存的训练吗？
 
-这次还得等。用 Pyruns 0.3.33 查一下任务，`pyr show baseline` 给出了原因。
+这次还得等。用 Pyruns 查一下任务，`pyr show baseline` 给出了原因。
 
 ```text
 Status:     queued

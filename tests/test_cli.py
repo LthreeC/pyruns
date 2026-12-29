@@ -388,6 +388,7 @@ def test_no_args_prints_layered_help_without_workspace(tmp_path, capsys, monkeyp
     assert "pyr.artifact_dir()" in output
     assert "pyr help record" in output and "selected_run.record" in output
     assert "pyr help track" in output and "selected_run.track" in output
+    assert "pyr help agent" in output
     assert "pyr.track(step=" in output
     assert "pyr ui shell" in output
     assert "pyr help -a" not in output
@@ -413,6 +414,46 @@ def test_help_wraps_to_a_narrow_terminal(monkeypatch):
         lines = help_text.splitlines()
         assert lines, topic
         assert [line for line in lines if len(line) > 72] == [], topic
+
+
+def test_agent_help_is_complete_and_read_only(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "72")
+
+    assert main(["help", "agent"]) == 0
+    guide = capsys.readouterr().out
+
+    for text in (
+        "one-shot protocol",
+        "--stdin",
+        "Do not use 'exec -- PROGRAM ARGS'",
+        "Workspace and reruns",
+        "For YAML-generated Python tasks",
+        "submission_status",
+        "claimed[0]",
+        "tasks[0].payload",
+        "ls --json",
+        "wait TASK --json",
+        "show TASK@1 --json",
+        "selected_run",
+        "metric_warnings",
+        "pyr.record()",
+        "pyr.track()",
+        "pyr.artifact_dir()",
+        "stop TASK",
+        "export --tracks TASK@1",
+        "metrics",
+        "doctor",
+        "--gpu-queue",
+        "All requested GPUs must qualify together",
+        "torchrun",
+        "partial acceptance",
+        "unclaimed",
+        "Final reports should include",
+    ):
+        assert text in guide
+    assert max(map(len, guide.splitlines())) <= 72
+    assert not (tmp_path / "_pyruns_").exists()
 
 
 def test_track_help_explains_batching_plot_and_readback(tmp_path, capsys, monkeypatch):
@@ -574,6 +615,7 @@ def test_official_entrypoints_render_their_own_complete_help(
     assert "PROGRAM [ARG ...]" not in command_help.stdout
     assert "Choose one input: -c COMMAND_STRING or --stdin" in help_content
     assert "Pyruns options can come before or after it" in help_content
+    assert "Do not use 'exec -- PROGRAM ARGS'" in help_content
     assert "Reruns read the original script path again" in command_help.stdout
     assert "Quoted shell command (-c; also supports pipes" in command_help.stdout
     assert "--gpu-queue COUNT-FREE_GIB-IDLE_PERCENT-STABLE_SECONDS-TIMEOUT_HOURS" in command_help.stdout

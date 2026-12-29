@@ -19,6 +19,7 @@ from pyruns.cli.errors import CliError, CliUsageError
 
 _RECORD_HELP_TOPICS = ("record", "pyr.record", "pyruns.record")
 _TRACK_HELP_TOPICS = ("track", "pyr.track", "pyruns.track")
+_AGENT_HELP_TOPICS = ("agent",)
 
 
 class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -243,6 +244,7 @@ def _exec_help_epilog(program: str) -> str:
         f"    {program} exec -c \"python train.py --epochs 10\" -n train -d\n"
         "    -c accepts one quoted command string; Pyruns options can come before or after it.\n"
         "    Keep program options inside the quotes. Use --stdin for multiline scripts.\n"
+        "    Do not use 'exec -- PROGRAM ARGS'; use -c or --stdin instead.\n"
         "    Single and double quotes follow the calling shell's rules. In Bash, single quotes\n"
         "    preserve $variables; double quotes can expand them before Pyruns receives the text.\n"
         "    Backticks substitute commands in Bash; use --stdin for scripts.\n\n"
@@ -298,6 +300,69 @@ def _exec_help_epilog(program: str) -> str:
         "  Ctrl+C during foreground exec requests cancellation of the task submitted by this call.\n"
         "  --dry-run and -d/--detach are mutually exclusive.\n\n"
         + _gpu_queue_help(program)
+    )
+
+
+def _agent_help_text(program: str) -> str:
+    """Return the compact, package-only workflow for automation clients."""
+
+    return (
+        "Use this one-shot protocol for scripts, CI, and AI agents. Every command exits. "
+        "There is no interactive terminal mode.\n\n"
+        "Choose one input form:\n"
+        f"  {program} exec -n smoke -c \"python -V\"\n"
+        f"  {program} exec -nt train -d --json --stdin < train.sh\n"
+        "  -c records one quoted command. --stdin records complete multiline text.\n"
+        "  Do not use 'exec -- PROGRAM ARGS'. Put the command in -c or --stdin.\n"
+        "  Use --stdin for long commands so quoting, assignments, and newlines are saved.\n"
+        "  Use --dry-run --json to preview without creating a task or starting a process.\n\n"
+        "Workspace and reruns:\n"
+        "  exec uses the current directory's shell workspace. Put -w before wait, show,\n"
+        "  log, or run when a project contains more than one workspace.\n"
+        "  Rerun a saved task with:\n"
+        f"  {program} -w shell run TASK\n"
+        "  For YAML-generated Python tasks:\n"
+        f"  {program} init train.py\n"
+        f"  {program} -w train run --config configs/quick.yaml\n\n"
+        "After a detached submission:\n"
+        "  Require submission_status == accepted. Read claimed[0] as the exact TASK name\n"
+        "  and tasks[0].payload as the saved script path. If the receipt is missing or\n"
+        f"  invalid, run '{program} -w shell ls --json' before retrying to avoid duplicates.\n\n"
+        "Wait and inspect:\n"
+        f"  {program} -w shell wait TASK --json\n"
+        f"  {program} -w shell show TASK@1 --json\n"
+        f"  {program} -w shell log TASK@1\n"
+        "  -d only confirms acceptance. It does not confirm experiment success.\n"
+        "  For a batch, process only claimed names and record every unclaimed name; a\n"
+        "  partial acceptance exits 1. In wait JSON, check each tasks[].status and\n"
+        "  exit_codes before reading the selected run.\n"
+        "  In selected_run, check status, exit_code, log, record, track,\n"
+        "  metric_warnings, checkpoints, and the artifact paths. Use TASK@N or --run N\n"
+        "  when a task has more than one run. A bare show TASK --json has no selected_run.\n\n"
+        "Record results inside the launched Python code:\n"
+        f"  {program} help record\n"
+        f"  {program} help track\n"
+        "  Use pyr.record() for parameters and final values, pyr.track() for curves,\n"
+        "  and pyr.artifact_dir() for files that belong to this task and run.\n"
+        "  Outside a Pyruns task, record() and track() do not save data.\n\n"
+        "Control and export:\n"
+        f"  {program} -w shell stop TASK\n"
+        f"  {program} -w shell export TASK -f json\n"
+        f"  {program} -w shell export --tracks TASK@1 -o curves.csv\n"
+        "  stop cancels active work. A wait timeout or Ctrl+C only stops observing.\n"
+        f"  Use '{program} metrics' for a host/GPU snapshot, '{program} doctor' for\n"
+        f"  installation checks, and '{program} ui' only when the Web UI is wanted.\n"
+        "  Add --json only to commands that advertise it; export uses -f csv/json.\n\n"
+        "GPU queue:\n"
+        f"  {program} exec -d --gpu-queue 2-20-70-15-2 --stdin < train.sh\n"
+        "  The five fields are count, free GiB, idle percent, stable seconds, and\n"
+        "  timeout hours. All requested GPUs must qualify together.\n"
+        f"  Only this run uses the rule. See '{program} exec --help' for units and device\n"
+        "  selection.\n\n"
+        "Pyruns does not rewrite training code for distributed execution. Put torchrun,\n"
+        "Accelerate, FSDP, or another launcher inside -c or --stdin.\n\n"
+        "Final reports should include TASK, run number, status, raw exit_code, payload,\n"
+        "latest log, artifact paths, key record fields, and any metric_warnings."
     )
 
 
@@ -478,6 +543,7 @@ def build_parser(
             '  output = pyr.artifact_dir()      # path string for this task and run\n\n'
             f"  {program} help record   # append text to notes, save results in selected_run.record\n"
             f"  {program} help track    # log each step or import rows into selected_run.track\n"
+            f"  {program} help agent    # submit, inspect, and report from automation\n"
             f"  {program} help export   # result tables and raw curves (--tracks TASK@N)\n"
             "  Use show TASK@N --json for selected_run. Outside a task, record and track save nothing."
         ),
@@ -1277,9 +1343,9 @@ def build_parser(
 
     help_parser = command(
         "help",
-        help_text="show help for commands or the Python record() and track() APIs",
+        help_text="show command, Agent, or Python record()/track() help",
         description=(
-            "Show every command, help for one command, or the Python record() and track() guides.\n"
+            "Show every command, one command guide, or the Agent and Python API guides.\n"
             "Help is read-only and never creates a workspace or starts the Web UI."
         ),
         json_help=None,
@@ -1290,6 +1356,7 @@ def build_parser(
             "help exec",
             "help record",
             "help track",
+            "help agent",
             "exec --help",
             notes=(
                 "'help COMMAND' and 'COMMAND --help' print the same command-specific guide.",
@@ -1301,8 +1368,8 @@ def build_parser(
         "topic",
         nargs="?",
         metavar="TOPIC",
-        choices=(*command_parsers, *_RECORD_HELP_TOPICS, *_TRACK_HELP_TOPICS),
-        help="command name, record or track (Python SDK)",
+        choices=(*command_parsers, *_RECORD_HELP_TOPICS, *_TRACK_HELP_TOPICS, *_AGENT_HELP_TOPICS),
+        help="command, agent, record or track (Python SDK)",
     )
     help_parser.add_argument(
         "-a", "--all", action="store_true", dest="all_commands",
@@ -1437,6 +1504,10 @@ def _main(
                     "With RANK and WORLD_SIZE set for distributed training, only global rank 0 "
                     "records by default. Set PYRUNS_METRIC_RANKS=all to prefix each rank's keys with rankN/."
                 )
+                print(formatter.format_help(), end="")
+            elif args.topic in _AGENT_HELP_TOPICS:
+                formatter = _HelpFormatter(program)
+                formatter.add_text(_agent_help_text(program))
                 print(formatter.format_help(), end="")
             elif args.topic in _RECORD_HELP_TOPICS:
                 from inspect import getdoc

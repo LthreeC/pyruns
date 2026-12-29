@@ -75,7 +75,7 @@ pyr ui train.py
 pyr ui shell
 ```
 
-`pyr` and `pyruns` are identical official entrypoints: the former is faster to type, while the latter makes the project name explicit. Use `pyr --help` for all commands and their purposes, and `pyr COMMAND --help` for options, examples, and notes. Neither starts a stateful interactive REPL.
+`pyr` and `pyruns` are identical official entrypoints: the former is faster to type, while the latter makes the project name explicit. Use `pyr --help` for all commands and their purposes, and `pyr COMMAND --help` for options, examples, and notes. For scripts or AI agents, start with `pyr help agent` for the submission, waiting, and result-checking protocol. Neither starts a stateful interactive REPL.
 
 ## Why it is useful
 
@@ -192,7 +192,8 @@ Runs in the same working directory can overwrite `metrics.txt`. For logs, omit t
 `-c` accepts one quoted command string. Pyruns options may appear before or after it, for example
 `pyr exec -c "python train.py --epochs 10" -n train -d`; keep the program's options inside the quotes.
 Follow the calling shell's quoting rules to preserve variables and shell syntax. Use `--stdin`
-for complex or multiline scripts.
+for complex or multiline scripts. Do not use `pyr exec -- PROGRAM ARGS` to pass a command.
+Use `-c` or `--stdin` instead.
 
 To record a complete existing script, run this in Bash:
 
@@ -423,6 +424,7 @@ pyr -w shell log smoke --path --json
 pyr -w shell log smoke@2 --path --json
 pyr config list --json
 pyr metrics --json
+pyr doctor --json
 ```
 
 Logs are raw stdout by default; use `log --path` for a structured reference. Exports go to stdout unless a file is selected:

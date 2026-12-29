@@ -759,22 +759,33 @@ JSON 只写 stdout；用户可读错误仍写 stderr，并由退出码表示成�
 
 ## 18. AI / CI 最小协议
 
+安装包内的精简入口是 `pyr help agent`。它只说明 Agent 完成一次实验所需的命令和判断
+规则，不需要额外的项目文档。下面保留完整指南中的等价流程，方便人工阅读。
+
 ```bash
 pyr init
 pyr exec --name env-check -c "python -V"
-pyr exec --name smoke --detach -c "python train.py --epochs 1"
-pyr -w shell show smoke --json
-pyr -w shell wait smoke --timeout 600
-pyr -w shell log smoke
+pyr exec --name smoke --detach --json --stdin < train.sh
+pyr -w shell wait smoke --timeout 600 --json
+pyr -w shell show smoke@1 --json
+pyr -w shell log smoke@1
 ```
+
+读取 detached 回执时，先确认 `submission_status` 为 `accepted`，再用 `claimed[0]` 取得任务名。
+批量提交只处理 `claimed` 中的名称，并记录 `unclaimed`。回执丢失或无法解析时，先执行
+`pyr -w shell ls --json`，确认任务是否已经存在后再决定是否重试。
+`show TASK --json` 只返回任务级信息；读取某一轮的结果必须使用 `TASK@RUN` 或 `--run RUN`。
+`wait --json` 返回每个任务的状态和退出码，之后仍以 `show TASK@RUN --json` 的
+`selected_run` 作为单轮结果的权威来源。
 
 自动化原则：
 
-1. 始终传完整的一次性命令。
+1. 单行命令使用 `-c`，完整多行脚本使用 `--stdin`。不要使用 `pyr exec -- PROGRAM ARGS`。
 2. 多工作区项目始终显式传 `-w`。
 3. 始终使用精确任务名。
 4. 结构化查询优先 `--json`。
-5. 长任务使用 `--detach`，随后用 `wait`、`show`、`log`。
+5. `--detach` 只确认 runner 接受提交。先检查 `submission_status`、`claimed` 和
+   `unclaimed`，再用 `wait --json`、`show`、`log` 核验结果。
 6. `rm` 直接执行软删除，不等待确认。
 7. 不尝试进入、识别或驱动任何交互提示符，因为 CLI 没有交互终端模式。
 
