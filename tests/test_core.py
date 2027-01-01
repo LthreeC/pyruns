@@ -1225,10 +1225,12 @@ def test_legacy_running_record_without_pid_create_time_stays_conservative(
     )
 
     manager = _make_task_manager(tasks_dir)
-
-    assert manager.get_task("legacy-live")["status"] == "running"
-    assert manager.cancel_task("legacy-live") is False
-    assert load_task_info(str(task_dir))["status"] == "running"
+    try:
+        assert manager.get_task("legacy-live")["status"] == "running"
+        assert manager.cancel_task("legacy-live") is False
+        assert load_task_info(str(task_dir))["status"] == "running"
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize(
