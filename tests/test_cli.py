@@ -394,6 +394,7 @@ def test_no_args_prints_layered_help_without_workspace(tmp_path, capsys, monkeyp
     assert "pyr help -a" not in output
     assert "show command options (for example, ui --port)" in output
     assert "pyr COMMAND --help" in output
+    assert "JSON array" in output
     assert "\n  --json" not in output
     assert "--no-color" not in output
     for name in build_parser("pyr")[1]:
@@ -423,8 +424,11 @@ def test_agent_help_is_complete_and_read_only(tmp_path, capsys, monkeypatch):
     assert main(["help", "agent"]) == 0
     guide = capsys.readouterr().out
 
+    normalized = " ".join(guide.split())
     for text in (
         "one-shot protocol",
+        "One-shot CLI commands exit after their operation",
+        "'ui' and 'dev' intentionally keep a Web service running",
         "--stdin",
         "Do not use 'exec -- PROGRAM ARGS'",
         "Workspace and reruns",
@@ -434,6 +438,7 @@ def test_agent_help_is_complete_and_read_only(tmp_path, capsys, monkeypatch):
         "tasks[0].payload",
         "ls --json",
         "wait TASK --json",
+        "tasks[].exit_code_source",
         "show TASK@1 --json",
         "selected_run",
         "metric_warnings",
@@ -451,7 +456,8 @@ def test_agent_help_is_complete_and_read_only(tmp_path, capsys, monkeypatch):
         "unclaimed",
         "Final reports should include",
     ):
-        assert text in guide
+        assert text in normalized
+    assert "exit_codes" not in guide
     assert max(map(len, guide.splitlines())) <= 72
     assert not (tmp_path / "_pyruns_").exists()
 
@@ -3627,6 +3633,9 @@ def test_show_and_list_report_only_the_current_attempt_pid(tmp_path, capsys, cur
         assert main([*context, "wait", "history", "--timeout", "1", "--json"]) == 1
         waited = json.loads(capsys.readouterr().out)["tasks"][0]
         assert (waited["status"], waited["pid"]) == ("cancelled", expected_pid)
+        assert waited["exit_code_source"] == (
+            "selected_run" if expected_pid is not None else "unavailable"
+        )
 
 
 def test_show_reports_the_selected_historical_run_status(tmp_path):
@@ -4097,6 +4106,10 @@ def test_stop_unstarted_batch_task_keeps_other_submitted_runs_alive(tmp_path):
         release.touch()
         finished = _run_cli(tmp_path, "-w", "shell", "wait", "first", "--timeout", "10", "--json")
         assert finished.returncode == 0, finished.stderr
+        waited = json.loads(finished.stdout)["tasks"][0]
+        assert (
+            waited["run_index"], waited["exit_code"], waited["exit_code_source"]
+        ) == (1, 0, "selected_run")
         assert load_task_info(first["dir"])["status"] == "completed"
         assert load_task_info(queued["dir"])["status"] == "cancelled"
     finally:

@@ -455,12 +455,16 @@ pyr -w train restore baseline-lr1e3
 
 `log --tail N` 只看最后 N 行，可配合 `-f` 继续跟随。`--tail 0 -f` 仅输出新增内容。省略 `--tail` 则打印完整日志。
 
+`wait --json` 返回 `{"tasks": [...]}`；每个最终任务项都带有本次等待的 `run_index`、
+`exit_code` 和 `exit_code_source`。有记录的运行使用 `"selected_run"`，未启动的旧任务使用
+`"unavailable"`，脚本不必从历史数组推断退出码。
+
 `rm` 会立即执行，不询问确认，但它只是可恢复的软删除。
 
 ## JSON 与自动化
 
 `--json` 是给脚本、CI 和 agent 使用的机器输出开关，只放在明确支持它的子命令后。
-每个结果都是严格 JSON 对象，顶层包含 `"schema_version": 1`；YAML 日期和时间戳会转换为 ISO 8601 字符串，NaN、Infinity 和不支持的对象会被拒绝，不会生成标准解析器无法读取的伪 JSON：
+对象类结果是严格 JSON，顶层包含 `"schema_version": 1`；`export -f json` 保持兼容的原始 JSON 数组格式，每个元素对应一轮运行，不额外包裹 schema。YAML 日期和时间戳会转换为 ISO 8601 字符串，NaN、Infinity 和不支持的对象会被拒绝，不会生成标准解析器无法读取的伪 JSON：
 
 ```bash
 pyr -w shell ls --json

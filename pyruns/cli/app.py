@@ -307,8 +307,9 @@ def _agent_help_text(program: str) -> str:
     """Return the compact, package-only workflow for automation clients."""
 
     return (
-        "Use this one-shot protocol for scripts, CI, and AI agents. Every command exits. "
-        "There is no interactive terminal mode.\n\n"
+        "Use this one-shot protocol for scripts, CI, and AI agents. One-shot CLI commands "
+        "exit after their operation. 'ui' and 'dev' intentionally keep a Web service "
+        "running until stopped. There is no interactive terminal mode.\n\n"
         "Choose one input form:\n"
         f"  {program} exec -n smoke -c \"python -V\"\n"
         f"  {program} exec -nt train -d --json --stdin < train.sh\n"
@@ -334,8 +335,8 @@ def _agent_help_text(program: str) -> str:
         f"  {program} -w shell log TASK@1\n"
         "  -d only confirms acceptance. It does not confirm experiment success.\n"
         "  For a batch, process only claimed names and record every unclaimed name; a\n"
-        "  partial acceptance exits 1. In wait JSON, check each tasks[].status and\n"
-        "  exit_codes before reading the selected run.\n"
+        "  partial acceptance exits 1. In wait JSON, check each tasks[].status,\n"
+        "  tasks[].run_index, tasks[].exit_code, and tasks[].exit_code_source.\n"
         "  In selected_run, check status, exit_code, log, record, track,\n"
         "  metric_warnings, checkpoints, and the artifact paths. Use TASK@N or --run N\n"
         "  when a task has more than one run. A bare show TASK --json has no selected_run.\n\n"
@@ -556,7 +557,8 @@ def build_parser(
             "  run        each rerun adds a number and keeps previous logs\n\n"
             "Notes:\n"
             "  Put context options (-C, -w, --debug) before COMMAND.\n"
-            f"  For automation, append --json where advertised; output includes schema_version 1.\n"
+            "  Object JSON output includes schema_version 1; export -f json emits a raw\n"
+            "  JSON array for one row per run.\n"
             "  Task names are exact. With several workspaces, select one with -w.\n"
             "  exec uses the current directory's shell workspace and creates it automatically.\n"
             "  Examples use Linux/Bash; adapt shell syntax and paths on other platforms.\n\n"
@@ -978,6 +980,9 @@ def build_parser(
                 "Set PYRUNS_WEBHOOK_URL only in the waiting shell. Delivery failure does not change exit status.",
                 "--timeout 0 means wait indefinitely; a positive timeout is measured in seconds.",
                 "Timeout or Ctrl+C stops waiting only; the tasks continue running.",
+                "With --json, each final tasks[] item includes run_index, exit_code, and "
+                "exit_code_source. Recorded runs use selected_run; an unstarted legacy "
+                "item uses unavailable.",
                 "Exit status is 1 for task failure, cancellation, or timeout, and 130 if interrupted.",
             ),
         ),

@@ -406,13 +406,19 @@ pyr -w train restore baseline-lr1e3
 
 `log --tail 100 -f` prints the last 100 lines and follows the captured run. Use `--tail 0 -f` for new output only. Ctrl+C ends the log viewer and leaves the task running.
 
+`wait --json` returns `{"tasks": [...]}`. Each final task item includes `run_index`,
+`exit_code`, and `exit_code_source`. Recorded runs use `"selected_run"`; an unstarted legacy
+task uses `"unavailable"`, so scripts do not need to infer the exit code from a history array.
+
 `rm` executes immediately without confirmation, but remains a recoverable soft delete.
 
 ## JSON and automation
 
-Append `--json` only to commands that advertise machine output. Every result is a strict JSON
-object with top-level `"schema_version": 1`; YAML dates and timestamps become ISO 8601 strings,
-while NaN, Infinity, and unsupported objects are rejected rather than emitted as non-standard JSON:
+Append `--json` only to commands that advertise machine output. Object results are strict JSON
+objects with top-level `"schema_version": 1`; `export -f json` intentionally keeps its compatible
+raw JSON array, with one element per run and no wrapper. YAML dates and timestamps become ISO 8601
+strings, while NaN, Infinity, and unsupported objects are rejected rather than emitted as
+non-standard JSON:
 
 ```bash
 pyr -w shell ls --json

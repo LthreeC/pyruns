@@ -51,7 +51,7 @@ pyr -w shell export --tracks demo@1 -o curves.csv
 **给自动化脚本和 AI 助手**。先读 `pyr help`，再按需查看 `pyr help exec`、`pyr help record` 和 `pyr help track`。
 
 - **提交**。现成脚本用 `pyr exec -nt train -d --json --stdin < train.sh`。`-nt` 自动加时间戳。确认回执中 `submission_status` 为 `accepted` 后，读 `claimed[0]` 取得任务名，读 `tasks[0].payload` 取得保存的脚本路径。若回执解析失败，先查 `pyr -w shell ls --json`，避免重复提交。
-- **查结果**。`-d` 只确认提交，先用精确任务名执行 `wait`。`show demo@1 --json` 的顶层 `directory`、`payload` 指向当前任务目录和脚本，`command` 是当前保存的 Shell 正文。`selected_run` 是第一轮的结果，省略 `@1` 时没有这个字段。用 `pyr -w shell log demo@1` 看日志，用 `pyr ui shell` 打开「日志监控 → 图表」。
+- **查结果**。`-d` 只确认提交，先用精确任务名执行 `wait`。`wait --json` 的每个 `tasks[]` 元素包含本次等待的 `run_index`、`exit_code` 和 `exit_code_source`；有记录的运行来源是 `selected_run`，未启动的旧任务是 `unavailable`。`show demo@1 --json` 的顶层 `directory`、`payload` 指向当前任务目录和脚本，`command` 是当前保存的 Shell 正文。`selected_run` 是第一轮的结果，省略 `@1` 时没有这个字段。用 `pyr -w shell log demo@1` 看日志，用 `pyr ui shell` 打开「日志监控 → 图表」。
 - **重跑**。`pyr -w shell run demo` 执行任务里当前保存的脚本，结果写入第 2 轮。`--stdin` 保存收到的正文，之后修改原始 `train.sh` 不影响它。若正文调用 `python train.py`，重跑会读取该路径下的最新内容。需要精确复现时，请保留任务脚本和外部依赖的版本，用 `pyr.record(seed=seed, lr=lr)` 留存实际参数。
 
 核验实验时，还要检查 `selected_run.metric_warnings`、训练和验证各自的点数、最终成绩与产物路径。一个脚本包含多组实验时，用 `A/step`、`A/loss` 给曲线命名。只记摘要可用 `A_score`。[关联模型与成绩](./api-reference.md#将检查点与成绩关联)时，同一次调用写入 `A/checkpoint`、`A/step` 和 `A/score`。分布式任务默认仅全局 rank 0 记录。见[文件布局](./configuration.md#layout)和 [Python API](./api-reference.md#python-api)。
@@ -60,7 +60,7 @@ pyr -w shell export --tracks demo@1 -o curves.csv
 
 ### 一次调用，一次操作
 
-每个命令执行完都会退出。人、Shell 脚本、CI 和 AI agent 使用的是同一套接口，不需要识别提示符或维护会话状态。
+一次性 CLI 命令执行完都会退出。`ui` 和 `dev` 是有意保持运行的 Web 服务，直到用户停止进程；它们也不提供交互式终端。人、Shell 脚本、CI 和 AI agent 使用的是同一套一次性接口，不需要识别提示符或维护 CLI 会话状态。
 
 ### 默认行为必须安全且可预测
 
@@ -77,7 +77,7 @@ pyr -w shell export --tracks demo@1 -o curves.csv
 - 正常数据写 stdout。
 - 进度提示和错误写 stderr。
 - 用法错误返回 `2`。
-- `--json` 提供严格、版本化的机器输出，只能放在明确支持它的子命令后；顶层包含 `schema_version: 1`。
+- `--json` 提供严格、版本化的机器输出，只能放在明确支持它的子命令后；对象结果顶层包含 `schema_version: 1`。`export -f json` 保持原始 JSON 数组格式，每个元素是一轮运行。
 - `log` 默认原样输出日志，不混入表格或装饰文本。
 
 ## 2. 全局选项

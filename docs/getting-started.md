@@ -328,7 +328,8 @@ pyr -C /home/user/work/my-project -w shell status
 
 ## 9. 稳定 JSON 输出
 
-所有 `--json` 结果都是严格 JSON 对象，顶层带有 `"schema_version": 1`。
+对象类 `--json` 结果都是严格 JSON 对象，顶层带有 `"schema_version": 1`。
+`export -f json` 是兼容例外，直接输出每轮一项的原始 JSON 数组，不添加包装对象。
 非有限数字不会被输出为非标准的 NaN 或 Infinity。
 
 脚本、CI 和 AI agent 应优先读取 JSON，而不是解析表格：
@@ -346,6 +347,8 @@ pyr metrics --json
 ```
 
 `log` 默认原样输出日志，因此只有 `log --path` 支持 `--json`。
+`wait --json` 返回 `tasks` 数组；每个最终项直接提供本次等待的 `run_index`、`exit_code` 和
+`exit_code_source`。有记录的运行来源为 `"selected_run"`，未启动的旧任务为 `"unavailable"`。
 
 退出码：
 

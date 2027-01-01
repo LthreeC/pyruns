@@ -1182,6 +1182,55 @@ def test_task_manager_expired_local_lease_uses_process_identity(
     assert killed == []
 
 
+def test_legacy_running_record_without_pid_create_time_stays_conservative(
+    tmp_path,
+    monkeypatch,
+):
+    """Old metadata must not make a live PID eligible for an unverified kill."""
+
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    task_dir = tasks_dir / "legacy-live"
+    task_dir.mkdir()
+    host = socket.gethostname().lower()
+    save_task_info(
+        str(task_dir),
+        {
+            "name": "legacy-live",
+            "status": "running",
+            "created_at": "2026-03-20_00-00-00",
+            "task_kind": TASK_KIND_CONFIG,
+            "config_file": CONFIG_FILENAME,
+            "run_index": 1,
+            "start_times": ["2026-03-20_00-00-01"],
+            "finish_times": [""],
+            # This is deliberately the current test process.  The metadata
+            # predates pid_create_times, so the manager can only prove that the
+            # PID exists and must retain the running state conservatively.
+            "pids": [os.getpid()],
+            "records": [],
+            "tracks": [],
+            "runner_id": f"{host}:{os.getpid()}:legacy-runner",
+            "runner_host": host,
+            "runner_device": local_runner_device(),
+            "lease_until": time.time() - 60,
+        },
+    )
+    save_yaml(str(task_dir / CONFIG_FILENAME), {"lr": 0.01})
+    monkeypatch.setattr(
+        "pyruns.core.task_manager.kill_process",
+        lambda *_args, **_kwargs: pytest.fail(
+            "legacy metadata must not kill an unverified PID"
+        ),
+    )
+
+    manager = _make_task_manager(tasks_dir)
+
+    assert manager.get_task("legacy-live")["status"] == "running"
+    assert manager.cancel_task("legacy-live") is False
+    assert load_task_info(str(task_dir))["status"] == "running"
+
+
 @pytest.mark.parametrize(
     ("status", "stop_requested", "owner", "expected_status"),
     [
@@ -1249,7 +1298,10 @@ def test_task_manager_does_not_fail_runner_that_renews_during_stale_reconciliati
             "run_index": 1,
             "start_times": ["2026-03-20_00-00-01"],
             "finish_times": [""],
-            "pids": [12345],
+            # Use a PID outside the host's normal range.  The test patches the
+            # manager-level liveness probe, while psutil may still see a small
+            # fixture PID as a real process on Windows.
+            "pids": [987654321],
             "records": [],
             "tracks": [],
             "runner_id": "other-host:123:abcdef",

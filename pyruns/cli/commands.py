@@ -948,11 +948,20 @@ def _bound_task_record(
 
     record = _task_record(task, info_snapshot=info)
     record["status"] = status
+    # Keep the wait contract stable for legacy tasks that have no recorded run
+    # slot.  Normal runs replace these placeholders below from selected_run.
+    record["exit_code"] = None
+    record["exit_code_source"] = "unavailable"
     if identity.run_index > 0:
         record["run_index"] = identity.run_index
     if selected is not None:
         record["pid"] = selected.get("pid")
         record["latest_log"] = selected.get("log")
+        # ``wait --json`` returns this compact task record instead of the
+        # detailed ``show TASK@RUN`` shape.  Expose the captured run's exit
+        # code directly so automation does not need to infer it from history.
+        record["exit_code"] = selected.get("exit_code")
+        record["exit_code_source"] = "selected_run"
         if selected.get("metric_warnings"):
             record["metric_warnings"] = selected["metric_warnings"]
     return record
