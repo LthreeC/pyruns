@@ -19,12 +19,14 @@ import webbrowser
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import copy_context
+from functools import partial
+from inspect import signature
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Literal, TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import uvicorn
-from anyio import CancelScope
+from anyio import CancelScope, to_thread
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -133,6 +135,15 @@ LOG_STREAM_DROPPED_NOTICE = (
 _LOCAL_WEB_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ASGI_TEST_HOST = "testserver"
 _WorkResult = TypeVar("_WorkResult")
+_HAS_ABANDON_ON_CANCEL = "abandon_on_cancel" in signature(to_thread.run_sync).parameters
+
+
+async def _run_workspace_io(work: Callable[[], _WorkResult]) -> _WorkResult:
+    # AnyIO 4.17 waits for a worker even on native asyncio cancellation by default.
+    # Let the request time out. The worker still owns its slot and checks the open deadline.
+    if _HAS_ABANDON_ON_CANCEL:
+        return await to_thread.run_sync(work, abandon_on_cancel=True)
+    return await to_thread.run_sync(work, cancellable=True)  # AnyIO 3 and 4.0
 
 
 async def _finish_stream_work(work: Awaitable[_WorkResult]) -> tuple[_WorkResult, bool]:
@@ -1003,7 +1014,7 @@ def create_app(
             finally:
                 workspace_read_slots.release()
 
-        return await run_in_threadpool(read)
+        return await _run_workspace_io(read)
 
     async def read_workspace(operation: Callable[..., _WorkResult], **kwargs: Any) -> _WorkResult:
         try:
@@ -1017,7 +1028,7 @@ def create_app(
         binding = workspace_open_deadline.set(time.monotonic() + WORKSPACE_OPEN_TIMEOUT_SEC)
         try:
             return await asyncio.wait_for(
-                run_in_threadpool(operation, *args, include_templates=include_workspace_templates(request)),
+                _run_workspace_io(partial(operation, *args, include_templates=include_workspace_templates(request))),
                 timeout=WORKSPACE_OPEN_TIMEOUT_SEC,
             )
         except (asyncio.TimeoutError, TimeoutError) as exc:
