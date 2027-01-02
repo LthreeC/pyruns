@@ -22,7 +22,7 @@ from contextvars import copy_context
 from functools import partial
 from inspect import signature
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Literal, TYPE_CHECKING, TypeVar
+from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Literal, ParamSpec, TYPE_CHECKING, TypeVar
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import uvicorn
@@ -134,13 +134,17 @@ LOG_STREAM_DROPPED_NOTICE = (
 )
 _LOCAL_WEB_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ASGI_TEST_HOST = "testserver"
+_WorkParams = ParamSpec("_WorkParams")
 _WorkResult = TypeVar("_WorkResult")
 _HAS_ABANDON_ON_CANCEL = "abandon_on_cancel" in signature(to_thread.run_sync).parameters
 
 
-async def _run_workspace_io(work: Callable[[], _WorkResult]) -> _WorkResult:
+async def _run_workspace_io(
+    operation: Callable[_WorkParams, _WorkResult], /, *args: _WorkParams.args, **kwargs: _WorkParams.kwargs,
+) -> _WorkResult:
     # AnyIO 4.17 waits for a worker even on native asyncio cancellation by default.
     # Let the request time out. The worker still owns its slot and checks the open deadline.
+    work = partial(operation, *args, **kwargs)
     if _HAS_ABANDON_ON_CANCEL:
         return await to_thread.run_sync(work, abandon_on_cancel=True)
     return await to_thread.run_sync(work, cancellable=True)  # AnyIO 3 and 4.0
@@ -1028,7 +1032,7 @@ def create_app(
         binding = workspace_open_deadline.set(time.monotonic() + WORKSPACE_OPEN_TIMEOUT_SEC)
         try:
             return await asyncio.wait_for(
-                _run_workspace_io(partial(operation, *args, include_templates=include_workspace_templates(request))),
+                _run_workspace_io(operation, *args, include_templates=include_workspace_templates(request)),
                 timeout=WORKSPACE_OPEN_TIMEOUT_SEC,
             )
         except (asyncio.TimeoutError, TimeoutError) as exc:

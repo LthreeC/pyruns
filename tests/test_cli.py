@@ -4110,7 +4110,10 @@ def test_stop_unstarted_batch_task_keeps_other_submitted_runs_alive(tmp_path):
         assert (
             waited["run_index"], waited["exit_code"], waited["exit_code_source"]
         ) == (1, 0, "selected_run")
-        assert load_task_info(first["dir"])["status"] == "completed"
+        assert waited["status"] == "completed"
+        # wait can read the durable exit receipt before the runner publishes task_info.json.
+        saved = _wait_status(Path(first["dir"]), {"completed"})
+        assert saved["exit_codes"] == [waited["exit_code"]]
         assert load_task_info(queued["dir"])["status"] == "cancelled"
     finally:
         release.touch()
