@@ -2,7 +2,7 @@
 
 <img src="https://raw.githubusercontent.com/LthreeC/pyruns/main/docs/assets/pyruns_logo2.png" alt="Pyruns" width="180" align="right">
 
-[English](README-en.md) | 简体中文
+[English](https://github.com/LthreeC/pyruns/blob/main/README-en.md) | 简体中文
 
 [![PyPI version](https://img.shields.io/pypi/v/pyruns.svg)](https://pypi.org/project/pyruns/)
 [![Python versions](https://img.shields.io/pypi/pyversions/pyruns.svg)](https://pypi.org/project/pyruns/)
@@ -16,89 +16,51 @@ pyr exec -n baseline -d --gpu-queue 1-20GiB-70%-15s-2h \
   -c "python train.py --lr 0.0003 --seed 42"
 ```
 
-等 1 张 GPU 空出至少 20 GiB 显存、空闲率达到 70%，连续满足 15 秒后启动。最多排队 2 小时。用 `pyr show baseline` 就能看到还在等什么。[查看实测输出和可在 CPU 上跑的参数对比示例](https://lthreec.github.io/pyruns/showcase)
+等 1 张 GPU 空出至少 20 GiB 显存、空闲率达到 70%，连续满足 15 秒后启动。最多排队 2 小时。用 `pyr -w shell show baseline` 就能看到还在等什么。[查看实测输出和可在 CPU 上跑的参数对比示例](https://lthreec.github.io/pyruns/showcase)
 
 ## 30 秒开始
 
-命令示例以 Linux/Bash 为主；其他平台请按实际 Shell 调整引用、变量、续行、路径和标准输入
-写法，详见 `pyr exec --help` 或[跨平台差异](docs/cli-guide.md#exec-platform-notes)。
+用 Python 3.10+ 在空目录里试跑，无需 GPU 或训练脚本。`pyr` 和 `pyruns` 是等价入口。
 
 ```bash
-pip install pyruns
-
-# 下面使用短入口 pyr；pyruns 与它完全等价
-pyr --help
-
-# 运行并记录一个命令；shell workspace 会自动创建
+python -m pip install pyruns
 pyr exec -n smoke -c "python -V"
-
-# 查询结果
-pyr ls
-pyr show smoke
-pyr log smoke
-
-# 重跑同一个已保存任务，并保留新的编号运行历史
-pyr run smoke
+pyr -w shell run smoke
+pyr -w shell show smoke@2
+pyr -w shell log smoke@1
 ```
 
-这里的 task 是可重复运行的保存对象；每次 `run` 都会新增一个编号 run，不会覆盖旧日志。
+在 `show` 的输出里找 `Run status: completed` 和 `Exit code:  0`。`exec` 创建任务，`run` 重跑已有任务。`smoke@2` 是第二轮，`smoke@1` 仍能读到第一轮的 Python 版本。命令和日志保存在当前目录的 `_pyruns_` 下。
 
-不需要马上按名称引用任务时，可以完全省略命名参数；Pyruns 会自动生成
-`task_YYYY-MM-DD_HH-MM-SS`。想保留语义前缀并自动附加时间戳时使用 `-nt`：
+| 接下来想做什么 | 用法 |
+| --- | --- |
+| 给新任务自动加时间戳 | `pyr exec -nt check -c "python -V"` |
+| 保存完整的 Bash 脚本，在后台运行 | `pyr exec -n train -d --stdin < train.sh` |
+| 等待结果，查看第一轮日志 | `pyr -w shell wait train`，然后 `pyr -w shell log train@1` |
+| 在 Python 里记录成绩和曲线 | `pyr help record`、`pyr help track`，或[试跑完整示例](https://lthreec.github.io/pyruns/cli-guide#agent-quickstart) |
+| 让 Agent 或 CI 提交并核验实验 | `pyr help agent` · [回执和结果字段](https://lthreec.github.io/pyruns/cli-guide#automation) |
+| 打开网页查看任务 | `pyr ui shell`。`ui` 和 `dev` 会持续运行，按 Ctrl+C 退出服务 |
 
-```bash
-pyr exec -c "python -V"
-pyr exec -nt smoke -c "python -V"  # smoke_YYYY-MM-DD_HH-MM-SS
-```
+**`-d` 返回成功只表示后台进程接受了任务。** 用 `wait` 确认运行结果。等待超时或在 `wait`、`log -f` 中按 Ctrl+C 只停止观察。在前台 `exec`、`run` 中按 Ctrl+C 会请求取消本次提交的任务。取消已有任务用 `pyr -w shell stop TASK`。
 
-`-n smoke` 仍表示精确名称 `smoke`，因此 `-n` 与 `-nt` 互斥。
-
-要保存完整的 Bash 脚本和显式参数，用 `--stdin`。`-d` 在提交被接受后返回，等 `wait` 结束再判断运行结果。
-
-```bash
-pyr exec -n train -d --stdin < train.sh
-pyr -w shell wait train
-pyr -w shell show train@1 --json
-```
-
-在任务启动的 Python 里用 `import pyruns as pyr`。用 `pyr.record("Best", acc, seed=42, best_acc=acc)` 同时记文字和结果，用 `pyr.track(step=step, loss=loss)` 记训练过程。模型可保存到 `Path(pyr.artifact_dir()) / "model.pt"`（先 `from pathlib import Path`），每项任务的每轮都有独立目录。运行 `pyr help record`、`pyr help track`，或直接试用[从提交到读回的完整示例](docs/cli-guide.md#agent-quickstart)。
-
-前台 `exec` / `run` 被 Ctrl+C 中断时，会请求取消由这次命令提交的任务；`wait`、`log -f` 的 Ctrl+C 或 `wait --timeout` 只停止观察，任务仍继续运行。需要真正停止已有任务时使用 `pyr stop TASK`。
-
-需要 Web UI 时显式启动：
-
-```bash
-pyr ui
-pyr ui train.py
-pyr ui shell
-```
-
-`pyr` 与 `pyruns` 是完全等价的正式入口；前者适合高频输入，后者更容易识别项目名。使用 `pyr --help` 查看全部命令及用途，使用 `pyr COMMAND --help` 查看参数、示例和注意事项。给脚本或 AI agent 使用时，先运行 `pyr help agent` 查看提交、等待和结果核验协议。两者都没有需要持续操控的交互式 REPL。
-
-## 为什么它有用
-
-- 每个任务都有稳定目录，不再靠终端滚屏和记忆找结果。
-- 命令、参数、环境变量、日志、指标和 artifacts 一起落盘。
-- Shell 命令与 Python 配置实验使用同一套任务生命周期。
-- `--gpu-queue` 按卡数、每卡空闲显存和空闲率等待 GPU 达标后自动运行。
-- CLI 一次调用完成一件事，适合人、脚本、CI 和 AI agent。
-- 前台执行返回真实结果；批量任务任一失败，整体退出非零。
-- detached runner 独立于调用终端；Windows 上的任务进程和后台探测也不会弹出额外控制台窗口。
-- Web UI 与 CLI 共享磁盘状态，不存在两套数据源。
+下文示例使用 Linux/Bash。其他平台见[引用、路径和标准输入的差异](https://lthreec.github.io/pyruns/cli-guide#exec-platform-notes)。运行 `pyr --help` 查看命令列表，`pyr COMMAND --help` 查看具体参数。
 
 ## GPU 队列
 
-用 `pyr exec` 提交新任务或用 `pyr run` 重跑时，传入 `--gpu-queue`，就能等所需的卡同时达标后再启动。命令行规则只覆盖本次提交，不会改写任务卡片默认。
+在已有多卡训练脚本的目录执行下面两行。`exec` 负责提交和保存脚本，`show` 显示还在等哪张卡、哪项条件。
 
 ```bash
-pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
-pyr -w shell wait gpu-train
-pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2
+pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 --stdin < train.sh
+pyr -w shell show gpu-train
 ```
 
-五个数依次是 **卡数、每卡最低空闲显存（GiB）、最低空闲率（%）、连续达标秒数、最长排队小时数**。上例需要两张卡，每张至少空闲 20 GiB、空闲率至少 70%，连续满足 15 秒后启动。2 小时只限制启动前的等待。`-d` 表示后台提交，重跑时可另选规则。
+`2-20-70-15-2` 表示 **2 张卡**同时达到每卡至少 **20 GiB** 空闲显存、**70%** 空闲率，持续 **15 秒**。最多排队 **2 小时**，训练时长不限。多卡训练由 `train.sh` 中的启动命令负责。
 
-网页侧栏的 **GPU 队列** 使用相同的五项条件，作为项目默认规则。任务详情的 **GPU Queue** 页只有两种来源：使用项目默认，或为这个任务保存一条自己的规则。需要让某个任务直接启动时，在任务规则输入框写 `off`。没有 `--gpu-queue` 时，CLI 重跑使用任务级规则，但不会继承 Web Runtime 项目默认；有 `--gpu-queue` 时它始终是本次运行的最高优先级。用 `CUDA_VISIBLE_DEVICES` 限定候选卡，也可要求多张卡型号相同。排队时在 Monitor 或 `pyr show gpu-train` 查看当前阻塞原因。[完整参数与指定卡示例](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
+- **确认结果**用 `pyr -w shell wait gpu-train`。第一轮结束后，如需再跑一次，用 `pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2`。
+- **CLI 规则**只覆盖本次提交。省略 `--gpu-queue` 时，重跑使用任务已保存的规则。没有任务规则就直接启动。
+- **网页项目默认**只影响在网页上选择继承的任务。任务详情可保存独立规则，填 `off` 可关闭该任务的默认排队。
+
+[指定 GPU、设置单位和查看阻塞原因](https://lthreec.github.io/pyruns/cli-guide#gpu-queue)
 
 ## Git 式 CLI
 
@@ -121,7 +83,7 @@ pyr [GLOBAL OPTIONS] COMMAND [COMMAND OPTIONS]
 pyr -C path/to/project ls             # -C 在命令前：从另一个目录发现项目
 pyr -w train ls --json                # -w 在命令前；--json 属于 ls
 pyr ui shell -p 8099                  # -p/--port 只属于 ui/dev
-pyr exec -n check -c "python -V"  # -c 后是完整命令字符串
+pyr exec -n check -c "python -V"      # -c 后是完整命令字符串
 ```
 
 `-w` 只在 `ls`、`run`、`show`、`log` 等任务命令需要消除多 workspace 歧义时使用；项目只有一个 workspace 时可以省略。`exec` 固定使用 shell workspace，Web UI 则直接写成 `pyr ui shell`、`pyr ui train` 或 `pyr ui train.py`，不要写成 `pyr -w shell ui`。`ui` / `dev` 还提供 `-p, --port`、`--browser` 和 `--no-browser`，它们同样必须写在命令后。`--json` 不是全局模式，只在支持它的具体命令后使用，例如 `pyr status --json`。
@@ -154,100 +116,46 @@ pyr exec -n check -c "python -V"  # -c 后是完整命令字符串
 
 每个命令都提供独立的场景化帮助；例如 `pyr exec --help` 会直接说明 `-c`、`--stdin`、
 脚本执行和环境变量持久化。完整说明见
-[CLI 详细指南](docs/cli-guide.md)。
+[CLI 详细指南](https://lthreec.github.io/pyruns/cli-guide)。
 
 ## 两种工作区
 
 ### Shell Workspace
 
-用于任意终端命令、仓库复现、安装、预处理、训练、评估和流水线。省略名称时自动生成
-`task_YYYY-MM-DD_HH-MM-SS`；`-nt PREFIX` 自动追加时间戳；`-n NAME` 使用精确名称：
+`exec` 自动创建命令工作区。省略名称会生成 `task_YYYY-MM-DD_HH-MM-SS`。`-nt PREFIX` 自动追加时间戳，`-n NAME` 指定唯一名称，两者互斥。
 
-```bash
-pyr init
-pyr exec -c "python -V"
-pyr exec -nt env-check -c "python -V"
-pyr exec -n env-check -c "python -V"
-pyr exec -n install -c "python -m pip install -r requirements.txt"
-pyr exec -n baseline -d -c "python train.py --config baseline.yaml"
-```
+| 记录方式 | 示例 | 重跑时读取什么 |
+| --- | --- | --- |
+| 一条完整命令 | `pyr exec -nt train -c "python train.py --lr 0.001"` | 保存的命令和磁盘上的 `train.py` |
+| 调用已有脚本 | `pyr exec -nt setup -c 'bash setup.sh "dataset A"'` | 保存的调用命令和磁盘上的 `setup.sh` |
+| 保存脚本正文 | `pyr exec -nt pipeline -d --stdin < pipeline.sh` | 任务里保存的脚本，原始 `pipeline.sh` 可变更 |
 
-执行已有脚本时，在完整命令中写明解释器：
+`-c` 和 `--stdin` 二选一。`-c` 接收一个带引号的字符串，程序参数、管道和重定向都写在引号内，Pyruns 选项可以放在它前后。不要使用 `pyr exec -- PROGRAM ARGS`。任务会自动保存日志，手写 `> metrics.txt` 可能覆盖同一目录下的旧文件。
 
-```bash
-pyr exec -n setup -c "bash ./scripts/setup.sh"
-```
-
-`exec` 只有两种命令输入：`-c "完整命令"` 和 `--stdin`。前者保存解释器调用和脚本路径，
-重跑会重新读取原文件；后者保存脚本正文，适合完整记录多行命令。脚本参数也放在完整命令内：
-
-```bash
-pyr exec -n preprocess -c 'bash ./scripts/preprocess.sh "dataset A" --fast'
-pyr exec -n train -c "python train.py --lr 0.001"
-```
-
-短命令及包含管道、重定向、变量展开、通配符或 `&&` 的 Shell 表达式都可以使用 `-c`：
-
-```bash
-pyr exec -n report -c "python eval.py > metrics.txt"
-pyr exec -n pipeline -c "python preprocess.py && python train.py"
-```
-
-同一工作目录里，`> metrics.txt` 会覆盖同名文件。只想保存日志可直接用 `pyr log pipeline` 查看每轮自动保存的输出。
-
-`-c` 只接收一个完整的命令字符串。目标程序的参数放在引号内，Pyruns 选项可以放在
-`-c "命令"` 前面或后面，例如 `pyr exec -c "python train.py --epochs 10" -n train -d`。
-不要使用 `pyr exec -- PROGRAM ARGS` 传递命令。需要完整保存多行正文时使用 `--stdin`。
-
-需要完整记录已有长脚本时，在 Bash 中运行：
-
-```bash
-pyr exec -nt pipeline -d --stdin < pipeline.sh
-# 等待两张 GPU，每卡空闲 20 GiB、空闲率 70%，持续 15 秒，最多等 2 小时
-pyr exec -nt train -d --gpu-queue 2-20-70-15-2 --stdin < train.sh
-```
-
-这会将全部正文保存为一个带时间戳的任务并后台执行，重跑使用保存的正文。
-要完整记录长命令的显式参数、变量赋值、引号、续行和换行，尤其是交给 AI agent 提交时，
-优先使用 `--stdin`。它保存收到的脚本文本；运行时展开后的实参和外部配置文件内容不会自动保存。
-重跑需要的环境变量请在脚本中显式赋值/export，或通过 `-e` / `--env-file` 保存。
-完整用法和记录核对步骤直接运行 `pyr exec --help` 查看。也可以通过 heredoc 提交：
+长命令或多行脚本优先用 `--stdin`。下面直接在 Bash 中提交，无需先创建脚本文件。假设项目里已有两个 Python 程序。
 
 ```bash
 pyr exec -n pipeline -d --stdin <<'BASH'
 set -euo pipefail
 DATA_ROOT=${DATA_ROOT:-./data}
-export TOKENIZERS_PARALLELISM=false
 python preprocess.py --data "$DATA_ROOT"
 python train.py --data "$DATA_ROOT" \
   --epochs 10 --lr 0.001
 BASH
-
-pyr -w shell show pipeline
-pyr -w shell log pipeline -f
-pyr -w shell run pipeline
+pyr -w shell wait pipeline
+pyr -w shell show pipeline@1 --json
 ```
 
-`<<'BASH'` 防止调用端提前展开变量，换行、引号和注释会保留。也可使用
-`pyr exec -n pipeline --stdin < pipeline.sh` 或 `cat pipeline.sh | pyr exec -n pipeline --stdin`；
-Pyruns 保存收到的脚本文本，后续源文件变化不影响重跑。`--stdin` 只接受重定向、管道或 heredoc，
-不会等待交互式终端输入；它接收 UTF-8 文本（最多 4 MiB），并使用工作区 Shell 执行。
-详见[标准输入提交多行脚本](docs/cli-guide.md#通过标准输入提交多行脚本)。
-
-普通程序和 Shell 表达式使用带引号的 `-c`，完整脚本使用 `--stdin`。
-
-```bash
-pyr exec -c 'printf "\033[31mred\033[0m\n\033[32mgreen\033[0m\n"'
-```
+`<<'BASH'` 保留变量、引号、续行和换行，直到任务运行时才展开变量。`--stdin` 接受文件重定向、管道或 heredoc，最多 4 MiB UTF-8 文本，由工作区 Shell 执行。`show` 的 `payload` 指向保存的脚本。外部文件和变量展开后的值不会自动保存。详见[多行脚本和平台差异](https://lthreec.github.io/pyruns/cli-guide#通过标准输入提交多行脚本)。
 
 Shell task 使用跨平台伪终端捕获颜色：Linux/macOS 使用系统 PTY，Windows 在已有控制台时使用原生 ConPTY。没有已附着的 Windows 控制台时，会回退到隐藏的 stdout/stderr 管道，避免弹出控制台窗口，此时颜色可能丢失。伪终端捕获的 SGR 颜色序列会写入日志并在前台还原；清屏、光标定位和窗口标题等界面控制序列会被过滤。
 
-`exec` 始终使用 `<当前目录>/_pyruns_/_shell_`，不会复用父目录中的 shell workspace。启动横幅和 Source 状态会先写入日志，随后才转存命令输出。Source 采集与子进程并行执行；期间 stdout/stderr 会持续读入可落盘缓冲，不会通过休眠或阻塞子进程来换取日志顺序。
+未指定工作区路径时，`exec` 使用 `<当前目录>/_pyruns_/_shell_`，不会复用父目录中的 shell workspace。启动横幅和 Source 状态会先写入日志，随后才转存命令输出。Source 采集与子进程并行执行；期间 stdout/stderr 会持续读入可落盘缓冲，不会通过休眠或阻塞子进程来换取日志顺序。
 
 少量任务环境变量只需写一次 `-e`，后面连续列出多个 `KEY=VALUE`，再用 `-c` 提供完整命令：
 
 ```bash
-pyr exec -n train -e CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false SEED=42 -c "python train.py"
+pyr exec -nt train -e CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false SEED=42 -c "python train.py"
 ```
 
 `-e` / `--env` 是可重复选项，也可以按变量组分开书写。
@@ -265,7 +173,7 @@ TOKENIZERS_PARALLELISM=false
 ```
 
 ```bash
-pyr exec -n train --env-file .env.train -e SEED=42 -c "python train.py"
+pyr exec -nt train --env-file .env.train -e SEED=42 -c "python train.py"
 ```
 
 `--env-file` 可重复，后面的文件覆盖前面的文件，命令行 `-e` 最后覆盖所有文件。文件只接受空行、整行 `#` 注释和 `KEY=VALUE`，不会执行 shell 插值。任务环境会明文保存在元数据并由 `show` 显示，因此不要在其中保存密钥。
@@ -302,8 +210,8 @@ pyr -w train run quick
 创建并立即运行：
 
 ```bash
-pyr -w train run --config configs/sweep.yaml -n sweep -j 4
 pyr -w train run --config configs/sweep.yaml -n sweep -j 4 --dry-run
+pyr -w train run --config configs/sweep.yaml -n sweep -j 4
 ```
 
 `run --config ... --dry-run` 会验证 YAML 并列出展开后的候选任务，但不创建或运行它们。
@@ -404,9 +312,9 @@ pyruns.record("训练完成，最终损失", loss, final_loss=loss, seed=cfg.tra
 
 **比较运行** 默认按 `loss` 等指标键叠加曲线，`title` 只设置图名。不同脚本使用不同键时，在 **图表设置 → 对比指标** 中手选对应曲线。可以联动查看同一步的多个指标，或比较不同 seed 在共同训练步的均值与标准差。
 
-用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，在 **任务管理 → 运行结果** 按列筛选，按 Enter 固定条件，导出筛选后的 CSV。勾选 2～6 轮打开 **参数与结果**，切换基准、只看差异或绘制散点图和平行坐标图。参见 [图表指南](docs/ui-guide.md#实时图表) 和 [CPU 示例](examples/README.md#8_live_metrics)，或运行 `pyr help track`。
+用 `pyruns.record(lr=lr, score=score)` 保存参数和成绩，在 **任务管理 → 运行结果** 按列筛选，按 Enter 固定条件，导出筛选后的 CSV。勾选 2～6 轮打开 **参数与结果**，切换基准、只看差异或绘制散点图和平行坐标图。参见 [图表指南](https://lthreec.github.io/pyruns/ui-guide#实时图表) 和 [CPU 示例](https://github.com/LthreeC/pyruns/tree/main/examples/8_live_metrics)，或运行 `pyr help track`。
 
-在 [examples/8_live_metrics](examples/8_live_metrics/README.md) 目录运行 `python run_examples.py`，再用 `pyr ui shell` 查看 5 个 CPU 示例任务，试用多轮笔记、异名指标对比和两万点长曲线。
+在 [examples/8_live_metrics](https://github.com/LthreeC/pyruns/tree/main/examples/8_live_metrics) 目录运行 `python run_examples.py`，再用 `pyr ui shell` 查看 5 个 CPU 示例任务，试用多轮笔记、异名指标对比和两万点长曲线。
 
 训练时每步调用 `track()`，后台会自动合并写入。Python 正常退出时会提交剩余数据，强制结束可能丢失尚未写入的点。已有历史数据时，直接用 `pyruns.track(rows)` 传入字典列表，每批最多 1,024 行、16 MiB。
 
@@ -423,8 +331,8 @@ pyr -w train show baseline@1 --json
 
 - **任务管理 → 运行结果** 按成绩排序，按方法和数据集分组，查看多次运行的均值 ± 总体标准差。选择最多 6 轮比较曲线。
 - **图表 → 统计与导出** 查看原始统计量、定位最高或最低点、保存 SVG，或下载原始曲线。命令行用 `pyr -w shell export --tracks train@1 -o curves.csv`。
-- 保存模型后，用 `pyr.record(checkpoint=path, step=step, score=score)` 将文件路径与当时的步数和成绩关联。开启 [运行提醒](docs/ui-guide.md#run-alerts) 可以在任务结束或指标异常时收到通知。提醒默认关闭。
-- 支持常用 NumPy 标量。分布式训练默认只记录全局 rank 0，设置 `PYRUNS_METRIC_RANKS=all` 可分进程记录。一个脚本内想分开两段实验时，自己指定 `A/loss`、`B/loss` 和 `A_score`、`B_score`。见 [API 和示例](docs/api-reference.md#track)。
+- 保存模型后，用 `pyr.record(checkpoint=path, step=step, score=score)` 将文件路径与当时的步数和成绩关联。开启 [运行提醒](https://lthreec.github.io/pyruns/ui-guide#run-alerts) 可以在任务结束或指标异常时收到通知。提醒默认关闭。
+- 支持常用 NumPy 标量。分布式训练默认只记录全局 rank 0，设置 `PYRUNS_METRIC_RANKS=all` 可分进程记录。一个脚本内想分开两段实验时，自己指定 `A/loss`、`B/loss` 和 `A_score`、`B_score`。见 [API 和示例](https://lthreec.github.io/pyruns/api-reference#track)。
 
 
 ## 查询、日志和生命周期
@@ -441,12 +349,6 @@ pyr -w train log baseline -f
 pyr -w train log baseline --tail 100 -f
 pyr -w train log baseline@2
 pyr -w train wait baseline --timeout 600
-pyr -w train stop baseline
-pyr -w train mv baseline baseline-lr1e3
-pyr -w train pin baseline-lr1e3
-pyr -w train rm baseline-lr1e3
-pyr -w train ls --trash
-pyr -w train restore baseline-lr1e3
 ```
 
 `ls` 会用 `PIN` 标记置顶任务并始终将其排在普通任务之前；`--reverse` 只反转两组各自内部的顺序。JSON 列表和 `show` 都包含明确的 `pinned` 字段。
@@ -455,11 +357,17 @@ pyr -w train restore baseline-lr1e3
 
 `log --tail N` 只看最后 N 行，可配合 `-f` 继续跟随。`--tail 0 -f` 仅输出新增内容。省略 `--tail` 则打印完整日志。
 
-`wait --json` 返回 `{"tasks": [...]}`；每个最终任务项都带有本次等待的 `run_index`、
+`wait --json` 返回 `{"schema_version": 1, "tasks": [...]}`；每个最终任务项都带有本次等待的 `run_index`、
 `exit_code` 和 `exit_code_source`。有记录的运行使用 `"selected_run"`，未启动的旧任务使用
 `"unavailable"`，脚本不必从历史数组推断退出码。
 
-`rm` 会立即执行，不询问确认，但它只是可恢复的软删除。
+| 要对任务执行的操作 | 命令 |
+| --- | --- |
+| 取消正在运行或排队的任务 | `pyr -w train stop baseline` |
+| 重命名未运行的任务 | `pyr -w train mv baseline new-name` |
+| 置顶或取消置顶 | `pyr -w train pin baseline`，取消时加 `--off` |
+| 移入回收站，立即生效且不询问 | `pyr -w train rm baseline` |
+| 查看回收站并恢复 | `pyr -w train ls --trash`，然后 `pyr -w train restore baseline` |
 
 ## JSON 与自动化
 
@@ -559,17 +467,17 @@ Pyruns 不是代码沙箱。任务命令和 Python 脚本会继承当前用户�
     └── tasks/
 ```
 
-CLI 和 Web UI 共用磁盘数据。每个任务在 `tasks/<任务名>/` 中保存脚本或配置、`task_info.json` 和 `run_logs/runN.log`。大曲线自动转存到 `tracks.sqlite3`。见[完整目录与恢复文件说明](docs/configuration.md#layout)。
+CLI 和 Web UI 共用磁盘数据。每个任务在 `tasks/<任务名>/` 中保存脚本或配置、`task_info.json` 和 `run_logs/runN.log`。大曲线自动转存到 `tracks.sqlite3`。见[完整目录与恢复文件说明](https://lthreec.github.io/pyruns/configuration#layout)。
 
 ## 文档
 
-- [安装与快速开始](docs/getting-started.md)
-- [CLI 详细指南](docs/cli-guide.md)
-- [配置说明](docs/configuration.md)
-- [Web UI 指南](docs/ui-guide.md)
-- [批量配置语法](docs/batch-syntax.md)
-- [脚本 API](docs/api-reference.md)
-- [架构说明](docs/architecture.md)
+- [安装与快速开始](https://lthreec.github.io/pyruns/getting-started)
+- [CLI 详细指南](https://lthreec.github.io/pyruns/cli-guide)
+- [配置说明](https://lthreec.github.io/pyruns/configuration)
+- [Web UI 指南](https://lthreec.github.io/pyruns/ui-guide)
+- [批量配置语法](https://lthreec.github.io/pyruns/batch-syntax)
+- [脚本 API](https://lthreec.github.io/pyruns/api-reference)
+- [架构说明](https://lthreec.github.io/pyruns/architecture)
 
 ## License
 

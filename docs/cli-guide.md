@@ -1,25 +1,24 @@
 # Pyruns CLI 详细指南
 
-Pyruns CLI 采用与 Git 相同的核心交互思想：一套稳定接口、两个等价入口、明确的子命令、一次调用完成一件事，结果可由退出码和标准输出判断。它没有需要持续操控的交互式 REPL，也不会在裸命令下悄悄启动 Web 服务。
+第一次使用？从[快速开始](./getting-started.md)跑通一条命令。已有训练项目时，按要做的事选择入口。
 
-```bash
-pyr --help
-pyruns --help
-pyr COMMAND [OPTIONS]
-pyruns COMMAND [OPTIONS]
-pyr -w WORKSPACE COMMAND [OPTIONS]
-```
+| 目标 | 命令或示例 |
+| --- | --- |
+| 运行并记录一条命令 | `pyr exec -n smoke -c "python -V"` |
+| [保存完整脚本](#通过标准输入提交多行脚本) | `pyr exec -nt train -d --stdin < train.sh` |
+| [等待 GPU](#gpu-queue) | 在 `exec` 或 `run` 后加 `--gpu-queue 2-20-70-15-2` |
+| [记录曲线和模型](#agent-quickstart) | `pyr help track`、`pyr help record` |
+| [重跑已保存任务](#_7-运行现有任务-run) | `pyr -w shell run smoke` |
+| [批量运行 Python 配置](./batch-syntax.md) | `pyr -w train run --config sweep.yaml -j 2` |
+| [让 Agent 或 CI 提交并核验](#automation) | `pyr help agent` |
 
-`pyr` 与 `pyruns` 都是正式入口，命令、选项、输出和退出码完全一致。本文为简洁统一使用 `pyr`。任务必须使用精确名称，不支持序号、模糊匹配、旧命令或隐式别名。
-
-命令示例以 Linux/Bash 为主；其他平台请按实际 Shell 调整引用、变量、续行、路径和标准输入
-写法，见[跨平台差异](#exec-platform-notes)。
+`pyr` 与 `pyruns` 等价。项目选项 `-C`、`-w` 放在子命令前，`--json` 放在支持它的子命令后。示例使用 Bash，其他环境见[跨平台差异](#exec-platform-notes)。
 
 ## 从提交脚本到读取结果 {#agent-quickstart}
 
 已有 Shell 脚本时，优先用 `--stdin` 保存完整正文。只跑一条命令可用 `pyr exec -n smoke -c "python -V"`。通过 Shell 启动 Python 也能记录指标，无需 YAML。
 
-下面这段 Bash 示例可以直接运行。它用带引号的 heredoc 把脚本和 Python 正文一起交给 Pyruns，不依赖项目里的训练文件。
+在空目录运行下面这段 Bash 示例。它用带引号的 heredoc 把脚本和 Python 正文一起交给 Pyruns，不依赖项目里的训练文件。
 
 ```bash
 pyr exec -n demo -d --stdin <<'SH'
@@ -48,11 +47,7 @@ pyr -w shell export --tracks demo@1 -o curves.csv
 | 保存模型或文件 | 用 `Path(pyr.artifact_dir())` 取得本轮目录 | `<任务目录>/artifacts/run1/score.txt` 的内容为 `0.25` |
 | 核验运行 | 用 `TASK@N` 选择第 N 轮，检查 `selected_run.status`、`exit_code` 和 `log` | 第 1 轮为 `completed`，退出码为 `0` |
 
-**给自动化脚本和 AI 助手**。先读 `pyr help`，再按需查看 `pyr help exec`、`pyr help record` 和 `pyr help track`。
-
-- **提交**。现成脚本用 `pyr exec -nt train -d --json --stdin < train.sh`。`-nt` 自动加时间戳。确认回执中 `submission_status` 为 `accepted` 后，读 `claimed[0]` 取得任务名，读 `tasks[0].payload` 取得保存的脚本路径。若回执解析失败，先查 `pyr -w shell ls --json`，避免重复提交。
-- **查结果**。`-d` 只确认提交，先用精确任务名执行 `wait`。`wait --json` 的每个 `tasks[]` 元素包含本次等待的 `run_index`、`exit_code` 和 `exit_code_source`；有记录的运行来源是 `selected_run`，未启动的旧任务是 `unavailable`。`show demo@1 --json` 的顶层 `directory`、`payload` 指向当前任务目录和脚本，`command` 是当前保存的 Shell 正文。`selected_run` 是第一轮的结果，省略 `@1` 时没有这个字段。用 `pyr -w shell log demo@1` 看日志，用 `pyr ui shell` 打开「日志监控 → 图表」。
-- **重跑**。`pyr -w shell run demo` 执行任务里当前保存的脚本，结果写入第 2 轮。`--stdin` 保存收到的正文，之后修改原始 `train.sh` 不影响它。若正文调用 `python train.py`，重跑会读取该路径下的最新内容。需要精确复现时，请保留任务脚本和外部依赖的版本，用 `pyr.record(seed=seed, lr=lr)` 留存实际参数。
+重跑用 `pyr -w shell run demo`，再用 `pyr -w shell show demo@2 --json` 读取第二轮。顶层 `payload` 指向任务当前保存的脚本，`selected_run.log` 指向所选轮次的日志。Shell 任务各轮共用当前脚本。要复现实验，还需保留外部程序和数据版本，建议用 `pyr.record(seed=seed, lr=lr)` 记录实际参数。
 
 核验实验时，还要检查 `selected_run.metric_warnings`、训练和验证各自的点数、最终成绩与产物路径。一个脚本包含多组实验时，用 `A/step`、`A/loss` 给曲线命名。只记摘要可用 `A_score`。[关联模型与成绩](./api-reference.md#将检查点与成绩关联)时，同一次调用写入 `A/checkpoint`、`A/step` 和 `A/score`。分布式任务默认仅全局 rank 0 记录。见[文件布局](./configuration.md#layout)和 [Python API](./api-reference.md#python-api)。
 
@@ -140,14 +135,24 @@ Shell workspace 保存任意终端命令；script workspace 保存某个 Python 
 pyr init
 ```
 
-初始化 Python 脚本工作区：
+初始化 Python 脚本工作区时，按脚本读取参数的方式选择一种。`init` 只创建工作区并输出路径，不运行任务或启动网页。
+
+- **使用 `argparse`** 时运行 `pyr init train.py`。Pyruns 静态提取参数到 `_pyruns_/train/config_default.yaml`。默认值和 `choices` 支持字面量 `*` / `**` 展开。无法静态推断的值会保留为 `null`，请在配置中填入。可跟做[比较两组学习率的例子](./showcase.md#compare-runs)。
+- **使用 `pyruns.load()`** 时，首次初始化用 `--config` 指定模板。下面是一个独立的 Bash 示例，在空目录运行。
 
 ```bash
-pyr init train.py
-pyr init train.py --config configs/default.yaml
+cat > read_config.py <<'PY'
+import pyruns
+
+cfg = pyruns.load()
+print(cfg.training.lr)
+PY
+printf 'training:\n  lr: 0.001\n' > default.yaml
+pyr init read_config.py --config default.yaml
+pyr -w read_config run --config default.yaml -n quick
 ```
 
-`init` 只建立磁盘工作区，不运行任务，也不启动 UI。成功时输出实际工作区路径。
+日志应显示 `0.001`。这里 `init --config` 设置工作区模板，`run --config` 从指定文件创建任务并运行。下次重跑该任务用 `pyr -w read_config run quick`。
 
 ## 5. 运行终端命令：`exec`
 
@@ -198,8 +203,8 @@ pyr exec -n smoke -c "python -V"  # 精确名称 smoke
 在真正创建 workspace、task 或启动 runner 前，可以查看完整执行计划：
 
 ```bash
-pyr exec --dry-run --name smoke -c "python -V"
-pyr exec --dry-run --name smoke --json -c "python -V"
+pyr exec --dry-run --name preview -c "python -V"
+pyr exec --dry-run --name preview --json -c "python -V"
 ```
 
 计划会说明目标 workspace 是否需要创建、任务名是否可精确使用、工作目录、Shell 命令、解释器和环境变量。`--dry-run` 不创建 `_pyruns_`、设置文件或任务目录，也不会执行用户命令。它与 `--detach` 互斥，因为预览不会产生可供后台接管的任务。显式任务名已存在时仍会像真实执行一样报错；自动时间戳名称冲突时，计划会说明真实执行需要生成唯一后缀。
@@ -209,7 +214,7 @@ pyr exec --dry-run --name smoke --json -c "python -V"
 执行已有脚本时，把解释器和脚本路径一起放入 `-c` 命令字符串：
 
 ```bash
-pyr exec --name setup -c "bash ./scripts/setup.sh"
+pyr exec --name setup-once -c "bash ./scripts/setup.sh"
 ```
 
 路径中的空格应按工作区 Shell 规则引用；脚本自己的参数也放在命令字符串内。
@@ -233,7 +238,7 @@ pyr -w shell log setup
 
 ```bash
 pyr exec --name report -c "python eval.py > metrics.txt"
-pyr exec --name pipeline -c "python preprocess.py && python train.py"
+pyr exec --name prep-train -c "python preprocess.py && python train.py"
 pyr exec -c "python train.py --epochs 10" -n train -d
 ```
 
@@ -249,13 +254,16 @@ pyr exec -c "python train.py --epochs 10" -n train -d
 
 ### 通过标准输入提交多行脚本
 
-需要把长脚本的全部正文记录成一个任务时，推荐先保存为 `pipeline.sh`，然后在 Bash
-终端执行下面第一条命令。`--stdin` 保存完整正文，`-nt pipeline` 生成带时间戳的任务名，
+对于已有的 `pipeline.sh`，在 Bash 终端中执行以下命令。`--stdin` 保存完整正文，`-nt pipeline` 生成带时间戳的任务名，
 `-d` 提交后返回；去掉 `-d` 就会跟随日志并等待结果。重跑使用提交时保存的正文。
-也可以通过管道或 heredoc 提交；`exec` 没有交互式脚本录入模式：
 
 ```bash
 pyr exec -nt pipeline -d --stdin < pipeline.sh
+```
+
+也可以直接用 heredoc 提交另一段脚本，省去创建文件的步骤。`exec` 没有交互式脚本录入模式。
+
+```bash
 pyr exec -n pipeline -d --stdin <<'BASH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -281,7 +289,7 @@ BASH
 Pyruns 先读取完整的 UTF-8 文本，再保存为任务 Shell 脚本并交给 runner；后台运行和重跑
 都使用保存的正文。`<<'BASH'` 的引号让调用端保留 `$变量`、引号、反斜杠和正文换行，
 到任务执行时才展开；结束标记 `BASH` 必须独占一行。也可先用
-`pyr exec -n pipeline --dry-run --json --stdin < pipeline.sh` 检查执行计划，预览不会创建
+`pyr exec -nt pipeline --dry-run --json --stdin < pipeline.sh` 检查执行计划，预览不会创建
 工作区、任务或进程。
 
 `--stdin` 使用与 `-c` 相同的工作区 Shell，并保存解析到的解释器；脚本首行的 shebang
@@ -364,7 +372,7 @@ TOKENIZERS_PARALLELISM=false
 ```
 
 ```bash
-pyr exec --name gpu0 --env-file .env.train -e SEED=42 -c "python train.py"
+pyr exec --name gpu0-file --env-file .env.train -e SEED=42 -c "python train.py"
 ```
 
 合并顺序是：前面的 env 文件 < 后面的 env 文件 < 命令行 `-e`。文件不会执行 `export`、变量插值、命令替换或行内注释；`VALUE` 可以包含额外的 `=`。所有任务环境值都会明文保存到 `task_info.json` 并由 `show` 显示，不要放入密码、token 或其他密钥。
@@ -399,12 +407,14 @@ pyr -w shell wait train
 卡数-每卡空闲GiB-最低GPU空闲率%-连续满足秒数-最长等待小时
 ```
 
+假设 `pipeline.sh` 已能启动多卡训练。在 Bash 中提交脚本，然后用同一个精确名称查看排队原因。
+
 ```bash
-pyr exec -nt train -d --gpu-queue 2-20-70-15-2 -c "python train.py"
-pyr exec -nt pipeline -d --gpu-queue 2-20-70-15-2 --stdin < pipeline.sh
-pyr -w shell run pipeline --gpu-queue 1-8-70-15-2
-pyr -w train run --config sweep.yaml --gpu-queue 1-8-70-15-2
+pyr exec -n gpu-train -d --gpu-queue 2-20-70-15-2 --stdin < pipeline.sh
+pyr -w shell show gpu-train
 ```
+
+队列负责选卡和等待。训练进程如何使用这些卡由脚本决定，例如在脚本中调用 `torchrun` 或 `accelerate launch`。
 
 `2-20-70-15-2` 表示需要两张卡，每张至少空闲 20 GiB、GPU 空闲率至少 70%，连续满足
 15 秒后开始，最多等待 2 小时。请求的每张卡都必须达标；任意一张不达标就继续等待，
@@ -424,8 +434,8 @@ pyr -w train run --config sweep.yaml --gpu-queue 1-8-70-15-2
   每张卡在同一工作区只分配给一个 Pyruns 任务，外部任务通过实时指标检测。
 
 ```bash
-pyr -w shell show pipeline --json   # 本次规则、当前等待原因与时间
-pyr -w shell log pipeline -f        # 跟随排队和执行日志
+pyr -w shell show gpu-train --json   # 本次规则、当前等待原因与时间
+pyr -w shell log gpu-train -f        # 跟随排队和执行日志
 pyr metrics                        # 当前 GPU 指标
 pyr ui shell                       # GPU 设置和任务监控面板
 ```
@@ -449,7 +459,7 @@ UI 使用 `GPUs required`、`Minimum free memory (GiB)`、`Minimum GPU idle (%)`
 达到显存要求但空闲率不足，或两项均达标但 `stable` 时间不足，都仍需等待。
 被其他任务预留的 GPU 可以显示 `stable 15/15 s [ready]`，同时因无法分配而显示 `blocked`。
 
-在终端中，完整等待状态会原位换行更新；重定向到文件或管道时保留普通文本，便于记录和查看。
+在终端中，等待状态会原位刷新。重定向到文件或管道时保留普通文本。第一轮结束后，若要按相同条件重跑，用 `pyr -w shell run gpu-train --gpu-queue 2-20-70-15-2`。
 
 ## 6. 添加配置任务：`add`
 
@@ -460,7 +470,7 @@ pyr -w train add configs/quick.yaml
 pyr -w train add configs/sweep.yaml --name ablation
 ```
 
-它完全非交互，不打开编辑器。成功后逐行输出实际创建的任务名；`--json` 下输出任务对象数组。
+它完全非交互，不打开编辑器。成功后逐行输出实际创建的任务名；`--json` 返回对象，`created` 数组列出新任务。用 `created[].name` 取得实际名称，特别是批量展开或重名时。
 
 ## 7. 运行现有任务：`run`
 
@@ -484,17 +494,11 @@ pyr -w train run seed1 seed2 --jobs 2
 pyr -w train run seed1 seed2 seed3 -j 1 --gpu-queue device=1,3-8-70-0-0
 ```
 
-也可以创建并立即运行：
+要从 YAML 创建并运行新任务，先预览候选名称和并发数，确认后再去掉 `--dry-run`。已有同名任务时，以实际创建的名称为准。
 
 ```bash
-pyr -w train run --config configs/quick.yaml --name quick
-```
-
-先预览 YAML 展开后的任务数量、候选名称和并发参数：
-
-```bash
-pyr -w train run --config configs/quick.yaml --name quick --dry-run
-pyr -w train run --config configs/quick.yaml --name quick --dry-run --json
+pyr -w train run --config configs/quick.yaml --name trial --dry-run --json
+pyr -w train run --config configs/quick.yaml --name trial
 ```
 
 这里的 `--dry-run` 只适用于 `run --config CONFIG`；它会读取并验证 YAML，但不会创建或运行任务。`run EXISTING --dry-run` 会作为用法错误拒绝，避免让“预览重跑”产生含糊语义。
@@ -757,37 +761,34 @@ JSON 只写 stdout；用户可读错误仍写 stderr，并由退出码表示成�
 
 例如，批量 `run` 中一个任务成功、一个失败，整体仍返回 `1`；这使 CI 无需额外解析输出。
 
-## 18. AI / CI 最小协议
+## 18. Agent 与 CI 的提交回执和结果核验 {#automation}
 
-安装包内的精简入口是 `pyr help agent`。它只说明 Agent 完成一次实验所需的命令和判断
-规则，不需要额外的项目文档。下面保留完整指南中的等价流程，方便人工阅读。
+只安装了 Pyruns 时，用 `pyr help agent` 查看流程。单条命令用 `-c`，多行脚本用 `--stdin`。不要使用 `pyr exec -- PROGRAM ARGS`。下面的 Bash 示例可在空目录运行。先解析每一步的标准输出，再决定是否继续。
 
 ```bash
-pyr init
-pyr exec --name env-check -c "python -V"
-pyr exec --name smoke --detach --json --stdin < train.sh
-pyr -w shell wait smoke --timeout 600 --json
-pyr -w shell show smoke@1 --json
-pyr -w shell log smoke@1
+pyr exec -n ci-check -d --json --stdin <<'SH'
+set -eu
+python -V
+SH
 ```
 
-读取 detached 回执时，先确认 `submission_status` 为 `accepted`，再用 `claimed[0]` 取得任务名。
-批量提交只处理 `claimed` 中的名称，并记录 `unclaimed`。回执丢失或无法解析时，先执行
-`pyr -w shell ls --json`，确认任务是否已经存在后再决定是否重试。
-`show TASK --json` 只返回任务级信息；读取某一轮的结果必须使用 `TASK@RUN` 或 `--run RUN`。
-`wait --json` 返回每个任务的状态和退出码，之后仍以 `show TASK@RUN --json` 的
-`selected_run` 作为单轮结果的权威来源。
+| 步骤 | 命令 | 判断依据 |
+| --- | --- | --- |
+| 1. 确认提交 | 上面的 `exec -d --json` | `submission_status` 为 `accepted`。读取 `claimed[0]` 中的精确名称和 `tasks[0].payload` 中的脚本路径 |
+| 2. 等待结束 | `pyr -w shell wait ci-check --timeout 600 --json` | 检查 `tasks[0].status`、`run_index`、`exit_code` 和 `exit_code_source`。本例应为 `completed`、`1`、`0` 和 `selected_run` |
+| 3. 核对这一轮 | `pyr -w shell show ci-check@1 --json` | 读取 `selected_run.status`、`exit_code` 和 `log`。训练任务还要核对 `record`、`track`、`metric_warnings` 和实际产物 |
+| 4. 查日志 | `pyr -w shell log ci-check@1 --tail 20` | 本例能看到 Python 版本。只需文件路径时改用 `log ci-check@1 --path --json` |
 
-自动化原则：
+换成已有脚本时，用 `pyr exec -nt train -d --json --stdin < train.sh`。后续把 `ci-check` 替换成 **`claimed[0]` 返回的全名**，把 `@1` 换成 `wait` 返回的轮次。比如 `run_index` 为 `3` 时用 `show TASK@3 --json`。省略轮次的 `show TASK --json` 没有 `selected_run`。
 
-1. 单行命令使用 `-c`，完整多行脚本使用 `--stdin`。不要使用 `pyr exec -- PROGRAM ARGS`。
-2. 多工作区项目始终显式传 `-w`。
-3. 始终使用精确任务名。
-4. 结构化查询优先 `--json`。
-5. `--detach` 只确认 runner 接受提交。先检查 `submission_status`、`claimed` 和
-   `unclaimed`，再用 `wait --json`、`show`、`log` 核验结果。
-6. `rm` 直接执行软删除，不等待确认。
-7. 不尝试进入、识别或驱动任何交互提示符，因为 CLI 没有交互终端模式。
+**异常处理**
+
+- **没有拿到有效回执**时，先用 `pyr -w shell ls --json` 和 `show` 核对是否已创建或启动任务，避免重复提交。
+- **批量提交只接受一部分**时，命令返回 `1`。只跟踪 `claimed` 中的任务，单独报告 `unclaimed`，不要整批重试。
+- **等待超时**时，任务可能仍在运行。先 `show`，再按需继续 `wait`。任务失败或被取消时也会返回 `1`，结合标准错误和任务状态判断。
+- **缺少退出码**时，`exit_code_source` 可能为 `unavailable`，例如旧任务未启动就结束。`null` 不能当作 `0`。若没有有效的运行记录，先查任务级 `show`，不要假设已有 `@1`。
+
+汇报时附上任务名、轮次、状态、原始退出码、脚本和日志路径，再列出关键结果、产物路径和指标警告。
 
 ## 19. 磁盘结构
 
